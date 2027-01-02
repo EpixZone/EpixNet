@@ -238,6 +238,9 @@ async fn bringup(config: I2pConfig, status: SharedStatus, tx: mpsc::Sender<PeerS
     let b32 = b32_address(&identity.destination).unwrap_or_default();
     {
         let mut s = status.write().await;
+        if matches!(s.phase, I2pPhase::Failed(_)) {
+            return Ok(());
+        }
         s.destination = identity.destination.clone();
         s.b32 = b32;
         s.phase = I2pPhase::Ready;
@@ -245,6 +248,9 @@ async fn bringup(config: I2pConfig, status: SharedStatus, tx: mpsc::Sender<PeerS
     let private_key = identity.private_key;
     tokio::spawn(async move {
         loop {
+            if matches!(status.read().await.phase, I2pPhase::Failed(_)) {
+                break;
+            }
             // Rebuild the listening session if it was torn down (a wedged
             // session was dropped below). Reusing the persistent key gives the
             // same destination, so our advertised address never changes.
@@ -541,22 +547,28 @@ async fn dial_once(
     sam_port: u16,
     dest: &str,
 ) -> std::result::Result<PeerStream, (Error, bool)> {
-    if guard.is_none() {
-        match new_session_raw(sam_port).await {
-            Ok(s) => *guard = Some(s),
+    // Any caller can cancel a dial between SAM's HELLO and STREAM STATUS,
+    // including a winning parallel fetch. Never put an unfinished handshake
+    // back into the pool. A cancelled future drops its own session.
+    let mut session = match guard.take() {
+        Some(session) => session,
+        None => match new_session_raw(sam_port).await {
+            Ok(session) => session,
             Err(e) => {
                 let retry = session_fatal(&e);
                 return Err((Error::Protocol(format!("i2p session: {e}")), retry));
             }
-        }
-    }
-    let session = guard.as_mut().expect("session set above");
+        },
+    };
     match tokio::time::timeout(CONNECT_TIMEOUT, session.connect(dest)).await {
-        Ok(Ok(stream)) => Ok(Box::pin(stream) as PeerStream),
+        Ok(Ok(stream)) => {
+            *guard = Some(session);
+            Ok(Box::pin(stream) as PeerStream)
+        }
         Ok(Err(e)) => {
             let wedged = session_fatal(&e);
-            if wedged {
-                *guard = None; // drop the wedged session so a retry rebuilds it
+            if !wedged {
+                *guard = Some(session);
             }
             Err((Error::Protocol(format!("i2p connect {dest}: {e}")), wedged))
         }
@@ -566,7 +578,6 @@ async fn dial_once(
         // this slot failing with `invalid state`. No retry - the destination,
         // not the session, is what failed.
         Err(_) => {
-            *guard = None;
             Err((
                 Error::Protocol(format!("i2p connect {dest}: timed out after {CONNECT_TIMEOUT:?}")),
                 false,
@@ -578,6 +589,49 @@ async fn dial_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_connect_never_returns_an_unfinished_sam_session_to_the_pool() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pending, waiting) = tokio::sync::oneshot::channel();
+        let router = tokio::spawn(async move {
+            let mut pending = Some(pending);
+            let mut sockets = Vec::new();
+            for command in ["SESSION CREATE", "STREAM CONNECT", "SESSION CREATE", "STREAM CONNECT", "STREAM CONNECT"] {
+                let mut io = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("HELLO VERSION"));
+                io.write_all(b"HELLO REPLY RESULT=OK VERSION=3.1\n").await.unwrap();
+                line.clear();
+                io.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(command), "expected {command}");
+                if command == "SESSION CREATE" {
+                    io.write_all(b"SESSION STATUS RESULT=OK DESTINATION=test-key\n").await.unwrap();
+                } else if let Some(signal) = pending.take() {
+                    signal.send(()).unwrap();
+                } else {
+                    io.write_all(b"STREAM STATUS RESULT=OK\n").await.unwrap();
+                }
+                sockets.push(io);
+            }
+        });
+        let mut slot = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = dial_once(&mut slot, port, "first.i2p") => panic!("router has not replied"),
+                signal = waiting => signal.unwrap(),
+            }
+            assert!(slot.is_none());
+            for dest in ["second.i2p", "third.i2p"] {
+                dial_once(&mut slot, port, dest).await.unwrap();
+                assert!(slot.is_some());
+            }
+            router.await.unwrap();
+        }).await.unwrap();
+    }
 
     #[test]
     fn mode_parses_config_values() {

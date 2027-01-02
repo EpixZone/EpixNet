@@ -15,6 +15,9 @@
 //! `watermark` compaction is deferred (see the plan §0): all versions are
 //! retained, so a losing concurrent version simply stays on disk (recoverable).
 
+mod xid_edits;
+pub use xid_edits::{accepts_xid_edit, project_xid_edits};
+
 use crate::record::{derive_post_id, derive_post_id_keyed, hybrid, verify_record_in, RecordContext};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -236,6 +239,10 @@ pub fn display_winner<'a>(versions: &[&'a Value]) -> Option<&'a Value> {
             }
         })
         .collect();
+    frontier_winner(accepted)
+}
+
+fn frontier_winner(accepted: Vec<&Value>) -> Option<&Value> {
     let accepted = protected_versions(accepted)?;
     frontier(&accepted).into_iter().max_by(|a, b| {
         is_deleted(a)

@@ -22,6 +22,11 @@ pub(crate) const MAX_AUTHORITY_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_LEDGER_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_MANAGED_ADDONS: usize = 256;
 
+/// Public requests from ordinary extensions must follow the browser's route.
+/// Only the packaged browser controls may select proxies or change DNS and
+/// privacy settings. Keep in sync with the native installation guards.
+pub const BROWSER_ROUTING_PERMISSIONS: [&str; 4] = ["proxy", "dns", "privacy", "browserSettings"];
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AddonEngine {
     Gecko,

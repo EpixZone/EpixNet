@@ -79,12 +79,14 @@
         clearTimeout(this.reconnect_timer);
         this.reconnect_timer = null;
       }
-      this.ws = new WebSocket(this.url);
+      var socket = this.ws = new WebSocket(this.url);
       // Refresh liveness on ANY inbound frame, before dispatching it. The
       // dispatcher is replaceable (the wrapper installs its own onMessage), so
       // the refresh has to live out here or it silently stops happening and
       // only ping replies count as signs of life.
       this.ws.onmessage = function (e) {
+        if (_this.ws !== socket) return;
+        _this.visibility_probe = null;
         _this.last_pong_time = Date.now();
         return _this.onMessage(e);
       };
@@ -179,9 +181,13 @@
       }
       this.last_pong_time = Date.now();
       this.last_tick_time = Date.now();
+      // Any frame on this socket clears the probe, even a pong received
+      // in the same millisecond. A later foreground check supersedes it.
+      var probe = this.visibility_probe = { socket: this.ws };
       this.ping();
       return setTimeout(function () {
-        if (_this.connected && Date.now() - _this.last_pong_time > 9000) {
+        if (_this.visibility_probe === probe && _this.ws === probe.socket &&
+            _this.connected && !document.hidden) {
           _this.log("No pong after returning to the tab: connection is dead, closing it");
           _this.forceClose();
         }
@@ -412,7 +418,8 @@ if (window.getComputedStyle(document.body).transform) {
     }
     elem = this;
     setTimeout((function () {
-      if (elem.css("opacity") === 0) {
+      // Read the target opacity, not an intermediate transition frame.
+      if (elem[0] && elem[0].style.opacity === "0") {
         return elem.css("display", "none");
       }
     }), time);
@@ -903,7 +910,8 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Infopanel.prototype.setAction = function (title, func) {
-      return this.elem.find(".button").text(title).off("click").on("click", func);
+      const button = this.elem.find(".button").off("click").toggle(!!title);
+      if (title) button.text(title).on("click", func);
     };
 
     return Infopanel;
@@ -958,6 +966,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Loading.prototype.hideProgress = function () {
+      if (this.progress_hidden !== false) return;
       this.log("hideProgress");
       // Leave the RateLimit timer alone; the pending call checks this flag.
       this.progress_hidden = true;
@@ -1040,7 +1049,10 @@ if (window.getComputedStyle(document.body).transform) {
     // lookup does not visibly restart the screen.
     Loading.prototype.setPreStage = function (label, detail, is_error) {
       if (label !== this.pre_stage) {
-        this.printLine(label, is_error ? "error" : "normal");
+        // The label can carry the name being looked up, which comes from the
+        // address bar. It is set as text and never parsed as markup.
+        var line = this.printLine("<span class='console-label'></span>", is_error ? "error" : "normal");
+        if (line) line.find(".console-label").text(label);
       }
       this.pre_stage = label;
       return this.renderStage(label, detail, "next: " + Loading.STAGES[this.stage_index || 0], is_error, "");
@@ -1123,8 +1135,8 @@ if (window.getComputedStyle(document.body).transform) {
           text += " Tor is reconnecting. EpixNet will keep looking for an available route.";
         }
         return text;
-      } else if (reason === "tor_unavailable") {
-        return "Tor isn't available and Always-Tor mode never uses the regular internet.";
+      } else if (reason === "private_unavailable" || reason === "tor_unavailable") {
+        return "Waiting for a private route. Direct peer connections are disabled.";
       } else if (reason === "offline" || reason === "offline_policy") {
         return "EpixNet is in offline mode.";
       } else if (reason === "files_unavailable") {
@@ -1162,6 +1174,11 @@ if (window.getComputedStyle(document.body).transform) {
       $(".loading-retry-status").attr("data-state", status.state);
       $(".loading-auto-label").text("Automatic retries are on");
       $(".loading-auto-help").text("EpixNet keeps trying until this xite is ready or you remove it.");
+      // The last worker snapshot can disappear at commit. Only the node's
+      // verified completion lets us finish a previously measured file count.
+      if (status.state === "complete" && this.files_total > 0 && this.files_done < this.files_total) {
+        this.setTransfer(this.files_total, this.files_total, 0);
+      }
       if (status.state !== "downloading") {
         $(".transfer-peers").text(status.state === "complete" ? "Ready to open" : "Downloaded files are kept");
       }
@@ -1171,7 +1188,8 @@ if (window.getComputedStyle(document.body).transform) {
       // The final file can arrive before the node finishes registering
       // the xite. Keep real failures and scheduled retries visible.
       var filesReceived = this.files_total > 0 && this.files_done === this.files_total;
-      var routeWait = status.reason === "tor_bootstrapping";
+      var privateWait = status.reason === "private_bootstrapping";
+      var routeWait = privateWait || status.reason === "tor_bootstrapping";
       if (filesReceived && (status.state === "downloading" ||
           (status.state === "waiting" && !status.next_retry_at && (!status.reason || routeWait)))) {
         this.clearWatchdog();
@@ -1181,11 +1199,16 @@ if (window.getComputedStyle(document.body).transform) {
         $(".loading-auto-label").text("Preparing the page");
         $(".loading-auto-help").text("The page will open automatically.");
         this.renderStage("Finishing the download", "EpixNet is preparing the downloaded files.", "", false, "");
+      } else if (status.state === "waiting" && privateWait) {
+        this.tor_waiting = true;
+        this.clearWatchdog();
+        this.setPreStage("Connecting privately", "This xite will use the first available private route.");
       } else if (status.state === "waiting" && routeWait) {
         this.setTorWait("Bootstrapping");
       } else if (status.state === "waiting") {
         this.clearWatchdog();
         this.pre_stage = null;
+        this.tor_waiting = false;
         this.renderStage("Waiting for a peer", this.failureText(status.reason) ||
           "This xite is taking a little longer to reach. Files already downloaded are kept.", "", false, "");
         this.renderRetryCountdown();
@@ -1223,9 +1246,9 @@ if (window.getComputedStyle(document.body).transform) {
           $(".loading-retry-note").text(attempt > 1
             ? "Searching again automatically. Your progress is kept."
             : "No action needed. EpixNet will keep looking.");
-          var peers = status.peers || 0;
-          this.setStage(peers > 0 ? Math.max(1, this.stage_index || 0) : (this.stage_index || 0), peers > 0
-            ? "Found " + peers + (peers === 1 ? " peer. Requesting xite information." : " peers. Requesting xite information.")
+          var foundPeers = status.peers > 0;
+          this.setStage(foundPeers ? Math.max(1, this.stage_index || 0) : (this.stage_index || 0), foundPeers
+            ? "Requesting xite information from peers."
             : "Looking for people sharing this xite. Rare xites may take longer.");
         }
         this.startWatchdog();
@@ -1261,6 +1284,142 @@ if (window.getComputedStyle(document.body).transform) {
       return now - this.resolve_state_since;
     };
 
+    Loading.TRUST_LABEL = "Checking the Epix name registry";
+
+    // Why the registry check is waiting, by the node's trust_cause.
+    Loading.TRUST_WAIT = {
+      sources: {
+        label: "Waiting for the name registry",
+        detail: "The Epix name servers are slow to answer. EpixNet keeps trying and gives them more time."
+      },
+      disagreement: {
+        label: Loading.TRUST_LABEL,
+        detail: "The Epix name servers gave different answers. EpixNet is checking again and will not open a name it cannot verify."
+      },
+      storage: {
+        label: Loading.TRUST_LABEL,
+        detail: "EpixNet could not update its registry checkpoint in its data folder. If the folder is writable and the disk is not full, open Connection activity for the reason."
+      },
+      route: {
+        label: "Connecting privately",
+        detail: "The name registry is checked as soon as the private route is ready."
+      }
+    };
+
+    // " Reached 1 of 4 name servers." once the node has counted them.
+    Loading.prototype.sourcesReachedText = function (status) {
+      if (typeof status.sources_total !== "number") return "";
+      return " Reached " + (status.sources_reachable || 0) + " of " + status.sources_total + " name servers.";
+    };
+
+    // A rounded size for the node's clock offset in seconds, such as
+    // "about 3 minutes". The offset includes up to a minute of normal lag, so
+    // it is never shown exactly. Hours are rounded to the half hour, the step
+    // that time zones differ by. With `at_least` the offset is a lower bound
+    // (the node sends one only above 90 seconds) and is rounded down, as in
+    // "at least 49 minutes". Empty when the node sent no number.
+    Loading.prototype.clockOffsetText = function (seconds, at_least) {
+      if (typeof seconds !== "number" || !isFinite(seconds)) return "";
+      var size = Math.abs(seconds);
+      var lead = at_least ? "at least " : "about ";
+      var whole = at_least ? Math.floor : Math.round;
+      if (size < 120) return lead + "a minute";
+      if (size < 5400) return lead + whole(size / 60) + " minutes";
+      if (size < 172800) return lead + whole(size / 1800) / 2 + " hours";
+      if (size < 31536000) return lead + whole(size / 86400) + " days";
+      return "more than a year";
+    };
+
+    // Whether a clock offset looks like a wrong time zone. Nearly all zones
+    // differ by whole or half hours. The few on a 45-minute step keep the
+    // plain advice: a quarter-hour rule would match twice as many unrelated
+    // offsets. A device on the wrong zone whose time was set by hand shows
+    // the right local time, so its owner sees nothing to correct. True within
+    // three minutes of such a step (the offset carries up to a minute of
+    // normal lag), up to 23 hours: a gap of a whole day is a wrong date.
+    Loading.prototype.clockOffsetLooksLikeTimeZone = function (seconds) {
+      if (typeof seconds !== "number" || !isFinite(seconds)) return false;
+      var size = Math.abs(seconds);
+      var rest = size % 1800;
+      return size >= 1620 && size <= 82980 && (rest <= 180 || rest >= 1620);
+    };
+
+    // The fixed label, detail and note for a registry check that is waiting
+    // on a known cause. Null when the node named none: the caller keeps its
+    // default text. A wrong clock outranks every other cause. A slow clock
+    // "looks" slow: the number is a measurement, not a fact. A fast clock is
+    // not asserted at all, because a paused chain reads exactly the same, so
+    // that text is true in both cases and tells the user when to do nothing.
+    // An offset on an hour step adds the time zone to the advice. A slow
+    // offset that the node marks as a floor was measured against its stored
+    // pin: the real gap is larger, so the size is "at least" and says nothing
+    // about time zones.
+    Loading.prototype.trustWaitText = function (status) {
+      if (status.clock === "slow" || status.clock === "fast") {
+        var floor = status.clock === "slow" && status.clock_offset_floor === true;
+        var size = this.clockOffsetText(status.clock_offset_secs, floor);
+        var zone = !floor && this.clockOffsetLooksLikeTimeZone(status.clock_offset_secs);
+        if (status.clock === "fast") {
+          return {
+            label: "Check this device's clock",
+            detail: (size
+                ? "The newest registry data is " + size + " old by this device's clock, which is more than EpixNet allows. "
+                : "The newest registry data is older than this device's clock allows. ") +
+              "Either the clock is fast or the Epix network has paused. " +
+              (zone
+                ? "If the date, time and time zone are right there is nothing to do. "
+                : "If the date and time are right there is nothing to do. ") +
+              "EpixNet keeps checking.",
+            note: zone
+              ? "If the clock is wrong, check the time zone and turn on automatic date and time in the system settings."
+              : "If the clock is wrong, turn on automatic date and time in the system settings."
+          };
+        }
+        return {
+          label: "Check this device's clock",
+          detail: "This device's clock looks " + (size ? size + " " : "") + "slow. " +
+            (zone
+              ? "A gap this close to a whole or half hour usually means the time zone is set wrong, " +
+                "even when the time shown looks right. "
+              : "") +
+            "The name registry can only be checked when the date and time are right. " +
+            "EpixNet continues by itself once the clock is corrected.",
+          note: zone
+            ? "Check the time zone and turn on automatic date and time in the system settings. " +
+              "If the time shown is then wrong, change the time zone, not the time."
+            : "Turn on automatic date and time in the system settings."
+        };
+      }
+      var cause = status.trust_cause;
+      if (typeof cause !== "string" || !Object.prototype.hasOwnProperty.call(Loading.TRUST_WAIT, cause)) {
+        return null;
+      }
+      var text = Loading.TRUST_WAIT[cause];
+      return {
+        label: text.label,
+        detail: text.detail + (cause === "sources" ? this.sourcesReachedText(status) : ""),
+        note: null
+      };
+    };
+
+    // One console line with the node's own words for the registry wait, for
+    // bug reports. It prints once per explanation, since the detail changes
+    // on every retry. The detail can carry server text, so it is set as text
+    // and never parsed as markup.
+    Loading.prototype.noteTrustDetail = function (status) {
+      var key = (status.clock || "") + "/" + (status.trust_cause || "");
+      if (key !== this.trust_note_key) {
+        this.trust_note_key = key;
+        this.trust_note_printed = false;
+      }
+      var detail = status.detail;
+      if (this.trust_note_printed || typeof detail !== "string" || detail === "") return;
+      var line = this.printLine("Name registry detail: <span class='console-detail'></span>");
+      if (!line) return;
+      this.trust_note_printed = true;
+      line.find(".console-detail").text(detail.length > 300 ? detail.slice(0, 300) + "\u2026" : detail);
+    };
+
     // Resolving mode: the name is still being looked up, so the ticker shows
     // the lookup steps in place of the peer stages. The texts live here; the
     // node's own detail string is only a last resort, and always under a
@@ -1278,11 +1437,15 @@ if (window.getComputedStyle(document.body).transform) {
         label = "Waiting for the name registry";
         detail = "The Epix name servers haven't answered yet. EpixNet will keep checking automatically.";
       } else if (state === "establishing_trust") {
-        label = "Checking the Epix name registry";
-        detail = "This can take a few minutes the first time. EpixNet will continue automatically.";
-        if (this.stateElapsed(status) >= 45 && typeof status.sources_total === "number") {
-          detail += " Reached " + (status.sources_reachable || 0) + " of " + status.sources_total + " name servers.";
-        }
+        var elapsed = this.stateElapsed(status);
+        var wait = this.trustWaitText(status) || {
+          label: Loading.TRUST_LABEL,
+          detail: "This can take a few minutes the first time. EpixNet will continue automatically." +
+            (elapsed >= 45 ? this.sourcesReachedText(status) : "")
+        };
+        label = wait.label;
+        detail = wait.detail;
+        note = wait.note || note;
       } else if (state === "failed") {
         if (reason === "not_found") {
           label = "Waiting for this name";
@@ -1319,7 +1482,11 @@ if (window.getComputedStyle(document.body).transform) {
       $(".loading-attempt").text(status.attempts > 1 ? "Attempt " + status.attempts : "First lookup");
       $(".loading-retry-note").text(note);
       $(".loading-auto-help").text(paused ? "" : "You can leave this tab open while EpixNet keeps checking.");
-      return this.setPreStage(label, detail, is_error);
+      var rendered = this.setPreStage(label, detail, is_error);
+      if (state === "establishing_trust") {
+        this.noteTrustDetail(status);
+      }
+      return rendered;
     };
 
     Loading.prototype.showScreen = function () {
@@ -1648,7 +1815,7 @@ if (window.getComputedStyle(document.body).transform) {
       if (this.locked || quorum || window.ui_restrict) this.requested = false;
       const path = document.getElementById("input-contents");
       this.render("checkbox-hybrid", !path || path.value !== "content.json", quorum);
-      this.render("infopanel-hybrid", false, quorum);
+      this.render("infopanel-hybrid", !!this.wrapper.queued_notice, quorum);
     }
 
     render(id, hidden, quorum) {
@@ -1725,7 +1892,7 @@ if (window.getComputedStyle(document.body).transform) {
       const wrapper = this.wrapper;
       wrapper.displayProgress("sign", "Signing with both keys…", 0);
       wrapper.ws.cmd("siteSignHybrid", {
-        inner_path: "content.json", privatekey: key, update_changed_files: true
+        inner_path: "content.json", privatekey: key, update_changed_files: true, keep_missing: true
       }, result => {
         if (result !== "hybrid-v1") {
           this.finish();
@@ -1740,11 +1907,120 @@ if (window.getComputedStyle(document.body).transform) {
         if (refreshSidebar) refreshSidebar();
         // Publish the exact root just signed. A publish failure cannot undo
         // local enrollment and retrying publication needs no private key.
-        if (publish) wrapper.ws.cmd("sitePublish", {inner_path: "content.json", sign: false}, response => {
-          if (response !== "ok") wrapper.notifications.add("hybrid-publish", "error",
+        if (publish) wrapper.sitePublish("content.json", response => {
+          wrapper.notifications.add("hybrid-publish", "error",
             "Hybrid signing is enabled. Publishing failed. " + this.plain(cmdError(response)));
         });
       });
+    }
+  }
+
+  // Only the node's session-scoped event can update these cards. A page's
+  // request ID, response or notification never identifies a download.
+  class PrerequisiteDownloads {
+    constructor() {
+      this.entries = new Map();
+    }
+
+    create({address, title, required}) {
+      const card = document.createElement("aside");
+      card.className = "notification notification-info prerequisite-download";
+      card.innerHTML = `
+        <div class="sync-heading"><strong></strong><span class="sync-count"></span></div>
+        <bdi></bdi>
+        <div class="sync-track" aria-hidden="true"><i></i><i></i><i></i></div>
+        <progress hidden></progress>
+        <div class="sync-detail"><span role="status"></span><span class="counts"></span></div>
+        <button type="button" aria-label="Hide download status" title="Hide download status">×</button>`;
+      const name = title.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+      card.querySelector("strong").textContent = required ? "Required Xite" : "Optional Xite";
+      card.querySelector("bdi").textContent = name || address;
+      const id = card.querySelector(".sync-count");
+      id.textContent = address.slice(0, 10) + "…" + address.slice(-6);
+      id.title = address;
+      card.querySelector("progress").setAttribute("aria-label", "Files downloaded for " + (name || address));
+      const entry = { card };
+      card.querySelector("button").onclick = () => {
+        card.remove();
+        entry.card = null; // Keep the dismissal across polling updates.
+      };
+      document.querySelector(".notifications").appendChild(card);
+      this.entries.set(address, entry);
+      return entry;
+    }
+
+    update(data) {
+      if (!data || typeof data.address !== "string" || typeof data.title !== "string" ||
+          typeof data.required !== "boolean") return;
+      const {address, status} = data;
+      let entry = this.entries.get(address);
+      if (!entry && status !== "downloading") return;
+      if (!entry) entry = this.create(data);
+      const remove = () => {
+        if (entry.card) entry.card.remove();
+        this.entries.delete(address);
+      };
+      const ready = status === "ready";
+      if (ready && entry.ready) return;
+      entry.ready = ready;
+      clearTimeout(entry.timer);
+      if (!ready && status !== "downloading") return remove();
+      // Polling stops if the requesting page goes away or its wait expires.
+      entry.timer = setTimeout(remove, ready ? 2500 : 15000);
+      if (!entry.card) return;
+      const info = data.clone_status || {};
+      const [stage, label] = this.stage(info, ready);
+      const card = entry.card;
+      card.classList.toggle("notification-done", ready);
+      const text = card.querySelector('[role="status"]');
+      if (text.textContent !== label) text.textContent = label;
+      const track = card.querySelector(".sync-track");
+      Array.from(track.children).forEach((bar, index) => {
+        bar.className = index < stage ? "done" : index === stage ? "active" : "";
+      });
+      this.transfer(card, track, info, ready);
+    }
+
+    stage(info, ready) {
+      if (ready) return [3, "Ready"];
+      if (info.state === "paused") return [0, info.reason === "offline_policy" ? "Offline mode" : "Download paused"];
+      if (info.state === "waiting") {
+        if (info.reason === "files_unavailable") return [2, "Waiting for remaining files"];
+        if (info.reason === "content_unverified") return [1, "Verification failed. Retrying"];
+        if (["tor_bootstrapping", "private_bootstrapping", "private_unavailable"].includes(info.reason)) {
+          return [0, "Waiting for a private connection"];
+        }
+        return [0, "Waiting for a peer"];
+      }
+      if (info.state === "complete") return [2, "Finishing download"];
+      if (info.state === "downloading") return [2, "Downloading"];
+      if (info.peers > 0) return [1, "Requesting Xite information"];
+      return [0, info.state === "discovering" ? "Finding peers" : "Preparing download"];
+    }
+
+    transfer(card, track, info, ready) {
+      const progress = card.querySelector("progress");
+      const counts = [];
+      const total = info.started_task_num;
+      const left = Math.max(info.tasks, info.bad_files || 0);
+      const measured = !ready && Number.isSafeInteger(total) && total > 0 &&
+        Number.isSafeInteger(info.tasks) && left >= 0 && left <= total;
+      progress.hidden = !measured;
+      track.hidden = measured;
+      if (measured) {
+        progress.max = total;
+        progress.value = total - left;
+        counts.push(progress.value + " of " + total + (total === 1 ? " file" : " files"));
+      }
+      const peers = info.peers_serving;
+      if (info.state === "downloading" && Number.isSafeInteger(peers) && peers > 0) {
+        counts.push(peers + (peers === 1 ? " peer" : " peers"));
+      }
+      if (info.state === "waiting" && Number.isSafeInteger(info.next_retry_at)) {
+        const seconds = Math.ceil(info.next_retry_at - Date.now() / 1000);
+        if (seconds > 0) counts.push("Retry in " + seconds + "s");
+      }
+      card.querySelector(".counts").textContent = counts.length ? " · " + counts.join(" · ") : "";
     }
   }
 
@@ -1768,23 +2044,50 @@ if (window.getComputedStyle(document.body).transform) {
       this.verifyEvent = bind(this.verifyEvent, this);
       this.log("Created!");
       this.loading = new Loading(this);
+      this.sync_panel = document.getElementById("sync-status");
+      this.sync_badge = document.querySelector(".fixbutton-signal");
+      if (this.sync_badge) {
+        document.addEventListener("visibilitychange", () => this.pollConnectionStatus());
+      }
+      if (this.sync_panel) {
+        if (window.ResizeObserver) {
+          new ResizeObserver(function (entries) {
+            var height = entries[0].target.offsetHeight;
+            if (height > 0) document.body.style.setProperty("--sync-height", height + "px");
+          }).observe(this.sync_panel);
+        }
+        this.sync_panel.querySelector("button").addEventListener("click", (function (_this) {
+          return function () {
+            _this.sync_dismissed = true;
+            _this.sync_panel.hidden = true;
+            _this.renderSyncStatus();
+          };
+        })(this));
+      }
       this.notifications = new Notifications($(".notifications"));
       this.infopanel = new Infopanel($(".infopanel"));
       this.hybridSigning = new HybridSigning(this);
+      document.addEventListener("visibilitychange", () => this.pollModifiedFiles());
+      window.addEventListener("focus", () => this.pollModifiedFiles());
       this.infopanel.onClosed = (function (_this) {
         return function () {
+          _this.xite_info.settings.modified_files_notification = false;
           return _this.ws.cmd("siteSetSettingsValue", ["modified_files_notification", false]);
         };
       })(this);
       this.infopanel.onOpened = (function (_this) {
         return function () {
+          _this.xite_info.settings.modified_files_notification = true;
           return _this.ws.cmd("siteSetSettingsValue", ["modified_files_notification", true]);
         };
       })(this);
       this.chrome = new WrapperChrome();
       this.fixbutton = new Fixbutton();
-      window.addEventListener("message", this.onMessageInner, false);
-      this.inner = document.getElementById("inner-iframe").contentWindow;
+      const frame = document.getElementById("inner-iframe");
+      this.fileManager = frame.hasAttribute("data-file-manager");
+      // The built-in directory has no scripts or Xite message bridge.
+      if (!this.fileManager) window.addEventListener("message", this.onMessageInner, false);
+      this.inner = frame.contentWindow;
       this.ws = new EpixWebsocket(ws_url);
       this.ws.next_message_id = 1000000;
       this.ws.onOpen = this.onOpenWebsocket;
@@ -1815,8 +2118,8 @@ if (window.getComputedStyle(document.body).transform) {
       this.opener_tested = false;
       this.announcer_line = null;
       this.web_notifications = {};
-      this.is_title_changed = false;
-      this.is_viewport_changed = false;
+      this.is_title_changed = this.fileManager;
+      this.is_viewport_changed = this.fileManager;
       this.allowed_event_constructors = [window.MouseEvent, window.KeyboardEvent, window.PointerEvent];
       window.onload = this.onPageLoad;
       document.getElementById("inner-iframe").addEventListener("load", this.onPageLoad);
@@ -1899,6 +2202,27 @@ if (window.getComputedStyle(document.body).transform) {
         return this.displayConfirm(message.params[0], message.params[1], answer, void 0, function () {
           return answer(false);
         });
+      } else if (cmd === "setTorProgress") {
+        if (this.server_info && this.server_info.tor_status === "Bootstrapping") {
+          this.server_info.tor_bootstrap_percent = message.params;
+          this.renderSyncStatus();
+        }
+        return;
+      } else if (cmd === "setPrerequisite") {
+        if (!this.prerequisites) this.prerequisites = new PrerequisiteDownloads();
+        return this.prerequisites.update(message.params);
+      } else if (cmd === "setSyncStep") {
+        if (this.sync_info && message.params.address === (this.address || window.address) &&
+            this.sync_info.address === message.params.address) {
+          this.sync_info.sync_step = message.params.step;
+          // The node enters checking after authenticating this Xite's peer.
+          if (message.params.step === "checking" || message.params.step === "receiving") {
+            this.connection_probe = null;
+            this.peer_connected = true;
+          }
+          this.renderSyncStatus();
+        }
+        return;
       } else if (cmd === "setSiteInfo") {
         this.sendInner(message);
         if (message.params.address === (this.address || window.address)) {
@@ -1973,8 +2297,253 @@ if (window.getComputedStyle(document.body).transform) {
       }
     };
 
+    // A user click inside an isolated frame also activates its parent. Let
+    // the top-level browser own the native chooser on hosts which cannot
+    // open it inside a subframe. The File stays in the browser.
+    Wrapper.prototype.canPickFile = function () {
+      var input = window.HTMLInputElement && window.HTMLInputElement.prototype;
+      var origin = this.expectedInnerOrigin();
+      return !!(window.isSecureContext && !window.ui_restrict && origin && origin !== "null" &&
+        origin !== window.location.origin &&
+        window.navigator && window.navigator.userActivation && input &&
+        typeof input.showPicker === "function" && "oncancel" in input);
+    };
+
+    Wrapper.prototype.actionPickFile = function (port, multiple) {
+      var input;
+      function finish(result) {
+        if (input) {
+          input.onchange = input.oncancel = null;
+          input.remove();
+        }
+        try {
+          port.postMessage(result);
+        } finally {
+          port.close();
+        }
+      }
+
+      // A port is scoped to the requesting document. A later navigation
+      // cannot receive the selection through the iframe's WindowProxy.
+      var frame = document.getElementById("inner-iframe");
+      if (!this.canPickFile() || !window.navigator.userActivation.isActive ||
+          !frame || document.activeElement !== frame) {
+        return finish({error: "unavailable"});
+      }
+      input = document.createElement("input");
+      input.type = "file";
+      input.hidden = true;
+      input.multiple = multiple;
+      input.onchange = function () {
+        finish(multiple ? {files: Array.from(input.files)} : {file: input.files[0] || null});
+      };
+      input.oncancel = function () { finish(multiple ? {files: []} : {file: null}); };
+      document.body.append(input);
+      try {
+        input.showPicker();
+      } catch (error) {
+        finish({error: "unavailable"});
+      }
+    };
+
+    // Only wrapper chrome may introduce a caller to another Xite. Each
+    // side derives its own identity from the node's initial render.
+    function pickerAddress(address) {
+      return typeof address === "string" && (address.length === 43 || address.length === 63) &&
+        Wrapper.prototype.xiteOrigin(address) === address + ".epix";
+    }
+
+    function pickerHost(url) {
+      return url.protocol === "https:" && url.hostname !== "content.epix" &&
+        /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.epix$/.test(url.hostname);
+    }
+
+    Wrapper.prototype.xitePickerMode = function () {
+      if (!window.isSecureContext || window.ui_restrict || window.top !== window ||
+          !window.MessageChannel || !window.navigator.userActivation ||
+          !window.wrapper_nonce || !pickerAddress(window.address)) return null;
+      const frame = document.getElementById("inner-iframe");
+      if (!frame || frame.contentWindow !== this.inner) return null;
+      const url = new URL(window.location.href);
+      if (["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+        // Native addresses already fill a DNS label.
+        const prefix = window.address.length === 63 ? "" : "epix-";
+        url.hostname = prefix + window.address + ".localhost";
+        return this.expectedInnerOrigin() === url.origin ? "loopback" : null;
+      }
+      if (!pickerHost(url)) return null;
+      url.hostname = url.hostname.replace(/\.epix$/, ".content.epix");
+      return this.expectedInnerOrigin() === url.origin ? "host" : null;
+    };
+
+    function pickerUrl(mode, address) {
+      const url = new URL("/", window.location.origin);
+      if (mode === "host") url.hostname = address + ".epix";
+      else url.pathname = "/" + address + "/";
+      url.search = "?pick=1";
+      return url;
+    }
+
+    function pickerPage(mode) {
+      if (!mode) return false;
+      const url = pickerUrl(mode, window.address);
+      const page = window.location;
+      return url.origin === page.origin && url.pathname === page.pathname && url.search === page.search;
+    }
+
+    function pickerGesture() {
+      return window.navigator.userActivation.isActive && document.hasFocus() &&
+        document.activeElement === document.getElementById("inner-iframe");
+    }
+
+    function pickerFailure(port) {
+      port.postMessage({type: "unavailable"});
+      port.close();
+    }
+
+    Wrapper.prototype.actionOpenXitePicker = function (message, port) {
+      const mode = this.xitePickerMode();
+      const address = message.address;
+      if (!mode || this.releasePicker || message.wrapper_nonce !== window.wrapper_nonce ||
+          !pickerAddress(address) || !pickerGesture()) return pickerFailure(port);
+
+      // Sever the opener before any provider code can run. This wrapper
+      // retains the fresh proxy and always uses its exact destination origin.
+      const url = pickerUrl(mode, address);
+      let popup;
+      try {
+        popup = window.open("", "_blank", "popup,width=900,height=760");
+        if (!popup) return pickerFailure(port);
+        popup.opener = null;
+        popup.location.replace(url.href);
+      } catch (_) {
+        if (popup) popup.close();
+        return pickerFailure(port);
+      }
+      connectPicker(this, port, popup, url, address);
+    };
+
+    // A relay keeps cancellation bound to the requesting document, even
+    // when the user closes the popup without the provider sending a result.
+    function connectPicker(wrapper, caller, popup, url, address) {
+      const offer = {cmd: "wrapperPickerOffer", address, caller: window.address};
+      const nonce = window.wrapper_nonce;
+      const current = () => nonce === window.wrapper_nonce &&
+        offer.caller === window.address && wrapper.xitePickerMode();
+      let provider;
+      const stop = (type = "cancel") => {
+        if (wrapper.releasePicker !== stop) return;
+        wrapper.releasePicker = null;
+        window.clearTimeout(timeout);
+        window.clearInterval(watch);
+        window.removeEventListener("message", receive);
+        window.removeEventListener("pagehide", leave);
+        if (type) caller.postMessage({type});
+        caller.close();
+        if (provider) provider.close();
+        if (!popup.closed) {
+          // With no opener a cross-origin tab must close itself. Only
+          // the same provider wrapper can receive this control message.
+          popup.postMessage({cmd: "wrapperPickerFinish", address}, url.origin);
+          if (!provider && url.origin === window.location.origin) popup.close();
+        }
+      };
+      const leave = () => stop();
+      function check() {
+        if (!current() || popup.closed) return stop();
+        if (!provider) popup.postMessage(offer, url.origin);
+      }
+      function receive(event) {
+        if (event.source !== popup || event.origin !== url.origin ||
+            !event.data || event.data.address !== address) return;
+        if (!current() || event.data.cmd === "wrapperPickerClosed") return stop();
+        if (provider || event.data.cmd !== "wrapperPickerConnected" ||
+            event.ports.length !== 1) return;
+        provider = event.ports[0];
+        provider.onmessage = event => {
+          // A navigated content frame may never receive its port. Only
+          // a message from the endpoint proves the handoff succeeded.
+          window.clearTimeout(timeout);
+          relay(event, caller);
+        };
+        provider.onmessageerror = leave;
+      }
+      function relay(event, destination) {
+        if (!current()) return stop();
+        const type = event.data && event.data.type;
+        if (event.ports.length) return stop("unavailable");
+        if (type === "focus" && destination !== caller) {
+          if (pickerGesture()) popup.focus();
+          return;
+        }
+        try {
+          if (destination) destination.postMessage(event.data);
+        } catch (_) {
+          return stop("unavailable");
+        }
+        if (type === "cancel" || type === "done" || type === "unavailable") stop(null);
+        else if (!destination) stop("unavailable");
+      }
+
+      wrapper.releasePicker = stop;
+      const timeout = window.setTimeout(() => stop("unavailable"), 90000);
+      const watch = window.setInterval(check, 400);
+      window.addEventListener("message", receive);
+      window.addEventListener("pagehide", leave);
+      caller.onmessage = event => relay(event, provider);
+      caller.onmessageerror = leave;
+    }
+
+    function trustedPickerCaller(event, mode) {
+      if (!event.source || event.source === window || event.source !== event.source.top ||
+          event.ports.length || !pickerAddress(event.data.caller)) return false;
+      if (mode === "loopback") return event.origin === window.location.origin;
+      if (mode !== "host" || typeof event.origin !== "string" ||
+          !event.origin.startsWith("https://")) return false;
+      let url;
+      try { url = new URL(event.origin); } catch (_) { return false; }
+      if (url.origin !== event.origin || !pickerHost(url) || url.port !== window.location.port) return false;
+      const label = url.hostname.slice(0, -5);
+      return !pickerAddress(label) || label === event.data.caller;
+    }
+
+    Wrapper.prototype.acceptXitePicker = function (event) {
+      const mode = this.xitePickerMode();
+      if (!mode || window.opener || event.data.address !== window.address) return;
+      const {source, origin} = event;
+      if (this.pickerSource && (source !== this.pickerSource.window ||
+          origin !== this.pickerSource.origin)) return;
+      if (event.data.cmd === "wrapperPickerFinish") {
+        if (this.pickerSource) window.close();
+        return;
+      }
+      // An already connected app can change its route while the user
+      // browses. Only the initial offer needs the exact picker URL.
+      if (!pickerPage(mode) || !trustedPickerCaller(event, mode)) return;
+      if (this.pickerSource && this.pickerSource.caller !== event.data.caller) return;
+      this.pickerSource = {window: source, origin, caller: event.data.caller};
+      if (this.pickerReady !== window.wrapper_nonce || this.releasePicker) return;
+      this.pickerReady = null;
+      const address = window.address;
+      const channel = new window.MessageChannel();
+      this.inner.postMessage({cmd: "wrapperPicker", address: event.data.caller},
+        this.expectedInnerOrigin(), [channel.port1]);
+      source.postMessage({cmd: "wrapperPickerConnected", address}, origin, [channel.port2]);
+      const release = () => {
+        window.removeEventListener("pagehide", release);
+        this.releasePicker = null;
+        source.postMessage({cmd: "wrapperPickerClosed", address}, origin);
+      };
+      this.releasePicker = release;
+      window.addEventListener("pagehide", release);
+    };
+
     Wrapper.prototype.onMessageInner = function (e) {
       var message;
+      if (e.source !== this.inner && e.data &&
+          (e.data.cmd === "wrapperPickerOffer" || e.data.cmd === "wrapperPickerFinish")) {
+        return this.acceptXitePicker(e);
+      }
       if (!window.postmessage_nonce_security && this.opener_tested === false) {
         if (window.opener && window.opener !== window) {
           this.log("Opener present", window.opener);
@@ -2035,6 +2604,20 @@ if (window.getComputedStyle(document.body).transform) {
       if (message.id !== undefined && !(Number.isSafeInteger(message.id) && message.id >= 0 && message.id < 1000000)) {
         this.log("Invalid inner message id");
         return false;
+      }
+      if (message.cmd === "wrapperOpenPicker") {
+        if (!e.ports || e.ports.length !== 1) return false;
+        return this.actionOpenXitePicker(message, e.ports[0]);
+      }
+      if (message.cmd === "wrapperPickerReady") {
+        if (message.wrapper_nonce === window.wrapper_nonce && e.ports && !e.ports.length &&
+            pickerPage(this.xitePickerMode())) this.pickerReady = window.wrapper_nonce;
+        return;
+      }
+      if (message.cmd.startsWith("wrapperPicker")) return false;
+      if (message.cmd === "wrapperPickFile") {
+        if (!e.ports || e.ports.length !== 1) return false;
+        return this.actionPickFile(e.ports[0], message.multiple === true);
       }
       return this.handleMessage(message);
     };
@@ -2114,6 +2697,8 @@ if (window.getComputedStyle(document.body).transform) {
         });
       } else if (cmd === "wrapperOpenWindow") {
         return this.actionOpenWindow(message.params);
+      } else if (cmd === "wrapperCreatorSign" || cmd === "wrapperPurchase") {
+        return this.actionWalletRequest(message);
       } else if (cmd === "wrapperPermissionAdd") {
         return this.actionPermissionAdd(message);
       } else if (cmd === "permissionAdd") {
@@ -2143,6 +2728,9 @@ if (window.getComputedStyle(document.body).transform) {
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionEvxRequest(message);
       } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
+                 cmd === "creatorSign" || cmd === "creatorPrepare" ||
+                 cmd === "purchasePrepare" || cmd === "purchaseRegister" || cmd === "purchaseSync" ||
+                 cmd === "multi" || cmd === "multiCall" || cmd === "multiCmd" || cmd === "batch" ||
                  cmd === "siteSignHybrid" || cmd === "siteSignerList" || cmd === "siteSignerReview" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
                  cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete") {
         // Only the trusted wrapper can manage grants, change root signers
@@ -2190,6 +2778,447 @@ if (window.getComputedStyle(document.body).transform) {
           return this.log("Invalid inner message id");
         }
       }
+    };
+
+    // A page may nominate a revision, never the wallet, account, message
+    // bytes or signature method. Rebuild the request from scalar fields.
+    function creatorRequest(params) {
+      const {kind, xid, author} = params || {};
+      const {source, scope, id, revision} = params?.subject || {};
+      const valid = (value, pattern) => typeof value === "string" && pattern.test(value);
+      if (!pickerAddress(source) || !valid(scope, /^[a-z0-9][a-z0-9._-]{0,63}$/) ||
+          !valid(id, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/) || !valid(revision, /^[a-f0-9]{64}$/)) return null;
+      const subject = {source, scope, id, revision};
+      if (kind === "wallet") return {kind, subject};
+      if (kind !== "xid" || !valid(xid, /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix$/) ||
+          !pickerAddress(author) || author.length !== 43) return null;
+      return {kind, subject, xid, author};
+    }
+
+    const creatorChain = "epix_1916-1";
+    const creatorTimeout = 110000;
+    const creatorHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+
+    class CreatorSigning {
+      constructor(wrapper, request, timeout = creatorTimeout) {
+        this.timeout = timeout;
+        this.wrapper = wrapper;
+        this.request = request;
+        this.generation = wrapper.inner_generation;
+        this.caller = wrapper.xite_info?.content?.address || wrapper.xite_info?.address;
+        this.origin = wrapper.expectedInnerOrigin();
+        this.nonce = window.wrapper_nonce;
+        this.socket = wrapper.ws.ws;
+        this.deadline = Date.now() + timeout;
+        this.stopped = new Promise(resolve => {
+          this.cancel = () => {
+            this.cancelled = true;
+            resolve();
+          };
+        });
+      }
+
+      // A provider may never settle, even after its UI disappears. Bound
+      // the entire request and invalidate its continuations before retrying.
+      async run() {
+        this.check();
+        const leave = () => {
+          this.left = true;
+          this.cancel();
+        };
+        const timer = window.setTimeout(this.cancel, this.timeout);
+        window.addEventListener("pagehide", leave);
+        this.socket.addEventListener("close", this.cancel);
+        try {
+          return await Promise.race([this.sign(), this.stopped]);
+        } finally {
+          window.clearTimeout(timer);
+          window.removeEventListener("pagehide", leave);
+          this.socket.removeEventListener("close", this.cancel);
+          this.prompt?.remove();
+        }
+      }
+
+      sameDocument() {
+        const frame = document.getElementById("inner-iframe");
+        return !this.left && frame && frame.contentWindow === this.wrapper.inner &&
+          this.generation === this.wrapper.inner_generation && this.nonce === window.wrapper_nonce &&
+          this.origin === this.wrapper.expectedInnerOrigin();
+      }
+
+      check() {
+        const {kind, xid, author} = this.request;
+        const site = this.wrapper.xite_info;
+        // Timers may be throttled while the wallet has focus.
+        if (this.cancelled || this.wrapper.creatorSigning !== this || Date.now() >= this.deadline ||
+            !this.sameDocument() || window.top !== window || window.ui_restrict ||
+            !this.origin || this.origin === "null" || this.origin === window.location.origin ||
+            !this.wrapper.ws.connected || this.socket?.readyState !== 1 || this.socket !== this.wrapper.ws.ws ||
+            !pickerAddress(this.caller) || (site?.content?.address || site?.address) !== this.caller ||
+            (kind === "xid" && (site.auth_address !== author || site.xid_directory !== xid))) {
+          throw new Error("Creator signing context changed");
+        }
+      }
+
+      async command(cmd, params) {
+        this.check();
+        const ws = this.wrapper.ws;
+        const id = ws.next_message_id;
+        let done;
+        try {
+          const response = new Promise(resolve => {
+            done = resolve;
+            ws.cmd(cmd, params, done);
+          });
+          return await Promise.race([response, this.stopped]);
+        } finally {
+          if (ws.waiting_cb?.[id] === done) delete ws.waiting_cb[id];
+        }
+      }
+
+      choice(title, options) {
+        this.check();
+        return new Promise(resolve => {
+          this.prompt = this.wrapper.displayChoice("creator-sign", title, [
+            {caption: "Cancel", value: "cancel", safe: true}, ...options
+          ], answer => {
+            this.prompt = null;
+            resolve(answer);
+          });
+        });
+      }
+
+      review() {
+        const {kind, subject, xid, author} = this.request;
+        // Only validated ASCII identifiers and addresses enter this prompt.
+        // File names and other page-supplied descriptions stay in the Xite.
+        const field = (label, value) => "<div>" + label + ": <bdi>" + value + "</bdi></div>\n";
+        const signer = kind === "xid" ? xid : "your wallet address";
+        return "<section class='creator-review'><b>Sign as creator?</b>" +
+          "<p>The Xite can show <strong>" + signer + "</strong> as the creator of this version. Signing sends no transaction.</p>" +
+          field("Source Xite", subject.source) +
+          (this.caller === subject.source ? "" : field("Requested by", this.caller)) +
+          "<details><summary>Details</summary>" +
+          field("Scope", subject.scope) + field("Item", subject.id) + field("Revision SHA-256", subject.revision) +
+          (kind === "xid" ? field("Linked key", author) : "") +
+          "</details></section>";
+      }
+
+      async sign() {
+        const {kind, xid, author} = this.request;
+        const consent = await this.choice(this.review(), [{caption: "Sign", value: "sign"}]);
+        if (consent !== "sign") return {error: "cancelled"};
+        this.check();
+        if (kind === "wallet") return this.signWallet();
+        const proof = await this.command("creatorSign", this.request);
+        if (proof?.v !== 2 || proof.kind !== kind || proof.xid !== xid || proof.author !== author ||
+            typeof proof.signature !== "string" || !proof.signature) throw new Error("Invalid creator proof");
+        return proof;
+      }
+
+      async selectWallet(web3Only = false) {
+        const native = window.keplr;
+        const wallets = [];
+        if (!web3Only && native && ["enable", "getKey", "signEthereum"].every(key => typeof native[key] === "function")) {
+          wallets.push({name: "Epix Wallet / Keplr", native: true, provider: native});
+        }
+        const kit = typeof sidebarEpixKit === "function" && sidebarEpixKit();
+        const fallback = [{provider: window.ethereum || native?.ethereum}];
+        // A failed extension discovery must not hide a directly injected wallet.
+        const discovered = kit ? await kit.getWallets().catch(() => fallback) : fallback;
+        for (const {provider, name, rdns} of discovered) {
+          if (typeof provider?.request !== "function" || wallets.some(w => w.provider === provider)) continue;
+          const isEpix = provider.isEpixWallet || (kit && rdns === kit.EPIX_WALLET_RDNS);
+          if (wallets[0]?.native && provider === native.ethereum) continue;
+          wallets.push({name: isEpix ? "Epix Wallet" : name, provider});
+        }
+        if (wallets.length < 2) return wallets[0] || {};
+        const choices = wallets.map((w, i) => ({caption: w.name || "Web3 wallet", value: "wallet-" + i}));
+        const selected = await this.choice("Choose a wallet", choices);
+        return wallets[choices.findIndex(choice => choice.value === selected)];
+      }
+
+      async account({native, provider}, connect) {
+        this.check();
+        if (!native) {
+          const accounts = await provider.request({method: connect ? "eth_requestAccounts" : "eth_accounts"});
+          if (typeof accounts?.[0] !== "string") throw new Error("No account");
+          return {account: accounts[0].toLowerCase()};
+        }
+        if (connect) await provider.enable(creatorChain);
+        this.check();
+        const key = await provider.getKey(creatorChain);
+        return {account: creatorHex(key.address), identity: key.bech32Address};
+      }
+
+      async signWallet() {
+        const wallet = await this.selectWallet();
+        if (!wallet) return {error: "cancelled"};
+        if (!wallet.provider) return {error: "Open this Xite with Epix Wallet or a Web3 wallet."};
+        const {account, identity} = await this.account(wallet, true);
+        if (!/^0x[0-9a-f]{40}$/.test(account) || /^0x0+$/.test(account)) throw new Error("Invalid wallet address");
+        const {kind, subject} = this.request;
+        const prepared = await this.command("creatorPrepare", {kind, account, subject});
+        const payload = "EpixNet creator proof v2\nSource: " + subject.source + "\nScope: " + subject.scope +
+          "\nItem: " + subject.id + "\nRevision SHA-256: " + subject.revision + "\nWallet: " + account;
+        if (prepared?.account !== account || prepared.payload !== payload ||
+            !pickerAddress(prepared.identity) || prepared.identity.length !== 43 ||
+            (wallet.native && prepared.identity !== identity)) throw new Error("Unexpected wallet message");
+        const confirmAccount = async () => {
+          const active = await this.account(wallet, false);
+          this.check();
+          if (active.account !== account || active.identity !== identity) throw new Error("Wallet account changed");
+        };
+        await confirmAccount();
+        this.check();
+        const message = new TextEncoder().encode(payload);
+        const signature = wallet.native
+          ? creatorHex(await wallet.provider.signEthereum(creatorChain, identity, message, "message"))
+          : await wallet.provider.request({method: "personal_sign", params: [creatorHex(message), account]});
+        if (typeof signature !== "string" || !/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error("Invalid signature");
+        await confirmAccount();
+        const proof = {v: 2, kind, account, signature: signature.toLowerCase()};
+        if (await this.command("creatorVerify", {subject, proof}) !== true) throw new Error("Unverified proof");
+        return proof;
+      }
+    }
+
+    // The page supplies a sale intent, never a provider, a caller account,
+    // a contract address or transaction bytes. Only the native host chooses
+    // the network and constructs a transaction against the pinned contract.
+    const saleText = (s, pattern) => typeof s === "string" && pattern.test(s);
+    const saleHash = s => saleText(s, /^0x[0-9a-f]{64}$/);
+    const saleDigest = s => saleText(s, /^[0-9a-f]{64}$/);
+    const saleAddress = s => saleText(s, /^0x[0-9a-f]{40}$/) && s !== "0x" + "0".repeat(40);
+    const saleAmount = s => saleText(s, /^[1-9]\d{0,38}$/) && BigInt(s) < (1n << 128n);
+
+    function purchaseProof(subject, proof) {
+      if (proof?.v !== 2 || !creatorRequest({...proof, subject})) return null;
+      const {v, kind, xid, author, account, signature} = proof;
+      if (kind === "wallet") {
+        return saleAddress(account) && saleText(signature, /^0x[0-9a-f]{130}$/) ? {v, kind, account, signature} : null;
+      }
+      return saleText(signature, /^[A-Za-z0-9+/]{87}=$/) ? {v, kind, xid, author, signature} : null;
+    }
+
+    function purchaseIntent({wrapper_nonce, params}) {
+      if (!window.wrapper_nonce || wrapper_nonce !== window.wrapper_nonce) return null;
+      const {action, item, id, recipient} = params || {};
+      if (action === "create") {
+        const {digest, price, payout, single, secret} = params;
+        const proof = purchaseProof(params.subject, params.proof);
+        if (!proof || !saleDigest(digest) || !saleAmount(price) || typeof single !== "boolean" ||
+            !(payout === "" || saleAddress(payout)) || !saleText(secret, /^[A-Za-z0-9+/]{43}=$/)) return null;
+        const {source, scope, id, revision} = params.subject;
+        return {action, subject: {source, scope, id, revision}, proof, digest, price, payout, single, secret};
+      }
+      if (!saleHash(id) || !saleText(item, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/)) return null;
+      if (action === "close") return {action, item, id};
+      if (action !== "buy" || !saleText(recipient, /^[A-Za-z0-9+/]{1622}==$/)) return null;
+      return {action, item, id, recipient};
+    }
+
+    class PurchaseError extends Error {}
+
+    function purchaseCheck(ok, message = "Unexpected sale details. Check the offer and network.") {
+      if (!ok) throw new PurchaseError(message);
+    }
+
+    function validatePurchaseIntent(request, account, sale) {
+      if (request.action !== "buy") purchaseCheck(sale.seller === account);
+      if (request.action !== "create") {
+        purchaseCheck(request.id === sale.id && request.item === sale.subject.id);
+        return;
+      }
+      purchaseCheck(request.price === sale.price && request.single === sale.single &&
+        (request.payout || account) === sale.payout && request.digest === sale.digest);
+      purchaseCheck(Object.entries(request.subject).every(([key, value]) => sale.subject[key] === value));
+      purchaseCheck(Object.entries(request.proof).every(([key, value]) => sale.proof[key] === value));
+    }
+
+    function validatePurchase(request, account, caller, prepared) {
+      const {sale, value, data} = prepared || {};
+      purchaseCheck(sale && saleHash(sale.id) && saleDigest(sale.digest) && saleAmount(sale.price) &&
+        typeof sale.single === "boolean" && saleText(sale.chain, /^0x[1-9a-f][0-9a-f]{0,15}$/));
+      purchaseCheck(saleAddress(sale.contract) && saleAddress(sale.seller) && saleAddress(sale.payout));
+      purchaseCheck(sale.subject?.source === caller && purchaseProof(sale.subject, sale.proof));
+      purchaseCheck(sale.proof.kind !== "wallet" || sale.proof.account === sale.seller);
+      validatePurchaseIntent(request, account, sale);
+      const methods = {create: /^0xa0104e7f[0-9a-f]{256}$/, buy: /^0x9b6ec0db[0-9a-f]{2624}$/, close: /^0x39c79e0c[0-9a-f]{64}$/};
+      purchaseCheck(saleText(data, methods[request.action]));
+      purchaseCheck(request.action === "create" || data.slice(10, 74) === sale.id.slice(2));
+      purchaseCheck(value === (request.action === "buy" ? "0x" + BigInt(sale.price).toString(16) : "0x0"));
+      return {from: account, to: sale.contract, chainId: sale.chain, data, value};
+    }
+
+    function purchasePrice(price) {
+      const decimals = price.slice(-18).padStart(18, "0");
+      let digits = decimals.length;
+      while (digits && decimals[digits - 1] === "0") digits--;
+      return (price.slice(0, -18) || "0") + (digits ? "." + decimals.slice(0, digits) : "") + " EPIX";
+    }
+
+    function purchaseReview(action, prepared, account, xid) {
+      const {sale} = prepared;
+      const amount = purchasePrice(sale.price);
+      const title = {create: "Create sale?", close: "Close sale?", buy: "Pay " + amount + "?"};
+      const warning = {
+        create: "The creator proof, digest and terms become public. EpixNet will store the delivery secret locally and EVX can send it encrypted to paying buyers.",
+        buy: "Your linked public encryption key will be public on chain. Payment is immediate. Delivery requires the seller’s node. No automatic refunds.",
+        close: "This stops further payments. Buyers keep their existing access."
+      };
+      const field = (label, value) => {
+        const plain = value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        return "<div>" + label + ": <bdi>" + plain + "</bdi></div>";
+      };
+      return "<section class='creator-review purchase-review'><b>" + title[action] + "</b>" +
+        "<p>" + warning[action] + " Network fees apply.</p>" +
+        field("Price per purchase", amount) + field("Limit", sale.single ? "One buyer" : "Unlimited buyers") +
+        (action === "buy" ? field("Deliver to", xid) : "") +
+        field("Creator", sale.proof.kind === "wallet" ? sale.proof.account : sale.proof.xid) + field("Item", sale.subject.id) +
+        field("Your wallet", account) + field("Seller", sale.seller) + field("Payout", sale.payout) +
+        field("Contract", sale.contract) + field("Chain ID", sale.chain) +
+        "<details><summary>Details</summary>" + field("Source Xite", sale.subject.source) +
+        field("Scope", sale.subject.scope) + field("Revision", sale.subject.revision) +
+        field("Digest", sale.digest) + field("Offer", sale.id) + "</details></section>";
+    }
+
+    class PurchaseSigning extends CreatorSigning {
+      constructor(wrapper, request) {
+        super(wrapper, request, 240000);
+        this.xid = wrapper.xite_info?.xid_directory;
+        this.signer = wrapper.xite_info?.auth_address;
+      }
+
+      check() {
+        super.check();
+        const {action, subject, proof} = this.request;
+        const site = this.wrapper.xite_info;
+        purchaseCheck(site.auth_address === this.signer && site.xid_directory === this.xid);
+        if (action === "buy") purchaseCheck(pickerAddress(this.signer) &&
+          saleText(this.xid, /^[a-z0-9][a-z0-9-]{0,63}\.epix$/), "Select a linked xID before purchasing.");
+        if (action === "create") {
+          purchaseCheck(subject.source === this.caller);
+          purchaseCheck(proof.kind !== "xid" || (proof.author === this.signer && proof.xid === this.xid));
+        }
+      }
+
+      async confirmWallet() {
+        const active = await this.account(this.wallet, false);
+        this.check();
+        purchaseCheck(active.account === this.accountId, "The wallet account changed.");
+        const chain = await this.wallet.provider.request({method: "eth_chainId"});
+        this.check();
+        purchaseCheck(chain === this.tx.chainId, "Select the sales network in your wallet.");
+      }
+
+      async prepare() {
+        const {account} = await this.account(this.wallet, true);
+        purchaseCheck(saleAddress(account));
+        this.accountId = account;
+        const prepared = await this.command("purchasePrepare", {...this.request, account});
+        this.tx = validatePurchase(this.request, account, this.caller, prepared);
+        if (this.request.action === "buy") {
+          const {subject, proof} = prepared.sale;
+          purchaseCheck(await this.command("creatorVerify", {subject, proof}) === true, "This creator could not be verified.");
+        }
+        await this.confirmWallet();
+        return prepared;
+      }
+
+      async register(prepared) {
+        const params = {...this.request, account: this.accountId, id: prepared.sale.id};
+        const result = await this.command("purchaseRegister", params);
+        purchaseCheck(JSON.stringify(result) === JSON.stringify(prepared), "Sale registration changed. Check the offer.");
+        await this.confirmWallet();
+      }
+
+      async pause() {
+        let timer;
+        const wait = new Promise(resolve => { timer = window.setTimeout(resolve, 1500); });
+        try { await Promise.race([wait, this.stopped]); }
+        finally { window.clearTimeout(timer); }
+        this.check();
+      }
+
+      async receipt(hash) {
+        while (Date.now() < this.deadline) {
+          this.check();
+          const receipt = await this.wallet.provider.request({method: "eth_getTransactionReceipt", params: [hash]});
+          if (receipt) {
+            purchaseCheck(receipt.transactionHash === hash);
+            purchaseCheck(receipt.status === "0x1", "Transaction failed. Check the receipt and network fees in your wallet.");
+            return;
+          }
+          await this.pause();
+        }
+        throw new PurchaseError("Confirmation delayed. Check your wallet before sending another transaction.");
+      }
+
+      async sync(id) {
+        // A successful receipt may precede finality. The persisted EVX
+        // permit also covers a closed browser or delayed confirmation.
+        const until = Date.now() + 35000;
+        do {
+          if (await this.command("purchaseSync", {id}) === true) return;
+          await this.pause();
+        } while (Date.now() < until);
+      }
+
+      async sign() {
+        const connect = await this.choice("Connect a wallet to review a sale for <bdi>" + this.caller +
+          "</bdi>? A transaction needs a separate approval.", [{caption: "Connect wallet", value: "connect"}]);
+        if (connect !== "connect") return {error: "cancelled"};
+        this.check();
+        this.wallet = await this.selectWallet(true);
+        if (!this.wallet) return {error: "cancelled"};
+        purchaseCheck(this.wallet.provider, "Open this Xite with a Web3 wallet.");
+        const prepared = await this.prepare();
+        const action = this.request.action;
+        const title = purchaseReview(action, prepared, this.accountId, this.xid);
+        const consent = await this.choice(title, [{caption: "Continue to wallet", value: "submit"}]);
+        if (consent !== "submit") return {error: "cancelled"};
+        await this.confirmWallet();
+        if (action === "create") await this.register(prepared);
+        this.check();
+        this.submitting = true;
+        const hash = await this.wallet.provider.request({method: "eth_sendTransaction", params: [this.tx]});
+        purchaseCheck(saleHash(hash), "Check your wallet for this transaction before trying again.");
+        await this.receipt(hash);
+        if (action === "create") await this.sync(prepared.sale.id);
+        return {hash};
+      }
+
+      failure(error) {
+        if (error instanceof PurchaseError) return error.message;
+        if (error?.code === 4001 && !this.submitting) return "cancelled";
+        if (this.submitting) return "Confirmation unavailable. Check your wallet before sending another transaction.";
+        return "Could not prepare the transaction. Check the sale, wallet and network.";
+      }
+    }
+
+    Wrapper.prototype.actionWalletRequest = async function (message) {
+      if (!Number.isSafeInteger(message.id) || message.id < 0 || message.id >= 1000000) return false;
+      const reply = result => this.sendInner({cmd: "response", to: message.id, result});
+      const purchase = message.cmd === "wrapperPurchase";
+      const request = purchase ? purchaseIntent(message) : creatorRequest(message.params);
+      if (!request || this.creatorSigning) return reply({error: "Invalid or pending wallet request."});
+      const Signing = purchase ? PurchaseSigning : CreatorSigning;
+      const signing = this.creatorSigning = new Signing(this, request);
+      let result;
+      try {
+        result = await signing.run();
+        signing.check();
+      } catch (error) {
+        // Provider errors may carry private account details.
+        if (purchase) result = {error: signing.failure(error)};
+        else if (Date.now() >= signing.deadline) result = {error: "Signing timed out. Start again."};
+        else if (signing.cancelled || error?.code === 4001) result = {error: "cancelled"};
+        else result = {error: "Could not sign this revision. Check your selected identity or wallet."};
+      } finally {
+        this.creatorSigning = null;
+      }
+      if (signing.sameDocument()) return reply(result);
     };
 
     Wrapper.prototype.toRelativeQuery = function (query) {
@@ -3197,6 +4226,18 @@ if (window.getComputedStyle(document.body).transform) {
         " seconds each. Fuel limit " + esc(budget.fuel) + ".</small></details></section>";
     };
 
+    Wrapper.prototype.evxPurchaseConsent = function (decl, names) {
+      if (names.some(function (name) {
+        var declared = decl.programs[name];
+        return declared && declared.usable && Array.isArray(declared.capabilities) &&
+          declared.capabilities.includes("purchases.fulfill");
+      })) {
+        return "<br><br><b>Deliver purchases in the background</b><br>" +
+          "EpixNet can check payments for offers you approve on this Xite and publish encrypted access for buyers, even after you close this page.";
+      }
+      return "";
+    };
+
     // The consent text, built only from the inspect payload and escaped
     // field by field with a strict local escaper (not toHtmlSafe, which
     // re-enables <br>, <b>, <u>, <i> and <small>), so a publisher-chosen
@@ -3332,6 +4373,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       body += "<br><small>Xite: <b>" + esc(payload.xite) + "</b> &middot; Publisher: " + esc(payload.publisher) + "</small>";
       body += "<br><small>Integrity: " + esc(payload.integrity) + " &middot; Declaration: " + esc(String(payload.declaration_digest).slice(0, 16)) + "\u2026</small>";
+      body += this.evxPurchaseConsent(decl, names);
       if (tracker === void 0) tracker = this.evxTrackerConsent(payload);
       if (tracker) {
         body += this.evxTrackerFeedHtml(tracker);
@@ -3624,7 +4666,8 @@ if (window.getComputedStyle(document.body).transform) {
           safe.focus();
         }
       }
-      return $(".notification").scrollLeft(0);
+      $(".notification").scrollLeft(0);
+      return elem;
     };
 
     // A page's confirm and prompt each get their own toast, keyed by the
@@ -4002,6 +5045,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onOpenWebsocket = function (e) {
+      this.pending_socket_close = null;
       if (this.ws_lost_timer) {
         clearTimeout(this.ws_lost_timer);
         this.ws_lost_timer = null;
@@ -4045,9 +5089,12 @@ if (window.getComputedStyle(document.body).transform) {
       // Nav-icon / tab notification badge: fetch the current unread total now
       // and keep it fresh on a light timer (the count is cheap on the node).
       this.pollNotificationCount();
+      if (this.sync_badge) this.pollConnectionStatus();
       if (!this.notif_poll_timer) {
         this.notif_poll_timer = setInterval(((function (_this) {
           return function () {
+            if (_this.sync_badge) _this.pollConnectionStatus();
+            _this.pollModifiedFiles();
             return _this.pollNotificationCount();
           };
         })(this)), 5000);
@@ -4061,11 +5108,160 @@ if (window.getComputedStyle(document.body).transform) {
       })(this)), 2000);
     };
 
+    // Recheck the node's authenticated connections after a foreground wake
+    // or a missed serverChanged event, independently of this Xite's hosts.
+    Wrapper.prototype.pollConnectionStatus = function () {
+      if (document.hidden || window.resolving_host || !this.ws || !this.ws.connected ||
+          !this.ws.ws || this.ws.ws.readyState !== 1) return;
+      var probe = this.connection_probe = {};
+      this.ws.cmd("connectionStatus", [], (result) => {
+        if (this.connection_probe !== probe || !result || typeof result.connected !== "boolean") return;
+        this.peer_connected = result.connected;
+        this.renderSyncStatus();
+      });
+    };
+
+    Wrapper.prototype.renderSyncStatus = function () {
+      // Per-file events contain only a partial snapshot.
+      var snapshot = this.xite_info;
+      if (snapshot && typeof snapshot.initial_sync === "boolean" && snapshot !== this.sync_info) {
+        this.sync_info = snapshot;
+        if (snapshot.address === (this.address || window.address) && !this.sync_complete &&
+            !(this.server_info && Number.isInteger(this.server_info.connected_peers)) &&
+            (snapshot.sync_step === "checking" || snapshot.sync_step === "receiving")) {
+          this.connection_probe = null;
+          this.peer_connected = true;
+        }
+      }
+      var panel = this.sync_panel, info = this.sync_info, server = this.server_info;
+      var badge = this.sync_badge;
+      if (!panel || !server) return;
+      var tor = server.tor_status, percent = server.tor_bootstrap_percent;
+      var network = server.network_status || {}, i2p = network.i2p || {};
+      var i2pReady = i2p.enabled && i2p.phase === "Ready";
+      var i2pStarting = i2p.enabled && /^Starting/.test(i2p.phase);
+      var torReady = tor === "Always" || tor === "OK";
+      var booting = !i2pReady && tor === "Bootstrapping";
+      var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
+      var waitingI2p = !torReady && i2pStarting;
+      var needsRoute = !i2pReady && (booting || waitingI2p || tor === "Failed" || tor === "Recovering");
+      var offline = server.offline || (this.ws && !this.ws.connected && !this.pending_socket_close);
+      // Tor can be optional. A different route may still have live peers.
+      if (offline || (needsRoute && !Number.isInteger(server.connected_peers))) {
+        this.connection_probe = null;
+        this.peer_connected = false;
+      }
+      // Only finish a dialog that was already showing progress. Remember a
+      // warm connection even if serverInfo arrives before the Xite snapshot.
+      var connected = this.peer_connected;
+      if (connected && panel.hidden) this.sync_complete = true;
+      if (this.loading.screen_visible) {
+        // A first visit already has a full-screen download indicator.
+        panel.hidden = true;
+        if (badge) badge.hidden = true;
+        var meter = document.querySelector(".loading-tor");
+        if (meter) {
+          meter.hidden = !booting || !this.loading.tor_waiting;
+          if (!meter.hidden) {
+            meter.querySelector("span").textContent = measured ? percent + "%" : "";
+            var bar = meter.querySelector("progress");
+            if (measured) bar.value = percent;
+            else bar.removeAttribute("value");
+          }
+        }
+        return;
+      }
+      if (!info || info.address !== (this.address || window.address) || window.resolving_host ||
+          !info.settings || !info.settings.serving || info.update_phase === "deleting") {
+        panel.hidden = true;
+        if (badge) badge.hidden = true;
+        return;
+      }
+      var step = info.sync_step;
+      var withRoute = needsRoute || tor === "Always" || i2pReady;
+      if (badge) {
+        var trying = booting || waitingI2p || tor === "Recovering" || step === "connecting" || step === "verifying" ||
+          (info.initial_sync && info.sync_status === "waiting" && !this.sync_complete);
+        var failed = tor === "Failed" && !i2pReady && !waitingI2p;
+        var state = connected ? "connected" : !offline && !failed && trying ? "connecting" : "offline";
+        badge.hidden = !!connected;
+        if (badge.dataset.state !== state) {
+          badge.dataset.state = state;
+          var label = state === "connecting" ? "Connecting to the network" : "No peers connected";
+          if (!connected) badge.setAttribute("aria-label", label);
+          badge.parentElement.title = connected ? "" : label;
+        }
+      }
+      // Once connected, or manually collapsed, keep subsequent background
+      // checks and reconnects in the signal alone. Never wait for files.
+      if (this.sync_complete || this.sync_dismissed || (!info.initial_sync && panel.hidden)) {
+        if (!connected || this.sync_dismissed) panel.hidden = true;
+        return;
+      }
+      var title, detail, index, count;
+      if (connected) {
+        step = "complete";
+        title = "Connected";
+        detail = "Peer verified.";
+        count = "100%";
+        index = 3;
+        this.sync_complete = true;
+        setTimeout(function () { panel.hidden = true; }, 1000);
+      } else if (offline) {
+        step = "offline";
+        title = "Offline mode";
+        detail = "Showing saved content.";
+        index = 0;
+      } else if (needsRoute) {
+        step = booting ? "tor" : waitingI2p ? "private" : "retry";
+        title = waitingI2p ? "Connecting privately" : booting ? "Connecting to Tor" : "Reconnecting to Tor";
+        detail = "Showing saved content until a peer responds.";
+        if (measured) count = "Tor " + percent + "%";
+        index = 0;
+      } else if (!step && info.sync_status === "failed") {
+        step = "retry";
+        title = "Waiting to retry";
+        detail = "No peer responded. Showing saved content.";
+        index = 1;
+      } else if (step === "verifying") {
+        title = "Verifying a peer";
+        detail = "Checking the peer’s identity.";
+        index = 2;
+      } else if (step === "connecting" || (withRoute && info.sync_status === "waiting")) {
+        step = "connecting";
+        title = "Connecting to peers";
+        detail = i2pReady && !torReady ? "I2P is ready. Waiting for a peer." :
+          tor === "Always" ? "Tor is ready. Waiting for a peer." : "Showing saved content while peers respond.";
+        index = 1;
+      } else {
+        panel.hidden = true;
+        return;
+      }
+      var first = withRoute || index === 0 ? 0 : 1;
+      var heading = panel.querySelector("strong");
+      if (heading.textContent !== title) heading.textContent = title;
+      panel.querySelector(".sync-detail").textContent = detail;
+      panel.querySelector(".sync-count").textContent = count ||
+        (step === "retry" || step === "offline" ? "" : "Step " + (index + 1 - first) + " of " + (3 - first));
+      panel.querySelectorAll("i").forEach(function (bar, i) {
+        bar.hidden = i < first;
+        bar.className = i < index ? "done" : i === index ? "active" : "";
+      });
+      panel.dataset.step = step;
+      panel.hidden = false;
+    };
+
     Wrapper.prototype.setServerInfo = function (server_info) {
       if (!server_info || typeof server_info !== "object" || Array.isArray(server_info) || server_info.error) {
         return;
       }
       this.server_info = server_info;
+      // A busy dashboard and a Xite with no hosts share the same node.
+      if (Number.isInteger(server_info.connected_peers) && server_info.connected_peers >= 0) {
+        this.connection_probe = null;
+        this.peer_connected = server_info.connected_peers > 0;
+      }
+      if (this.sync_panel) this.renderSyncStatus();
       return this.updateTheme();
     };
 
@@ -4094,6 +5290,15 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      this.creatorSigning?.cancel();
+      var pending = this.pending_socket_close = {};
+      this.modified_scan = null;
+      this.modified_scan_due = 0;
+      this.publish_probe = null;
+      if (this.publishing_root) this.retry_root = !this.xite_info?.publish_pending;
+      this.publishing_root = null;
+      this.connection_probe = null;
+      if (this.sync_panel) this.sync_panel.hidden = true;
       this.wrapperWsInited = false;
       this.clearIframeReload();
       this.iframe_recovery_pending = false;
@@ -4105,9 +5310,15 @@ if (window.getComputedStyle(document.body).transform) {
           // has no timeout), and it makes the following open report a recovery
           // from an outage the user never saw. Reconnected means nothing to
           // report.
-          if (_this.ws.connected) {
+          if (_this.ws.connected || _this.pending_socket_close !== pending) {
             return;
           }
+          _this.pending_socket_close = null;
+          _this.peer_connected = false;
+          // A departing page closes its local socket while the node stays
+          // connected. Show loss only if this page outlives the socket grace
+          // period. Explicit peer losses still render on the first update.
+          if (_this.sync_badge) _this.renderSyncStatus();
           _this.sendInner({
             "cmd": "wrapperClosedWebsocket"
           });
@@ -4187,40 +5398,42 @@ if (window.getComputedStyle(document.body).transform) {
       return this.loading.showResolveStatus(status);
     };
 
+    Wrapper.prototype.xiteOrigin = function (reference) {
+      var dotted = /\.epix$/i.test(reference);
+      var label = dotted ? reference.slice(0, -5) : reference;
+      var folded = label.toLowerCase();
+      var charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+      // Legacy addresses allow uniform case. The 32-byte Bech32m format
+      // is lowercase with four zero padding bits in its final data word.
+      var native = label.length === 63;
+      var canonicalCase = label === folded || (!native && label === label.toUpperCase());
+      if ((native || label.length === 43) && canonicalCase &&
+          /^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i.test(label) &&
+          (!native || "qs".includes(label.at(-7)))) {
+        var values = [3, 3, 3, 3, 0, 5, 16, 9, 24];
+        for (var i = 5; i < folded.length; i++) values.push(charset.indexOf(folded[i]));
+        var checksum = 1;
+        var generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        for (var value of values) {
+          var high = checksum >>> 25;
+          checksum = ((checksum & 0x1ffffff) << 5) ^ value;
+          for (var bit = 0; bit < 5; bit++) {
+            if ((high >>> bit) & 1) checksum ^= generators[bit];
+          }
+        }
+        if (checksum === (native ? 0x2bc830a3 : 1)) return folded + ".epix";
+      }
+      // Address-shaped labels are never xID names, including bad checksums.
+      if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}$/.test(folded)) return null;
+      if (dotted && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(folded)) return folded + ".epix";
+      return null;
+    };
+
     // Legacy path-form xite links already redirect when followed. Give native
     // hover, copy and open-in-new-tab actions that same destination beforehand.
     // The server still validates navigation and enforces origin permissions.
     Wrapper.prototype.canonicalXiteLink = function (href, base, documentUrl, target) {
-      function xiteOrigin(reference) {
-        var dotted = /\.epix$/i.test(reference);
-        var label = dotted ? reference.slice(0, -5) : reference;
-        var folded = label.toLowerCase();
-        var charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-        // Legacy addresses allow uniform case. The 32-byte Bech32m format
-        // is lowercase with four zero padding bits in its final data word.
-        var native = label.length === 63;
-        var canonicalCase = label === folded || (!native && label === label.toUpperCase());
-        if ((native || label.length === 43) && canonicalCase &&
-            /^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i.test(label) &&
-            (!native || "qs".includes(label.at(-7)))) {
-          var values = [3, 3, 3, 3, 0, 5, 16, 9, 24];
-          for (var i = 5; i < folded.length; i++) values.push(charset.indexOf(folded[i]));
-          var checksum = 1;
-          var generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-          for (var value of values) {
-            var high = checksum >>> 25;
-            checksum = ((checksum & 0x1ffffff) << 5) ^ value;
-            for (var bit = 0; bit < 5; bit++) {
-              if ((high >>> bit) & 1) checksum ^= generators[bit];
-            }
-          }
-          if (checksum === (native ? 0x2bc830a3 : 1)) return folded + ".epix";
-        }
-        // Address-shaped labels are never xID names, including bad checksums.
-        if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}$/.test(folded)) return null;
-        if (dotted && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(folded)) return folded + ".epix";
-        return null;
-      }
+      const xiteOrigin = Wrapper.prototype.xiteOrigin;
       if (typeof href !== "string" || !href || href !== href.trim() ||
           /^[?#]/.test(href) || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href) ||
           /[\x00-\x1f\x7f\\]/.test(href)) return null;
@@ -4364,6 +5577,9 @@ if (window.getComputedStyle(document.body).transform) {
     // recovery was the old document's: released, so its late reply cannot
     // navigate the new one.
     Wrapper.prototype.newInnerDocument = function () {
+      this.creatorSigning?.cancel();
+      if (this.releasePicker) this.releasePicker();
+      this.pickerReady = null;
       this.inner_generation = (this.inner_generation || 0) + 1;
       this.inner_ready = false;
       this.wrapperWsInited = false;
@@ -4401,6 +5617,7 @@ if (window.getComputedStyle(document.body).transform) {
       // The node's waiting placeholder never speaks the frame protocol: a
       // document that does is the xite, whatever the last one reported.
       this.inner_load_state = null;
+      this.dismissLoadingScreen(this.xite_info);
       return this.announceWebsocket();
     };
 
@@ -4423,7 +5640,12 @@ if (window.getComputedStyle(document.body).transform) {
         // Marked before posting: a page that answers the announcement with
         // another innerReady is not announced to twice.
         this.wrapperWsInited = true;
-        return this.sendInner({ "cmd": "wrapperOpenedWebsocket" });
+        return this.sendInner({
+          cmd: "wrapperOpenedWebsocket",
+          filePicker: this.canPickFile(),
+          multipleFiles: this.canPickFile(),
+          xitePicker: !!this.xitePickerMode()
+        });
       }
     };
 
@@ -4438,6 +5660,19 @@ if (window.getComputedStyle(document.body).transform) {
       if (!src || src === "about:blank") return false;
       if (this.inner_load_state) return false;
       return true;
+    };
+
+    // A slow subresource can hold the frame's load event indefinitely.
+    // Once the node verifies the clone, EpixFrame's handshake also proves
+    // the real document has replaced the waiting page. Either can arrive first.
+    Wrapper.prototype.dismissLoadingScreen = function (info) {
+      if (!this.loading.screen_visible || window.resolving_host || !info || !info.settings) return;
+      if (!this.inner_loaded && this.inner_ready && info.clone_status && info.clone_status.state === "complete") {
+        this.inner_loaded = this.loadingDocumentReady();
+      }
+      if (this.inner_loaded && info.settings.size > 0 && info.settings.size <= info.size_limit * 1024 * 1024) {
+        this.loading.hideScreen();
+      }
     };
 
     Wrapper.prototype.setInnerLoadState = function (state) {
@@ -4480,18 +5715,8 @@ if (window.getComputedStyle(document.body).transform) {
       if (window.resolving_host) {
         return; // the iframe is blank; there is no xite to ask about yet
       }
-      // The iframe often finishes AFTER the first siteInfo response has
-      // already been handled (with inner_loaded still false, so the screen
-      // was not hidden). Without this re-check the overlay only goes away on
-      // the next xite event - typically the announce finishing seconds later -
-      // and until then it invisibly swallows every click on the page.
-      if (this.inner_loaded && this.xite_info && this.loading.screen_visible && this.xite_info.settings &&
-          this.xite_info.settings.size > 0 &&
-          this.xite_info.settings.size < this.xite_info.size_limit * 1024 * 1024) {
-        this.log("Inner loaded with siteInfo already in - hiding loading screen");
-        this.loading.hideScreen();
-      }
-      if (!this.inner_ready) {
+      this.dismissLoadingScreen(this.xite_info);
+      if (!this.fileManager && !this.inner_ready) {
         this.probeInner();
       }
       if (this.ws.ws.readyState === 1 && !this.xite_info) {
@@ -4573,19 +5798,37 @@ if (window.getComputedStyle(document.body).transform) {
       window.document.title = next + title;
     };
 
+    Wrapper.prototype.setXiteFavicon = function (path) {
+      var root = window.xite_root;
+      var icon;
+      try {
+        icon = new URL(path, window.location.origin + root);
+      } catch (_) {
+        return;
+      }
+      // A manifest names a file relative to this xite, including on deep links.
+      if (icon.origin !== window.location.origin || !icon.pathname.startsWith(root) ||
+          icon.pathname === root || icon.href === this._orig_favicon) return;
+      this._orig_favicon = icon.href;
+      if (!this.notif_count) this.applyFaviconBadge();
+    };
+
     Wrapper.prototype.applyFaviconBadge = function () {
       try {
         var count = this.notif_count || 0;
-        var id = "epix-notif-favicon";
-        // Remember the tab's original icon the first time we touch it, so zero
-        // restores it instead of leaving a stale red badge.
+        // Share one link with the server-rendered icon. A manifest arriving
+        // during a badge changes only the icon to restore when it clears.
+        var link = document.querySelector("link[rel~='icon']");
         if (this._orig_favicon === undefined) {
-          var cur = document.querySelector("link[rel~='icon']:not(#" + id + ")");
-          this._orig_favicon = (cur && cur.href) ? cur.href : "/uimedia/img/favicon.ico";
+          this._orig_favicon = (link && link.href) ? link.href : "/uimedia/img/favicon.ico";
         }
-        var link = document.getElementById(id);
+        if (!link) {
+          link = document.createElement("link");
+          link.rel = "icon";
+          document.head.appendChild(link);
+        }
         if (count <= 0) {
-          if (link) {
+          if (link.href !== this._orig_favicon) {
             link.href = this._orig_favicon;
           }
           return;
@@ -4604,12 +5847,6 @@ if (window.getComputedStyle(document.body).transform) {
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(label, size / 2, size / 2 + 1);
-        if (!link) {
-          link = document.createElement("link");
-          link.id = id;
-          link.rel = "icon";
-          document.head.appendChild(link);
-        }
         link.href = canvas.toDataURL("image/png");
       } catch (e) {
         // Canvas unsupported: the nav-icon and title badges still work.
@@ -4645,6 +5882,7 @@ if (window.getComputedStyle(document.body).transform) {
           }
           _this.address = xite_info.address;
           _this.setXiteInfo(xite_info);
+          _this.updateProgress(xite_info);
           if (xite_info.settings.size > xite_info.size_limit * 1024 * 1024 && !_this.loading.screen_visible) {
             _this.displayConfirm("Xite is larger than allowed: " + ((xite_info.settings.size / 1024 / 1024).toFixed(1)) + "MB/" + xite_info.size_limit + "MB", "Set limit to " + xite_info.next_size_limit + "MB", function () {
               return _this.ws.cmd("siteSetLimit", [xite_info.next_size_limit], function (res) {
@@ -4672,6 +5910,8 @@ if (window.getComputedStyle(document.body).transform) {
           !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.epix$/.test(domain)) return;
       var url = new URL(window.location.href);
       if (url.protocol !== "http:" && url.protocol !== "https:") return;
+      // Keep the exact origin and address path the picker caller pinned.
+      if (url.search === "?pick=1") return;
       if (url.hostname === address || url.hostname === address + ".epix") {
         // Different origins cannot use replaceState. Replace this history
         // entry once; the new wrapper joins the same node download.
@@ -4692,12 +5932,15 @@ if (window.getComputedStyle(document.body).transform) {
 
     Wrapper.prototype.setXiteInfo = function (xite_info) {
       var ref, ref1, ref2, ref3;
-      // On a first network visit, the manifest arrives after the wrapper was
-      // rendered. Apply its hint without replacing an explicit xite choice.
-      var viewport = xite_info.content && xite_info.content.viewport;
-      if (xite_info.address === (this.address || window.address) &&
-          !this.is_viewport_changed && typeof viewport === "string" && viewport.trim()) {
-        this.setViewport(viewport);
+      // On a first network visit, the manifest can arrive after the wrapper
+      // was rendered. Apply its hints only for the active xite.
+      if (!this.fileManager && xite_info.address === (this.address || window.address) && xite_info.content) {
+        var viewport = xite_info.content.viewport;
+        if (!this.is_viewport_changed && typeof viewport === "string" && viewport.trim()) {
+          this.setViewport(viewport);
+        }
+        var favicon = xite_info.content.favicon;
+        if (typeof favicon === "string" && favicon.trim()) this.setXiteFavicon(favicon);
       }
       // Clone progress carries only settings.size, not an authoritative
       // permissions/identity snapshot. Preserve fields from the latest full
@@ -4708,6 +5951,27 @@ if (window.getComputedStyle(document.body).transform) {
           settings: $.extend({}, this.xite_info.settings, xite_info.settings),
           content: $.extend({}, this.xite_info.content, xite_info.content)
         });
+      }
+      // A final worker callback can arrive after the node verified the
+      // clone. Keep the verified state for this attempt while still applying
+      // any other settings (including changed permissions) in the snapshot.
+      var previous = this.xite_info && this.xite_info.clone_status;
+      var status = xite_info.clone_status;
+      if (previous && status && (status.attempt < previous.attempt ||
+          (status.attempt === previous.attempt && previous.state === "complete" && status.state !== "complete"))) {
+        xite_info = $.extend({}, xite_info, {clone_status: previous});
+      }
+      // Discovery only advances the search. Only actual file senders get a
+      // count. A legacy snapshot includes this node in its saved peer list.
+      var peersAdded = xite_info.event && xite_info.event[0] === "peers_added";
+      if (peersAdded || (this.loading.screen_visible && !this.xite_info)) {
+        var candidates = xite_info.clone_status && xite_info.clone_status.peers;
+        var foundPeers = typeof candidates === "number" ? candidates > 0 : xite_info.peers > (peersAdded ? 0 : 1);
+        this.loading.printLine(foundPeers ? "Peers found" : "Searching for peers...");
+        if (peersAdded) {
+          this.loading.noteProgress();
+          if (foundPeers) this.loading.setStage(1, "Requesting xite information from peers.");
+        }
       }
       if (xite_info.event != null) {
         if (xite_info.event[0] === "file_added" && xite_info.bad_files) {
@@ -4781,12 +6045,6 @@ if (window.getComputedStyle(document.body).transform) {
             this.loading.setStage(this.loading.stage_index || 0, detail || "Waiting for the remaining files.", reason === "content_unverified");
             this.loading.clearWatchdog();
           }
-        } else if (xite_info.event[0] === "peers_added") {
-          this.loading.noteProgress();
-          var discovered = xite_info.clone_status && typeof xite_info.clone_status.peers === "number"
-            ? xite_info.clone_status.peers : xite_info.peers;
-          this.loading.printLine("Peers found: " + discovered);
-          if (discovered > 0) this.loading.setStage(1, "Requesting xite information from peers.");
         } else if (xite_info.event[0] === "waiting_tor") {
           this.loading.setTorWait(xite_info.tor_status || xite_info.event[1]);
         } else if (xite_info.event[0] === "tor_skipped") {
@@ -4797,8 +6055,17 @@ if (window.getComputedStyle(document.body).transform) {
       // Reconnects and newly opened tabs receive snapshots rather than the
       // earlier file_done stream. Restore their actual saved progress too.
       if (this.loading.screen_visible && xite_info.started_task_num > 0) {
-        this.loading.setTransfer(xite_info.started_task_num - Math.max(xite_info.tasks || 0, xite_info.bad_files || 0),
-          xite_info.started_task_num, xite_info.peers_serving || 0);
+        var total = xite_info.started_task_num;
+        var done = total - Math.max(xite_info.tasks || 0, xite_info.bad_files || 0);
+        // The startup updater can fetch this manifest while the clone waits
+        // for it. The retained clone counters then stay at zero until commit.
+        // Only use a matching file batch. A checking pass counts peers.
+        var batch = xite_info.progress;
+        if (xite_info.update_phase === "updating" && batch && batch.total === total &&
+            Number.isInteger(batch.done) && batch.done >= 0 && batch.done <= total) {
+          done = Math.max(done, batch.done);
+        }
+        this.loading.setTransfer(done, total, xite_info.peers_serving || 0);
       }
       if (xite_info.clone_status) {
         this.loading.showCloneStatus(xite_info.clone_status);
@@ -4807,14 +6074,6 @@ if (window.getComputedStyle(document.body).transform) {
             this.iframe_recovery_pending = true;
             this.reloadIframe();
           }
-        }
-      }
-      if (this.loading.screen_visible && !this.xite_info) {
-        if (xite_info.peers > 1) {
-          this.loading.printLine("Peers found: " + xite_info.peers);
-        } else {
-          // Show "Searching for peers..." when no peers found yet (before any failures)
-          this.loading.printLine("Searching for peers...");
         }
       }
       if (!this.xite_info && !this.loading.screen_visible && $("#inner-iframe").attr("src").replace("?wrapper=False", "").replace(/\?wrapper_nonce=[A-Za-z0-9]+/, "").indexOf("?") === -1) {
@@ -4831,10 +6090,7 @@ if (window.getComputedStyle(document.body).transform) {
           })(this));
         }
       }
-      if (this.loading.screen_visible && this.inner_loaded && xite_info.settings.size < xite_info.size_limit * 1024 * 1024 && xite_info.settings.size > 0) {
-        this.log("Loading screen visible, but inner loaded");
-        this.loading.hideScreen();
-      }
+      if (this.inner_loaded || this.inner_ready) this.dismissLoadingScreen(xite_info);
       var now_own = (ref = xite_info.settings) != null ? ref.own : void 0;
       var prev_settings = (ref1 = this.xite_info) != null ? ref1.settings : void 0;
       var was_own = prev_settings != null ? prev_settings.own : void 0;
@@ -4842,15 +6098,28 @@ if (window.getComputedStyle(document.body).transform) {
       // Refresh the "modified files - sign them" panel when the content
       // changed OR when the user just claimed the xite ("This is my xite"),
       // so the sign prompt appears immediately instead of after a refresh.
+      const wasPending = this.xite_info?.publish_pending === true;
+      this.xite_info = xite_info;
+      if (now_own && !window.ui_restrict && wasPending !== (xite_info.publish_pending === true)) {
+        this.setPublishPending(xite_info.publish_pending === true);
+      }
       if (now_own && (modified_changed || !was_own)) {
         this.updateModifiedPanel();
+      } else if (!now_own && was_own) {
+        this.modified_scan = null;
+        this.modified_result = null;
+        this.publish_probe = null;
+        this.publishing_root = null;
+        this.retry_root = false;
+        this.queued_notice = false;
+        this.infopanel.hide();
       }
       if (this.loading.screen_visible && xite_info.settings.size > xite_info.size_limit * 1024 * 1024) {
         this.log("Xite too large");
         this.loading.showTooLarge(xite_info);
       }
-      if (xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
-      this.xite_info = xite_info;
+      if (!this.fileManager && xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
+      if (this.sync_panel) this.renderSyncStatus();
       if (this.hybridSigning) this.hybridSigning.refresh();
       // Progress can arrive before the first siteInfo response. Permission
       // requests and identity storage must wait for actual settings.
@@ -4889,6 +6158,7 @@ if (window.getComputedStyle(document.body).transform) {
         return this.ws.cmd("siteSign", {
           privatekey: "stored",
           inner_path: inner_path,
+          keep_missing: true,
           update_changed_files: true
         }, onSigned);
       } else {
@@ -4898,6 +6168,7 @@ if (window.getComputedStyle(document.body).transform) {
             return _this.ws.cmd("siteSign", {
               privatekey: privatekey,
               inner_path: inner_path,
+              keep_missing: true,
               update_changed_files: true
             }, onSigned);
           };
@@ -4905,45 +6176,148 @@ if (window.getComputedStyle(document.body).transform) {
       }
     };
 
-    Wrapper.prototype.sitePublish = function (inner_path) {
-      return this.ws.cmd("sitePublish", {
-        "inner_path": inner_path,
-        "sign": false
+    Wrapper.prototype.sitePublish = function (inner_path, onFailure) {
+      if (this.publishing_root || window.ui_restrict || !this.xite_info.settings.own) return false;
+      const request = this.publishing_root = {};
+      // Discard a scan of the old draft. Keep any newer edits found while
+      // waiting for the publish response.
+      this.modified_scan = null;
+      this.publish_probe = null;
+      this.retry_root = false;
+      if (this.xite_info.publish_pending === true) this.xite_info.publish_pending = false;
+      this.renderModifiedFiles({modified_files: []});
+      this.ws.cmd("sitePublish", {inner_path, sign: false}, result => {
+        if (this.publishing_root !== request) return;
+        this.publishing_root = null;
+        if (result === "ok" && request.queued) this.xite_info.publish_pending = false;
+        this.retry_root = result !== "ok" && !request.queued && !this.xite_info.publish_pending;
+        this.modified_scan_due = 0;
+        if (this.retry_root) {
+          const failed = () => { if (this.retry_root && onFailure) onFailure(result); };
+          if (this.xite_info.publish_pending === false) this.refreshPublishStatus(failed);
+          else failed();
+        }
+        this.renderModifiedFiles(this.modified_result);
       });
+      return false;
+    };
+
+    // The node owns the retry, including across browser and node restarts.
+    // A confirmation may arrive before the original command returns.
+    Wrapper.prototype.setPublishPending = function (pending) {
+      this.publish_probe = null;
+      this.xite_info.publish_pending = pending;
+      this.retry_root = false;
+      if (pending && this.publishing_root) this.publishing_root.queued = true;
+      this.renderModifiedFiles(this.modified_result || {modified_files: []});
+    };
+
+    Wrapper.prototype.refreshPublishStatus = function (onUnavailable) {
+      if ((document.hidden && !onUnavailable) || window.ui_restrict || !this.ws?.connected ||
+          !this.xite_info?.settings?.own || this.publish_probe || this.publishing_root) return;
+      const probe = this.publish_probe = {id: this.ws.next_message_id};
+      const reply = info => {
+        if (this.ws.waiting_cb?.[probe.id] === reply) delete this.ws.waiting_cb[probe.id];
+        if (this.publish_probe !== probe) return;
+        this.publish_probe = null;
+        // Read only the queue flag. Never replay a stale siteInfo over a
+        // newer permissions snapshot, another Xite or a new publication.
+        if (window.ui_restrict || !this.xite_info.settings.own) return;
+        if (info?.settings?.own && info.address === this.xite_info.address &&
+            typeof info.publish_pending === "boolean" && info.publish_pending !== this.xite_info.publish_pending) {
+          this.setPublishPending(info.publish_pending);
+        }
+        if (onUnavailable && !this.xite_info.publish_pending) {
+          this.renderModifiedFiles(this.modified_result);
+          onUnavailable();
+        }
+      };
+      this.ws.cmd("siteInfo", {}, reply);
+    };
+
+    // Reuse the five-second status timer. One request at a time, with
+    // extra time between scans on large Xites or slow drives.
+    Wrapper.prototype.pollModifiedFiles = function () {
+      if (this.xite_info?.publish_pending === true) this.refreshPublishStatus();
+      if (Date.now() >= (this.modified_scan_due || 0)) this.updateModifiedPanel();
     };
 
     Wrapper.prototype.updateModifiedPanel = function () {
-      return this.ws.cmd("siteListModifiedFiles", [], (function (_this) {
-        return function (res) {
-          var closed, num, ref;
-          num = (ref = res.modified_files) != null ? ref.length : void 0;
-          if (num > 0) {
-            closed = _this.xite_info.settings.modified_files_notification === false;
-            _this.infopanel.show(closed);
-          } else {
-            _this.infopanel.hide();
-          }
-          if (num > 0) {
-            _this.infopanel.setTitle(res.modified_files.length + " modified file" + (num > 1 ? 's' : ''), res.modified_files.join(", "));
-            _this.infopanel.setClosedNum(num);
-            _this.infopanel.setAction("Sign & Publish", function () {
-              if (_this.hybridSigning.busy) return false;
-              if (_this.hybridSigning.requested) {
-                _this.hybridSigning.start(true);
-                return false;
-              }
-              _this.siteSign("content.json", function (res) {
-                if (res) {
-                  _this.notifications.add("sign", "done", "content.json Signed!", 5000);
-                  return _this.sitePublish("content.json");
-                }
-              });
-              return false;
-            });
-          }
-          return _this.log("siteListModifiedFiles", num, res);
-        };
-      })(this));
+      if (document.hidden || window.ui_restrict || !this.ws?.connected ||
+          !this.xite_info?.settings?.own || this.modified_scan) return;
+      const scan = this.modified_scan = { started: Date.now() };
+      this.ws.cmd("siteListModifiedFiles", { include_new: true }, result => {
+        if (this.modified_scan !== scan) return;
+        this.modified_scan = null;
+        const now = Date.now();
+        this.modified_scan_due = now + Math.min(60000, Math.max(1000, (now - scan.started) * 5));
+        if (!this.xite_info.settings.own || window.ui_restrict) return this.infopanel.hide();
+        if (!Array.isArray(result?.modified_files)) {
+          this.modified_result = {modified_files: []};
+          if (this.publishing_root || this.xite_info.publish_pending) this.renderModifiedFiles(this.modified_result);
+          else this.infopanel.hide();
+          return;
+        }
+        this.renderModifiedFiles(result);
+      });
+    };
+
+    Wrapper.prototype.renderModifiedFiles = function (result) {
+      if (window.ui_restrict || !this.xite_info.settings.own) return this.infopanel.hide();
+      this.modified_result = result;
+      const files = result.modified_files;
+      const queued = !files.length && !this.publishing_root && this.xite_info.publish_pending === true;
+      if (queued !== !!this.queued_notice) {
+        this.queued_notice = queued;
+        this.hybridSigning.refresh();
+      }
+      if (queued) {
+        this.infopanel.setTitle("Signed and saved locally", "EpixNet retries automatically.");
+        this.infopanel.setClosedNum("…");
+        this.infopanel.setAction(null);
+        this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+        return;
+      }
+      // A failed queue write still needs a manual retry of the signed root.
+      if (this.publishing_root || (!files.length && this.retry_root)) {
+        const waiting = !!this.publishing_root || !!this.publish_probe;
+        this.infopanel.setTitle(waiting ? "Waiting for a peer" : "Publication unconfirmed",
+          "Changes are signed and saved on this device.");
+        this.infopanel.setClosedNum("…");
+        this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+        this.infopanel.setAction(waiting ? "Publishing…" : "Retry publish",
+          () => !waiting && this.retry_root && !this.modified_result?.modified_files.length
+            ? this.sitePublish("content.json") : false);
+        return;
+      }
+      if (!files.length) return this.infopanel.hide();
+      const added = new Set(result.new_files || []);
+      const deleted = new Set(result.deleted_files || []);
+      const labels = files.map(path => {
+        if (added.has(path)) return "New · " + path;
+        if (deleted.has(path)) return "Removed · " + path;
+        return "Changed · " + path;
+      });
+      const summary = [
+        [added.size, "new"], [files.length - added.size - deleted.size, "changed"],
+        [deleted.size, "removed"]
+      ].filter(([count]) => count).map(([count, kind]) => count + " " + kind);
+      // Infopanel renders both fields as text, including arbitrary filenames.
+      const title = summary.join(" · ") + (summary.length === 1 ? (files.length === 1 ? " file" : " files") : "");
+      this.infopanel.setTitle(title, labels.join("\n"));
+      this.infopanel.setClosedNum(files.length);
+      this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+      this.infopanel.setAction("Sign & Publish", () => {
+        if (!this.xite_info.settings.own || window.ui_restrict || this.hybridSigning.busy) return false;
+        if (this.hybridSigning.requested) {
+          this.hybridSigning.start(true);
+          return false;
+        }
+        this.siteSign("content.json", ok => {
+          if (ok) this.sitePublish("content.json");
+        });
+        return false;
+      });
     };
 
     Wrapper.prototype.setAnnouncerInfo = function (announcer_info) {
@@ -4979,13 +6353,19 @@ if (window.getComputedStyle(document.body).transform) {
       if (!xite_info || !address || xite_info.address !== address) {
         return;
       }
+      // Completion can retain the last clone counts or reset the total
+      // to zero. Only live workers indicate a separate, later transfer.
+      var status = this.xite_info && this.xite_info.clone_status;
+      if (status && status.state === "complete" && !(xite_info.workers > 0)) {
+        return this.loading.hideProgress();
+      }
       if (!(xite_info.started_task_num > 0)) {
         // Events with no task info (peer additions, announces) say nothing
         // about download progress - leave the bar where it is.
         return;
       }
       if (xite_info.tasks > 0) {
-        return this.loading.setProgress(1 - (Math.max(xite_info.tasks, xite_info.bad_files) / xite_info.started_task_num));
+        return this.loading.setProgress(1 - (Math.max(xite_info.tasks, xite_info.bad_files || 0) / xite_info.started_task_num));
       } else {
         return this.loading.hideProgress();
       }

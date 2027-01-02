@@ -341,6 +341,7 @@ async fn transparent_proxy_serves_epix_host() {
         "the frame loads from the content host: {html}"
     );
     assert!(!html.contains("/talk.epix/index.html"), "no path-prefix in host mode");
+    assert!(html.contains(r#"xite_root = "/""#), "host-mode favicon root");
     assert!(sandbox_of(&html).contains("allow-same-origin"), "host mode: own origin: {html}");
 
     assert!(html.contains(r#"allow="screen-wake-lock 'src'""#), "scope the grant to the content host");
@@ -411,6 +412,7 @@ async fn transparent_proxy_serves_epix_host() {
         .unwrap();
     assert_eq!(path_mode.status(), 200);
     let path_html = path_mode.text().await.unwrap();
+    assert!(path_html.contains(r#"xite_root = "/talk.epix/""#), "path-mode favicon root");
     let content_host = format!("epix-{canonical}.localhost:{}", addr.port());
     assert!(path_html.contains(&format!(r#"iframe_src = "//{content_host}/index.html?"#)),
         "loopback frame uses its canonical content origin: {path_html}");

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 impl AppState {
     pub async fn sidebar_details(&self, address: &str) -> Value {
-        let (storage, content, db, schema) = {
+        let (storage, content, db, schema, hosts) = {
             let xites = self.xites.read().await;
             let Some(xite) = xites.get(address) else {
                 return Value::Null;
@@ -17,6 +17,7 @@ impl AppState {
                 xite.content.clone(),
                 xite.db.clone(),
                 xite.db_schema.clone(),
+                self.hosts_for(address, xite.content.as_ref(), xite.settings.serving),
             )
         };
         let canonical = canonical_address(content.as_ref(), address);
@@ -42,6 +43,8 @@ impl AppState {
         };
         json!({
             "storage": storage_summary,
+            "private_mode": epix_core::route_all_via_overlay() || self.tor_status().await.1 == "Always",
+            "connected_by_network": hosts,
             "free_bytes": disk_free_bytes(storage.root()),
             "database": database,
             "identity_quota": quota,
@@ -222,7 +225,7 @@ fn summarize_database(db: &Database, root: &std::path::Path, schema: Option<&DbS
     json!({"path": path, "bytes": bytes, "feeds": schema.map(|schema| schema.feeds.len())})
 }
 
-fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+pub(super) fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
     #[cfg(unix)]
     {
         rustix::fs::statvfs(path)

@@ -543,8 +543,6 @@ mod windows {
     const UPDATE_LIMIT: Duration = Duration::from_secs(600);
     /// How long a restarted Firefox may take to claim the profile.
     const START_LIMIT: Duration = Duration::from_secs(20);
-    /// `ERROR_SHARING_VIOLATION`.
-    const SHARING_VIOLATION: i32 = 32;
 
     struct Windows {
         owned: std::collections::HashSet<u32>,
@@ -738,8 +736,7 @@ mod windows {
         exe: String,
         /// The lowercased profile path, as it appears on Firefox's command line.
         profile: String,
-        /// Firefox holds this file open, unshared, while it uses the profile.
-        lock: std::path::PathBuf,
+        profile_dir: std::path::PathBuf,
         /// When the browser being followed was created. Its replacement is newer.
         born: u64,
         /// When the browser was first seen gone with its replacement not ready.
@@ -755,7 +752,7 @@ mod windows {
                 image,
                 exe,
                 profile: profile.to_string_lossy().to_lowercase(),
-                lock: profile.join("parent.lock"),
+                profile_dir: profile.to_path_buf(),
                 // An unreadable time must not make every process look newer.
                 born: created(process).unwrap_or(u64::MAX),
                 waiting: None,
@@ -782,10 +779,7 @@ mod windows {
             }
             let candidates: Vec<(u32, u32, Role)> =
                 opened.iter().map(|(handle, parent, role, _)| (handle.pid(), *parent, *role)).collect();
-            let in_use = matches!(
-                std::fs::File::open(&self.lock),
-                Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION)
-            );
+            let in_use = crate::profile_lock::in_use(&self.profile_dir).unwrap_or(false);
             let limit = match successor(&candidates, in_use) {
                 Successor::Browser(pid) => {
                     let index = opened.iter().position(|(handle, ..)| handle.pid() == pid).expect("picked from these");

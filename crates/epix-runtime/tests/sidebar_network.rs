@@ -171,8 +171,8 @@ async fn sidebar_publish_only_and_sign_publish_reach_a_real_peer() {
             .await,
         "ok"
     );
-    // Root push acknowledgement follows staging; wait for its actual commit.
-    let received = wait_for_title(&receiver, "Published").await;
+    // The caller must not see success while the peer is still staging.
+    let received: Value = serde_json::from_slice(&receiver.storage.read("content.json").unwrap()).unwrap();
     assert_eq!(received["title"], "Published");
     assert!(epix_content::verify_signer(&received, &sender.address));
 
@@ -309,15 +309,42 @@ async fn directory_developer_delivers_signed_html_to_the_owner_over_edx() {
 }
 
 #[tokio::test]
+async fn queued_sidebar_publish_reaches_a_late_peer_without_a_second_command() {
+    let receiver = Node::start(&manifest(100, "Before", json!({})), &[]).await;
+    let sender = Node::start(&manifest(200, "Queued", json!({})), &[]).await;
+    let signed = sender.storage.read("content.json").unwrap();
+    let queued = sender
+        .command("sitePublish", json!({"sign":false, "publish_status":true}))
+        .await;
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["published"], false);
+    assert_eq!(queued["sha512"], XiteStorage::hash_bytes(&signed));
+    assert_eq!(sender.state.xite_info(&sender.address).await["publish_pending"], true);
+
+    let worker = tokio::spawn(sender.state.clone().publish_retry_loop());
+    sender.connect_to(&receiver).await;
+    timeout(Duration::from_secs(12), async {
+        while sender.state.xite_info(&sender.address).await["publish_pending"] == true {
+            sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("peer discovery did not wake publication");
+    worker.abort();
+    assert_eq!(receiver.storage.read("content.json").unwrap(), signed);
+    assert_eq!(sender.storage.read("content.json").unwrap(), signed);
+}
+
+#[tokio::test]
 async fn sidebar_zero_peer_publish_reports_failure_without_success() {
     let node = Node::start(&manifest(100, "No peers", json!({})), &[]).await;
     let mut events = node.state.subscribe_events();
-    // Legacy callers expect an acknowledgement; the notification carries the
-    // actual peer outcome and must never advertise a successful publication.
-    assert_eq!(
-        node.command("sitePublish", json!({"sign":false})).await,
-        "ok"
-    );
+    let registry = CommandRegistry::with_defaults();
+    let session = WsSession::new_wrapper(node.state.clone(), Some(node.address.clone()));
+    let error = registry.dispatch(&session, "sitePublish", &json!({"sign":false}), 1_000_001)
+        .await.unwrap_err();
+    assert!(error.contains("No peer confirmed"), "{error}");
+    let receipt = node.command("sitePublish", json!({"sign":false, "publish_receipt":true})).await;
+    assert_eq!(receipt["published"], false);
+    assert_eq!(receipt["peers"], 0);
     let mut failed = false;
     while let Ok(event) = events.try_recv() {
         let value: Value = serde_json::from_str(&event.payload).unwrap();
@@ -325,7 +352,7 @@ async fn sidebar_zero_peer_publish_reports_failure_without_success() {
             assert_ne!(value["params"][0], "done");
             failed |= value["params"][1]
                 .as_str()
-                .is_some_and(|text| text.contains("no peers reachable"));
+                .is_some_and(|text| text.contains("No peer confirmed"));
         }
     }
     assert!(

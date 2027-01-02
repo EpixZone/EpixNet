@@ -1,6 +1,10 @@
 //! On-disk storage for a single xite (its `data/<address>/` directory).
 
 use epix_core::{Error, Result};
+mod file_join;
+mod retired_optional;
+mod sparse_mirror;
+pub use file_join::VerifiedPart;
 use sha2::{Digest, Sha512};
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -96,6 +100,18 @@ fn open_xite_root(root: &Path, create: bool) -> std::io::Result<std::fs::File> {
 
 #[cfg(unix)]
 fn open_regular_file_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    let (_, _, file) = open_regular_entry_beneath(root, relative)?;
+    epix_blob::partial::require_complete(&file)?;
+    Ok(file)
+}
+
+/// Keep the parent descriptor for an operation on this same directory entry.
+/// Callers must check the partial marker before trusting the opened file.
+#[cfg(unix)]
+fn open_regular_entry_beneath<'a>(
+    root: &Path,
+    relative: &'a Path,
+) -> std::io::Result<(std::fs::File, &'a std::ffi::OsStr, std::fs::File)> {
     use rustix::fs::{Mode, OFlags};
 
     let mut directory = open_xite_root(root, false)?;
@@ -137,7 +153,71 @@ fn open_regular_file_beneath(root: &Path, relative: &Path) -> std::io::Result<st
             "xite read target is not a regular file",
         ));
     }
-    Ok(file)
+    Ok((directory, final_name, file))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    All,
+    SigningUnit,
+    ChildManifests,
+}
+
+/// Nested manifests own their entire directory. Only short-circuit a signing
+/// walk at a regular file. A link or other special entry must fail closed.
+#[cfg(unix)]
+fn has_manifest(dir: &std::fs::File) -> std::io::Result<bool> {
+    use rustix::fs::{statat, AtFlags, FileType};
+
+    match statat(dir, "content.json", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode).is_file()),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+impl Walk {
+    // Count every entry locally. The manifest inventory only charges
+    // directories and manifests against the global budget.
+    fn checked_type(
+        self,
+        file: &std::fs::File,
+        path: &Path,
+        local: usize,
+        visited: &mut usize,
+        limit: usize,
+    ) -> std::io::Result<rustix::fs::FileType> {
+        let stat = rustix::fs::fstat(file).map_err(std::io::Error::from)?;
+        let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+        if self != Self::ChildManifests || !kind.is_file() || path.ends_with("content.json") {
+            *visited = visited.saturating_add(1);
+        }
+        if local > limit || *visited > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("xite walk exceeds {limit} entries"),
+            ));
+        }
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("xite walk found a non-regular entry: {}", path.display()),
+            ));
+        }
+        Ok(kind)
+    }
+
+    fn record_file(self, child: &Path, files: &mut Vec<String>) -> std::io::Result<()> {
+        let path = child.to_str().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "xite path is not UTF-8")
+        })?;
+        if self != Self::ChildManifests || path.ends_with("/content.json") {
+            files.push(path.to_string());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -145,60 +225,42 @@ fn list_regular_files_from(
     root: std::fs::File,
     prefix: &str,
     max_entries: usize,
+    walk: Walk,
 ) -> std::io::Result<Vec<String>> {
-    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::fs::{Dir, Mode, OFlags};
     use std::os::unix::ffi::OsStrExt;
 
-    let mut stack = vec![(root, PathBuf::from(prefix))];
+    // Resume each parent after its child. Entries across a wide layer of
+    // buckets must never require one live descriptor per sibling.
+    let mut stack = vec![(Dir::new(root)?, PathBuf::from(prefix), 0usize)];
     let mut files = Vec::new();
     let mut visited = 0usize;
-    while let Some((directory, relative)) = stack.pop() {
-        let entries = rustix::fs::Dir::read_from(&directory).map_err(std::io::Error::from)?;
-        for entry in entries {
-            let entry = entry.map_err(std::io::Error::from)?;
-            let name_bytes = entry.file_name().to_bytes();
-            if name_bytes == b"." || name_bytes == b".." {
-                continue;
-            }
-            visited = visited.saturating_add(1);
-            if visited > max_entries {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("xite walk exceeds {max_entries} entries"),
-                ));
-            }
-            let name = std::ffi::OsStr::from_bytes(name_bytes);
-            let opened = rustix::fs::openat(
-                &directory,
-                name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map(std::fs::File::from)
-            .map_err(std::io::Error::from)?;
-            let metadata = rustix::fs::fstat(&opened).map_err(std::io::Error::from)?;
-            let file_type = FileType::from_raw_mode(metadata.st_mode);
-            let child = relative.join(name);
-            if file_type.is_dir() {
-                stack.push((opened, child));
-            } else if file_type.is_file() {
-                files.push(
-                    child
-                        .to_str()
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "xite path is not UTF-8",
-                            )
-                        })?
-                        .to_string(),
-                );
-            } else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("xite walk found a non-regular entry: {}", child.display()),
-                ));
-            }
+    while let Some((directory, relative, local)) = stack.last_mut() {
+        let Some(entry) = directory.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = entry.map_err(std::io::Error::from)?;
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        *local = local.saturating_add(1);
+        let name = std::ffi::OsStr::from_bytes(name_bytes);
+        let opened = rustix::fs::openat(
+            directory.fd()?,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(std::fs::File::from)
+        .map_err(std::io::Error::from)?;
+        let child = relative.join(name);
+        let kind = walk.checked_type(&opened, &child, *local, &mut visited, max_entries)?;
+        if kind.is_file() {
+            walk.record_file(&child, &mut files)?;
+        } else if walk != Walk::SigningUnit || !has_manifest(&opened)? {
+            stack.push((Dir::new(opened)?, child, 0));
         }
     }
     files.sort();
@@ -283,10 +345,8 @@ pub fn create_parent_directories_durable(parent: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_atomic_durable_beneath(root: &Path, inner_path: &str, bytes: &[u8]) -> std::io::Result<()> {
+fn durable_parent<'a>(root: &Path, inner_path: &'a str) -> std::io::Result<(std::fs::File, &'a std::ffi::OsStr)> {
     use rustix::fs::{Mode, OFlags};
-    use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
 
     let mut directory = open_xite_root(root, true)?;
 
@@ -338,6 +398,16 @@ fn write_atomic_durable_beneath(root: &Path, inner_path: &str, bytes: &[u8]) -> 
         }
     }
 
+    Ok((directory, final_name))
+}
+
+#[cfg(unix)]
+fn write_atomic_durable_beneath(root: &Path, inner_path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let (directory, final_name) = durable_parent(root, inner_path)?;
     let display_name = final_name.to_string_lossy();
     let mut last_error = None;
     for _ in 0..32 {
@@ -751,6 +821,11 @@ pub struct XiteStorage {
 }
 
 impl XiteStorage {
+    /// Counts both files and directories. Allow 100k objects, multiple
+    /// chunks and a second generation during replacement, including the
+    /// directories used to spread them over two byte prefixes.
+    pub const MAX_WALK_ENTRIES: usize = 1_000_000;
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
@@ -772,7 +847,14 @@ impl XiteStorage {
     }
 
     pub fn exists(&self, inner_path: &str) -> bool {
-        self.path(inner_path).map(|p| p.is_file()).unwrap_or(false)
+        self.complete_metadata(inner_path).is_some()
+    }
+
+    /// Inventory check only. Reads must also check the opened descriptor.
+    pub fn complete_metadata(&self, inner_path: &str) -> Option<std::fs::Metadata> {
+        let path = self.path(inner_path).ok()?;
+        let metadata = std::fs::metadata(&path).ok()?;
+        (metadata.is_file() && !epix_blob::partial::marked(&path)).then_some(metadata)
     }
 
     pub fn read(&self, inner_path: &str) -> Result<Vec<u8>> {
@@ -795,7 +877,7 @@ impl XiteStorage {
         }
     }
 
-    fn open_regular(&self, inner_path: &str) -> Result<std::fs::File> {
+    pub(crate) fn open_regular(&self, inner_path: &str) -> Result<std::fs::File> {
         refuse_vcs_control(inner_path)?;
         let relative = Path::new(inner_path);
         self.path(inner_path)?;
@@ -819,6 +901,46 @@ impl XiteStorage {
             }
             std::fs::File::open(path).map_err(Error::Io)
         }
+    }
+
+    /// A local file may predate the EDX store. Hash the opened file as we
+    /// capture the range so replacing the path cannot swap in a draft
+    /// between verification and reading. Memory stays bounded by the request.
+    pub fn read_verified_range(
+        &self,
+        inner_path: &str,
+        size: u64,
+        sha512: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut file = match self.open_regular(inner_path) {
+            Ok(file) => file,
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if range.is_empty() || range.end > size || file.metadata()?.len() != size {
+            return Err(Error::Other("invalid signed file range".into()));
+        }
+        let mut bytes = Vec::new();
+        let mut hash = Sha512::new();
+        let mut buffer = [0u8; 16 * 1024];
+        let mut offset = 0;
+        while offset < size {
+            let len = (size - offset).min(buffer.len() as u64);
+            let block = &mut buffer[..len as usize];
+            file.read_exact(block)?;
+            hash.update(&*block);
+            let start = range.start.max(offset);
+            let end = range.end.min(offset + len);
+            if start < end {
+                bytes.extend_from_slice(&block[(start - offset) as usize..(end - offset) as usize]);
+            }
+            offset += len;
+        }
+        if hex::encode(&hash.finalize()[..32]) != sha512 {
+            return Err(Error::Other("file differs from the signed version".into()));
+        }
+        Ok(Some(bytes))
     }
 
     /// Read one bounded byte range through the same no-link capability walk
@@ -909,12 +1031,12 @@ impl XiteStorage {
         let relative = Path::new(inner_path);
         self.path(inner_path)?;
         #[cfg(unix)]
-        let mut file = open_regular_file_beneath(&self.root, relative).map_err(Error::Io)?;
+        let file = open_regular_file_beneath(&self.root, relative).map_err(Error::Io)?;
         #[cfg(windows)]
-        let mut file = epix_fs::open_regular_file_beneath(&self.root, relative)
+        let file = epix_fs::open_regular_file_beneath(&self.root, relative)
             .map_err(Error::Io)?;
         #[cfg(not(any(unix, windows)))]
-        let mut file = {
+        let file = {
             let path = self.root.join(relative);
             let metadata = std::fs::symlink_metadata(&path).map_err(Error::Io)?;
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -925,6 +1047,10 @@ impl XiteStorage {
             }
             std::fs::File::open(path).map_err(Error::Io)?
         };
+        Self::hash_open_file(file).map_err(Error::Io)
+    }
+
+    fn hash_open_file(mut file: impl Read) -> std::io::Result<(u64, String)> {
         let mut hasher = Sha512::new();
         let mut size = 0u64;
         let mut buffer = [0u8; 64 * 1024];
@@ -933,12 +1059,12 @@ impl XiteStorage {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(Error::Io(error)),
+                Err(error) => return Err(error),
             };
             hasher.update(&buffer[..read]);
             size = size
                 .checked_add(read as u64)
-                .ok_or_else(|| Error::Other("stored file size exceeds u64".to_string()))?;
+                .ok_or_else(|| std::io::Error::other("stored file size exceeds u64"))?;
         }
         let digest = hasher.finalize();
         Ok((size, hex::encode(&digest[..32])))
@@ -953,26 +1079,19 @@ impl XiteStorage {
             .unwrap_or(false)
     }
 
-    /// True if the stored file exists at exactly `size` bytes: one stat, no
-    /// read. The cheap presence check for display/inventory paths; a torn
+    /// True if the stored file exists at exactly `size` bytes and is not
+    /// a partial mirror. Check only metadata for display/inventory. A torn
     /// file at the right size is caught by the download path's hash verify
     /// and the explicit verify commands, not here.
     pub fn present_at_size(&self, inner_path: &str, size: u64) -> bool {
-        self.path(inner_path)
-            .ok()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.is_file() && m.len() == size)
-            .unwrap_or(false)
+        self.complete_metadata(inner_path).is_some_and(|m| m.len() == size)
     }
 
     /// The signing unit's files as root-relative paths. A first publication
     /// can stage a file before the unit exists. Only a missing ancestor of
     /// the unit counts as empty. Walk failures still abort signing.
     pub(crate) fn list_unit_files_checked(&self, unit: &str, max_entries: usize) -> Result<Vec<String>> {
-        if unit.is_empty() {
-            return self.list_files_checked(max_entries);
-        }
-        if !epix_content::verify::is_valid_relative_path(unit) {
+        if !unit.is_empty() && !epix_content::verify::is_valid_relative_path(unit) {
             return Err(Error::Other(format!("invalid signing directory: {unit}")));
         }
         #[cfg(unix)]
@@ -981,20 +1100,24 @@ impl XiteStorage {
 
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let mut directory = open_xite_root(&self.root, false)?;
-            for name in unit.split('/') {
+            for name in unit.split('/').filter(|name| !name.is_empty()) {
                 directory = match openat(&directory, name, flags, Mode::empty()) {
                     Ok(child) => std::fs::File::from(child),
                     Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
                     Err(error) => return Err(Error::Io(error.into())),
                 };
             }
-            list_regular_files_from(directory, unit, max_entries).map_err(Error::Io)
+            list_regular_files_from(directory, unit, max_entries, Walk::SigningUnit).map_err(Error::Io)
+        }
+        #[cfg(not(any(unix, windows)))]
+        if unit.is_empty() {
+            return self.list_files_checked(max_entries);
         }
         #[cfg(windows)]
         {
             let mut path = self.root.clone();
             let mut pins = vec![epix_fs::pin_windows_directory(&path)?];
-            for name in unit.split('/') {
+            for name in unit.split('/').filter(|name| !name.is_empty()) {
                 path.push(name);
                 match epix_fs::pin_windows_directory(&path) {
                     Ok(child) => pins.push(child),
@@ -1002,7 +1125,12 @@ impl XiteStorage {
                     Err(error) => return Err(Error::Io(error)),
                 }
             }
-            let files = epix_fs::list_regular_files_beneath(&path, max_entries)?;
+            let files = epix_fs::list_xite_files_beneath(
+                &path, max_entries, epix_fs::XiteWalk::SigningUnit,
+            )?;
+            if unit.is_empty() {
+                return Ok(files);
+            }
             Ok(files.into_iter().map(|name| format!("{unit}/{name}")).collect())
         }
         #[cfg(not(any(unix, windows)))]
@@ -1019,7 +1147,7 @@ impl XiteStorage {
         #[cfg(unix)]
         {
             let root = open_xite_root(&self.root, false)?;
-            return list_regular_files_from(root, "", max_entries).map_err(Error::Io);
+            return list_regular_files_from(root, "", max_entries, Walk::All).map_err(Error::Io);
         }
         #[cfg(windows)]
         {
@@ -1076,7 +1204,30 @@ impl XiteStorage {
     /// caller rather than collapsed into an empty listing, which would
     /// present a populated xite as empty.
     pub fn list_files(&self) -> Result<Vec<String>> {
-        self.list_files_checked(100_000)
+        self.list_files_checked(Self::MAX_WALK_ENTRIES)
+    }
+
+    /// Inventory signed units without retaining or sorting their payloads.
+    /// The walk still checks every entry, including untrusted sibling paths.
+    pub fn list_child_manifests(&self) -> Result<Vec<String>> {
+        #[cfg(unix)]
+        {
+            let root = open_xite_root(&self.root, false)?;
+            list_regular_files_from(root, "", Self::MAX_WALK_ENTRIES, Walk::ChildManifests)
+                .map_err(Error::Io)
+        }
+        #[cfg(windows)]
+        {
+            epix_fs::list_xite_files_beneath(
+                &self.root, Self::MAX_WALK_ENTRIES, epix_fs::XiteWalk::ChildManifests,
+            ).map_err(Error::Io)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut paths = self.list_files()?;
+            paths.retain(|path| path.ends_with("/content.json"));
+            Ok(paths)
+        }
     }
 }
 
@@ -1229,6 +1380,63 @@ mod tests {
         assert!(storage.list_unit_files_checked("users/charlie", 1).unwrap().is_empty());
         assert!(storage.list_unit_files_checked("users/../alice", 1).is_err());
         assert!(storage.list_unit_files_checked("users/alice", 0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_stops_at_nested_manifests_but_inventory_reaches_every_unit() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(temp.path());
+        storage.write("content.json", b"{}").unwrap();
+        storage.write("index.html", b"index").unwrap();
+        storage.write("objects/ab/content.json", b"{}").unwrap();
+        storage.write("objects/ab/cd/abcd/0.bin", b"chunk").unwrap();
+        storage.write("objects/ab/meta/content.json", b"{}").unwrap();
+        storage.write("objects/ab/meta/file.json", b"{}").unwrap();
+
+        // Four entries at the top level including the two directories.
+        assert!(storage.list_files_checked(4).is_err());
+        assert!(storage.list_unit_files_checked("", 3).is_err());
+        assert_eq!(storage.list_unit_files_checked("", 4).unwrap(), ["content.json", "index.html"]);
+        assert_eq!(
+            storage.list_unit_files_checked("objects/ab", 5).unwrap(),
+            ["objects/ab/cd/abcd/0.bin", "objects/ab/content.json"]
+        );
+        assert_eq!(storage.list_files().unwrap().len(), 6);
+        assert_eq!(
+            storage.list_child_manifests().unwrap(),
+            ["objects/ab/content.json", "objects/ab/meta/content.json"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_inventory_budgets_payloads_by_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(temp.path());
+        for dir in ["a", "b"] {
+            for name in ["content.json", "1.bin", "2.bin", "3.bin"] {
+                storage.write(&format!("{dir}/{name}"), b"payload").unwrap();
+            }
+        }
+        let inventory = || list_regular_files_from(
+            open_xite_root(temp.path(), false).unwrap(), "", 4, Walk::ChildManifests,
+        );
+        assert_eq!(inventory().unwrap(), ["a/content.json", "b/content.json"]);
+        assert!(storage.list_files_checked(4).is_err());
+        storage.write("b/4.bin", b"one too many").unwrap();
+        assert!(inventory().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_never_a_signing_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(temp.path());
+        storage.write("objects/ab/0.bin", b"chunk").unwrap();
+        std::os::unix::fs::symlink("0.bin", temp.path().join("objects/ab/content.json")).unwrap();
+        assert!(storage.list_unit_files_checked("", 100).is_err());
+        assert!(storage.list_child_manifests().is_err());
     }
 
     #[cfg(unix)]

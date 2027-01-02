@@ -822,116 +822,7 @@ impl<'a> Loop<'a> {
         let frame: FromWorker =
             strict::parse_typed(body).map_err(|_| Denied::new("worker protocol"))?;
         match frame {
-            FromWorker::Call { request } => {
-                if self.helper.is_some() {
-                    return Err(Denied::new("overlapping broker request"));
-                }
-                if request.len() > MAX_REQUEST {
-                    return Err(Denied::new("worker request limit"));
-                }
-                let limits = self.broker.limits();
-                let calls = {
-                    let mut inner = self.broker.lock();
-                    inner.calls += 1;
-                    inner.calls
-                };
-                if calls > limits.host_calls {
-                    return Err(Denied::new("worker IPC call budget"));
-                }
-                if self.options.revoke_before_call == Some(calls) {
-                    self.broker.revoke();
-                }
-                if self.options.stall_broker {
-                    return Ok(());
-                }
-                let authorized = {
-                    let inner = self.broker.lock();
-                    Broker::authorize(&inner, &request, self.generation)
-                };
-                let decoded = match authorized {
-                    Ok(request) => request,
-                    Err(_) => return self.reply(Response::error("request or capability denied")),
-                };
-                if decoded.capability().is_interactive() {
-                    let Some(handler) = &self.options.interactive else {
-                        return self.reply(Response::error("terminal unavailable"));
-                    };
-                    let mut deadline =
-                        Instant::now() + Duration::from_secs_f64(limits.host_call_seconds);
-                    if !self.options.unlimited_runtime {
-                        deadline = deadline.min(self.started + Duration::from_secs_f64(limits.wall_seconds));
-                    }
-                    self.exchange = Some((deadline, handler(decoded, deadline)));
-                    return Ok(());
-                }
-                if decoded == Request::TrackersRefresh {
-                    if !self.options.accepts_tracker_refresh {
-                        return self.reply(Response::error("tracker refresh unavailable"));
-                    }
-                    // Coalesce repeated requests in this invocation. The host performs
-                    // the effect only after the worker has exited successfully.
-                    self.tracker_refresh_requested = true;
-                    return self.reply(Response::Queued {
-                        ok: true,
-                        queued: true,
-                    });
-                }
-                if decoded == Request::GameScoreGet {
-                    return self.reply(Response::Score {
-                        ok: true,
-                        score: 42,
-                    });
-                }
-                let (snapshot, limits_generation, xite, capabilities) = {
-                    let inner = self.broker.lock();
-                    let caps: Vec<_> = inner
-                        .active_capabilities
-                        .clone()
-                        .unwrap_or_else(|| inner.grant.capabilities.clone())
-                        .into_iter()
-                        .collect();
-                    (
-                        inner.limits.clone(),
-                        inner.limits_generation,
-                        inner.grant.xite.clone(),
-                        caps,
-                    )
-                };
-                let helper_mode = if matches!(decoded, Request::WorkspaceRead { .. }) {
-                    "file-read"
-                } else {
-                    "file"
-                };
-                let init = encode(&ToHelper::Init {
-                    xite,
-                    generation: self.generation,
-                    capabilities,
-                    limits: snapshot,
-                    request: decoded,
-                    test_fault: if self.options.file_fault_once && !self.finished.is_empty() {
-                        None
-                    } else {
-                        self.options.file_fault
-                    },
-                })?;
-                let mut helper = Peer::spawn(
-                    self.config,
-                    helper_mode,
-                    self.broker.workspace(),
-                    Role::File,
-                    tx.clone(),
-                    self.broker.helper_lease(),
-                )?;
-                helper.limits_generation = limits_generation;
-                if let Some(hook) = &self.options.after_helper_spawn {
-                    hook(calls, helper.id, tx);
-                }
-                self.helper_request = Some(request);
-                self.helper = Some(helper);
-                // Retain ownership before any fallible I/O so cleanup can
-                // quarantine an unconfirmed child instead of losing it.
-                self.helper.as_mut().expect("helper present").send(&init)
-            }
+            FromWorker::Call { request } => self.guest_call(request, tx),
             FromWorker::Result(result) => {
                 if self.helper.is_some() {
                     return Err(Denied::new("invalid terminal result"));
@@ -950,6 +841,121 @@ impl<'a> Loop<'a> {
                 Ok(())
             }
         }
+    }
+
+    fn guest_call(
+        &mut self,
+        request: Vec<u8>,
+        tx: &mpsc::SyncSender<Event>,
+    ) -> Result<(), Denied> {
+        if self.helper.is_some() {
+            return Err(Denied::new("overlapping broker request"));
+        }
+        if request.len() > MAX_REQUEST {
+            return Err(Denied::new("worker request limit"));
+        }
+        let limits = self.broker.limits();
+        let calls = {
+            let mut inner = self.broker.lock();
+            inner.calls += 1;
+            inner.calls
+        };
+        if calls > limits.host_calls {
+            return Err(Denied::new("worker IPC call budget"));
+        }
+        if self.options.revoke_before_call == Some(calls) {
+            self.broker.revoke();
+        }
+        if self.options.stall_broker {
+            return Ok(());
+        }
+        let authorized = {
+            let inner = self.broker.lock();
+            Broker::authorize(&inner, &request, self.generation)
+        };
+        let decoded = match authorized {
+            Ok(request) => request,
+            Err(_) => return self.reply(Response::error("request or capability denied")),
+        };
+        if decoded.capability().is_interactive() {
+            let Some(handler) = &self.options.interactive else {
+                return self.reply(Response::error("terminal unavailable"));
+            };
+            let mut deadline =
+                Instant::now() + Duration::from_secs_f64(limits.host_call_seconds);
+            if !self.options.unlimited_runtime {
+                deadline = deadline.min(self.started + Duration::from_secs_f64(limits.wall_seconds));
+            }
+            self.exchange = Some((deadline, handler(decoded, deadline)));
+            return Ok(());
+        }
+        if decoded == Request::TrackersRefresh {
+            if !self.options.accepts_tracker_refresh {
+                return self.reply(Response::error("tracker refresh unavailable"));
+            }
+            // Coalesce repeated requests in this invocation. The host performs
+            // the effect only after the worker has exited successfully.
+            self.tracker_refresh_requested = true;
+            return self.reply(Response::Queued {
+                ok: true,
+                queued: true,
+            });
+        }
+        if decoded == Request::GameScoreGet {
+            return self.reply(Response::Score {
+                ok: true,
+                score: 42,
+            });
+        }
+        let (snapshot, limits_generation, xite, capabilities) = {
+            let inner = self.broker.lock();
+            let caps: Vec<_> = inner
+                .active_capabilities
+                .clone()
+                .unwrap_or_else(|| inner.grant.capabilities.clone())
+                .into_iter()
+                .collect();
+            (
+                inner.limits.clone(),
+                inner.limits_generation,
+                inner.grant.xite.clone(),
+                caps,
+            )
+        };
+        let helper_mode = if matches!(decoded, Request::WorkspaceRead { .. }) {
+            "file-read"
+        } else {
+            "file"
+        };
+        let init = encode(&ToHelper::Init {
+            xite,
+            generation: self.generation,
+            capabilities,
+            limits: snapshot,
+            request: decoded,
+            test_fault: if self.options.file_fault_once && !self.finished.is_empty() {
+                None
+            } else {
+                self.options.file_fault
+            },
+        })?;
+        let mut helper = Peer::spawn(
+            self.config,
+            helper_mode,
+            self.broker.workspace(),
+            Role::File,
+            tx.clone(),
+            self.broker.helper_lease(),
+        )?;
+        helper.limits_generation = limits_generation;
+        if let Some(hook) = &self.options.after_helper_spawn {
+            hook(calls, helper.id, tx);
+        }
+        self.helper_request = Some(request);
+        self.helper = Some(helper);
+        // Retain ownership before any fallible I/O so cleanup can
+        // quarantine an unconfirmed child instead of losing it.
+        self.helper.as_mut().expect("helper present").send(&init)
     }
 
     fn helper_frame(&mut self, body: &[u8]) -> Result<(), Denied> {

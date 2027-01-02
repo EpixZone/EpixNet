@@ -1,7 +1,14 @@
 //! Atomic tracker contributions. An EVX grant can update precisely one file
 //! under its selected identity. The owner key is never involved.
 
-use super::*;
+use super::{now_secs, AppState, UpdatePayload};
+use epix_core::Address;
+use epix_xite::{Xite, XiteStorage};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 const CHILD_LIMIT: u64 = 131_072;
 const TRACKER_LIMIT: u64 = 65_536;
@@ -70,7 +77,137 @@ fn verify_prior(
     }
 }
 
+pub(super) struct Contribution<'a> {
+    pub xite: &'a str,
+    pub addr: Address,
+    pub storage: XiteStorage,
+    pub manifest_path: &'a str,
+    pub file: &'a str,
+    pub child: Value,
+    pub data: &'a [u8],
+    /// Changed optional files only, keyed relative to this child.
+    pub optional: &'a BTreeMap<String, Vec<u8>>,
+    pub guard: super::ManifestGuard,
+}
+
+fn verify_direct(entry: &Value, bytes: &[u8]) -> Result<(), String> {
+    if entry["size"].as_u64() != Some(bytes.len() as u64)
+        || entry["sha512"] != XiteStorage::hash_bytes(bytes)
+        || entry["b3"] != epix_blob::ObjId::of(bytes).to_string()
+    {
+        return Err("Contribution bytes differ from the signed file entry".into());
+    }
+    Ok(())
+}
+
+// Recovery binds locally staged bytes to their own digest. Also bind every
+// destination and its exact bytes to the signed section before staging.
+fn stage_plan<'a>(
+    manifest: &str,
+    child: &Value,
+    file: &str,
+    data: &'a [u8],
+    optional: &'a BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<(String, &'a [u8])>, String> {
+    use epix_content::verify;
+    if !verify::is_child_manifest_path(manifest) || child["inner_path"] != manifest {
+        return Err("Invalid contribution manifest".into());
+    }
+    let directory = manifest
+        .strip_suffix("content.json")
+        .ok_or("Missing child directory")?;
+    let name = file
+        .strip_prefix(directory)
+        .ok_or("Contribution outside the signed child")?;
+    let required = std::iter::once(("files", name, data));
+    let changes = optional
+        .iter()
+        .map(|(path, bytes)| ("files_optional", path.as_str(), bytes.as_slice()));
+    let mut plan = Vec::with_capacity(1 + optional.len());
+    for (section, relative, bytes) in required.chain(changes) {
+        if !verify::is_valid_relative_path(relative)
+            || verify::is_vcs_control_path(relative)
+            || verify::is_merge_manifest_alias(relative)
+        {
+            return Err("Invalid contribution file path".into());
+        }
+        if section == "files_optional" && child["optional_tree"] == 1 {
+            epix_xite::optional_tree::verify_staged(child, optional, relative)?;
+        } else {
+            verify_direct(&child[section][relative], bytes)?;
+        }
+        plan.push((format!("{directory}{relative}"), bytes));
+    }
+    Ok(plan)
+}
+
 impl AppState {
+    /// Commit one signed child, its required file and changed optional files. The
+    /// caller verifies the prior revision under the same manifest guard.
+    pub(super) async fn commit_contribution(
+        &self,
+        contribution: Contribution<'_>,
+        check: &(dyn Fn() -> Result<(), String> + Send + Sync),
+    ) -> Result<Vec<u8>, String> {
+        let Contribution {
+            xite,
+            addr,
+            storage,
+            manifest_path,
+            file,
+            child,
+            data,
+            optional,
+            guard,
+        } = contribution;
+        let plan = stage_plan(manifest_path, &child, file, data, optional)?;
+        let signed = epix_content::dumps_content(&child).into_bytes();
+        let transaction =
+            Self::bind_manifest_transaction(&storage, xite, manifest_path, &signed, guard)?;
+        let staging = XiteStorage::new(transaction.lease.stage_root.clone());
+        for (path, bytes) in plan {
+            let staged = transaction
+                .lease
+                .register_staged_bytes(&storage, &path, bytes)?;
+            staging
+                .write_atomic_durable(&staged, bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let files = Self::signed_child_required_files(manifest_path, &child)?;
+        self.commit_child_candidate_owned(
+            super::ChildCandidate {
+                key: xite,
+                xite: &Xite::new(addr, storage.clone()),
+                inner_path: manifest_path,
+                bytes: &signed,
+                files: &files,
+                transaction: &transaction,
+            },
+            &mut UpdatePayload::default(),
+            Some(check),
+        )
+        .await?;
+        // The child promotion already registers all staged pages and retires
+        // their previous objects. Only the tracker path needs the additional
+        // full Store reconciliation. Revalidating every external file in the
+        // node here can exhaust the EVX deadline for a one-page change.
+        if optional.is_empty() {
+            if let Err(e) = self
+                .verify_current_store_xite_activated(xite, xite, &storage)
+                .await
+            {
+                self.log(
+                    "WARN",
+                    format!("Signed contribution committed; Store refresh deferred: {e}"),
+                )
+                .await;
+            }
+        }
+        transaction.lease.release_activation();
+        self.ingest_file_from(xite, manifest_path, None).await;
+        Ok(signed)
+    }
+
     /// Sign only the supplied list, even if other locally edited files exist.
     /// The child verifier enforces the xite's signed user-content rules and
     /// the same store, journal and promotion path used by fileWriteSign.
@@ -147,39 +284,22 @@ impl AppState {
         let seed = self.record_seed(xite, auth).await;
         epix_content::user_proof::sign(&mut child, &identity.auth_privatekey, &seed, xite, &manifest_path)
             .map_err(|e| e.to_string())?;
-        let signed = epix_content::dumps_content(&child).into_bytes();
-        let transaction =
-            Self::bind_manifest_transaction(&storage, xite, &manifest_path, &signed, guard)?;
-        let staged = transaction
-            .lease
-            .register_staged_bytes(&storage, &tracker_path, data)?;
-        XiteStorage::new(transaction.lease.stage_root.clone())
-            .write_atomic_durable(&staged, data)
-            .map_err(|e| e.to_string())?;
-        let files = Self::signed_child_required_files(&manifest_path, &child)?;
-        self.commit_child_candidate_owned(
-            xite,
-            &Xite::new(addr, storage.clone()),
-            &manifest_path,
-            &signed,
-            &files,
-            &transaction,
-            &mut UpdatePayload::default(),
-            Some(&check),
-        )
-        .await?;
-        if let Err(e) = self
-            .verify_current_store_xite_activated(xite, xite, &storage)
-            .await
-        {
-            self.log(
-                "WARN",
-                format!("Tracker contribution committed; Store refresh deferred: {e}"),
+        let signed = self
+            .commit_contribution(
+                Contribution {
+                    xite,
+                    addr,
+                    storage: storage.clone(),
+                    manifest_path: &manifest_path,
+                    file: &tracker_path,
+                    child,
+                    data,
+                    optional: &BTreeMap::new(),
+                    guard,
+                },
+                &check,
             )
-            .await;
-        }
-        transaction.lease.release_activation();
-        self.ingest_file_from(xite, &manifest_path, None).await;
+            .await?;
         Ok(TrackerContribution {
             xite: xite.to_owned(),
             auth_address: auth.to_owned(),
@@ -226,8 +346,14 @@ impl AppState {
 }
 
 #[cfg(test)]
+#[path = "purchases/tests/stage.rs"]
+mod stage_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{json, now_secs, AppState, Value, XiteStorage};
+    use crate::XiteEntry;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn tracker_contributions_create_only_the_granted_child_and_preserve_drafts() {

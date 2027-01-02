@@ -12,7 +12,6 @@ epix-discovery = { path = "../epix-discovery" }
 epix-ui = { path = "../epix-ui" }
 epix-user = { path = "../epix-user" }
 epix-plugin = { path = "../epix-plugin" }
-epix-peer = { path = "../epix-peer" }
 # The mail plugin: metadata-private mail as a consumer of the generic pool.
 # epix-envelope = the app-neutral engine trait + trial-decrypt indexer;
 # epix-channel = the mail-specific private index (its EnvelopeStore impl).

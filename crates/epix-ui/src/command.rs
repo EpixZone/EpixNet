@@ -3,12 +3,26 @@
 //! This is the seam the plugin system extends - each command is a [`WsCommand`],
 //! and plugins register additional commands into the [`CommandRegistry`].
 
+mod creator;
+mod purchases;
+mod download_removal;
+#[cfg(any(unix, windows))]
+mod file_import;
+pub(crate) mod file_join;
+mod file_upload;
+mod file_range;
+mod file_sharing;
 mod hybrid;
+mod manifest_get;
+mod prerequisite;
+pub(super) mod public_file;
 mod user_sync;
 
 use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
+use crate::state::shared_asset;
 use crate::state::local_profile::LocalProfileCommand;
+use crate::state::{merger_setting, xid_box, xid_secret};
 use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -80,6 +94,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "chartGetPeerLocations",
     "configList",
     "configSet",
+    "connectionStatus",
     "consoleLogRead",
     "consoleLogStream",
     "consoleLogStreamRemove",
@@ -129,6 +144,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "siteSetDownloadoptional",
     "siteSetLimit",
     "siteSetOwned",
+    "siteSetPeerLimit",
     "siteSetSettingsValue",
     "siteUnfavourite",
     "siteblockAdd",
@@ -208,11 +224,19 @@ const DELETE_XITE_COMMANDS: &[&str] = &["siteDelete", "mergerSiteDelete"];
 /// just the wrapper's elevated id - otherwise any visitor could rewrite or
 /// delete files on a xite the gateway only serves.
 const WRITE_COMMANDS: &[&str] = &[
+    "communityIndexPut",
+    "communityIndexVote",
+    "communityIndexSetModeration",
     "fileWrite",
+    file_join::COMMAND,
+    file_upload::COMMAND,
+    #[cfg(any(unix, windows))]
+    file_import::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
     "sitePublish",
+    "sitePublishStatus",
     "identitySelect",
     "identitySetDefault",
     "identityLinkComplete",
@@ -224,11 +248,19 @@ const WRITE_COMMANDS: &[&str] = &[
 /// them accepts a `cors-<address>/` path: the Cors permission only lets a
 /// xite read another's files (see [`CommandRegistry::dispatch`]).
 const CORS_REFUSED_COMMANDS: &[&str] = &[
+    "communityIndexPut",
+    "communityIndexVote",
+    "communityIndexSetModeration",
     "fileWrite",
+    file_join::COMMAND,
+    file_upload::COMMAND,
+    #[cfg(any(unix, windows))]
+    file_import::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
     "sitePublish",
+    "sitePublishStatus",
     "optionalFileDelete",
 ];
 
@@ -268,6 +300,7 @@ const GATEWAY_READ_COMMANDS: &[&str] = &[
     "channelJoinAllsite",
     "chartDbQuery",
     "chartGetPeerLocations",
+    "connectionStatus",
     "feedQuery",
     "feedSearch",
     "notificationCount",
@@ -278,6 +311,15 @@ const GATEWAY_READ_COMMANDS: &[&str] = &[
     "sidebarGetPeers",
     "siteList",
 ];
+
+/// Only the most recent root publication on this socket can authorize a
+/// follow-up operation. Do not let an older in-flight push restore a receipt.
+#[derive(Default)]
+struct Publication {
+    attempt: u64,
+    confirmed: Option<(String, String)>,
+    pending: Option<(String, String, crate::state::PendingPublication)>,
+}
 
 /// Per-connection context handed to every command.
 pub struct WsSession {
@@ -307,12 +349,22 @@ pub struct WsSession {
     /// only the wrapper page receives. Only on such a socket do elevated ids
     /// (>= [`WRAPPER_ID_BASE`]) carry the chrome's authority.
     pub wrapper: bool,
+    /// Which listener accepted the socket. This carries no command authority.
+    pub(crate) browser_proxy: bool,
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
+    staging: std::sync::Mutex<file_join::Receipts>,
+    #[cfg(any(unix, windows))]
+    import_pages: Arc<file_import::Pages>,
+    publication: Arc<tokio::sync::Mutex<Publication>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
     pub(crate) local_profile_scope: std::sync::OnceLock<String>,
+    /// One signer-scoped setting on one owned merged Xite for this connection.
+    pub(crate) merger_setting: tokio::sync::Mutex<Option<merger_setting::Approval>>,
+    /// A single revocable decryption scope, independent of the setting grant.
+    pub(crate) xid_box: std::sync::Mutex<xid_box::BoxSession>,
     /// The session was rebound through `as` by a caller whose own bound
     /// xite holds ADMIN. It passes the admin gate the way the caller would
     /// have, and nothing more: it is a page-level session with the page's
@@ -351,10 +403,50 @@ impl WsSession {
             allsite_channels: std::sync::Mutex::new(std::collections::HashSet::new()),
             trusted,
             wrapper,
+            browser_proxy: false,
             signer_prompt: Default::default(),
+            staging: Default::default(),
+            #[cfg(any(unix, windows))]
+            import_pages: Default::default(),
+            publication: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
+            merger_setting: Default::default(),
+            xid_box: Default::default(),
             admin: false,
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) async fn publication_guard(
+        &self,
+        address: &str,
+        root_bytes: &[u8],
+    ) -> Result<impl Send + 'static, String> {
+        let digest = epix_xite::XiteStorage::hash_bytes(root_bytes);
+        let publication = self.publication.clone().lock_owned().await;
+        if !publication.confirmed.as_ref().is_some_and(|(site, hash)| {
+            site == address && hash == &digest
+        }) {
+            return Err("Publish this signed root to a peer before removing the import".into());
+        }
+        Ok(publication)
+    }
+
+    #[cfg(all(test, any(unix, windows)))]
+    async fn record_test_publication(&self, address: &str, root_bytes: &[u8]) {
+        let digest = epix_xite::XiteStorage::hash_bytes(root_bytes);
+        self.publication.lock().await.confirmed = Some((address.to_owned(), digest));
+    }
+
+    pub(crate) fn direct_desktop(&self) -> bool {
+        !self.browser_proxy && self.state.desktop_browser()
+    }
+
+    pub(crate) fn scope_browser_info(&self, info: &mut Value) {
+        if self.direct_desktop() {
+            info["epix_browser"] = json!(false);
+            info["browser_tor_clearnet"] = json!(false);
         }
     }
 
@@ -552,6 +644,14 @@ impl CommandRegistry {
         if cmd == ENROLL_PUBLISHER && (restrict || !session.elevated(req_id)) {
             return Err("Hybrid enrollment requires the local signing UI or operator socket".into());
         }
+        // Only local chrome may see filenames that have never been published.
+        // The page command retains its original declared-files-only view.
+        if cmd == "siteListModifiedFiles"
+            && params.get("include_new") == Some(&Value::Bool(true))
+            && (restrict || !session.elevated(req_id))
+        {
+            return Err("File discovery requires the local signing UI or operator socket".into());
+        }
         // Only the user's local sidebar may control their personal queue.
         // A page forwarded by the wrapper still carries its own small id.
         if (cmd == "sidebarCancelOptionalDownload" && (restrict || !session.elevated(req_id)))
@@ -559,7 +659,7 @@ impl CommandRegistry {
         {
             return Err(format!("{cmd} requires the local sidebar"));
         }
-        if crate::state::xite_signers::COMMANDS.contains(&cmd)
+        if (crate::state::xite_signers::COMMANDS.contains(&cmd) || creator::wrapper_only(cmd) || purchases::wrapper_only(cmd))
             && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
         {
             return Err("Xite signers require local wrapper authority".into());
@@ -571,6 +671,42 @@ impl CommandRegistry {
             && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
         {
             return Err("Avatar cache requires local wrapper authority".into());
+        }
+        if (xid_secret::COMMANDS.contains(&cmd) || xid_box::COMMANDS.contains(&cmd))
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(xid_secret::UNAVAILABLE.into());
+        }
+        if cmd == merger_setting::COMMAND
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(merger_setting::UNAVAILABLE.into());
+        }
+        if cmd == download_removal::COMMAND
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(download_removal::SESSION.into());
+        }
+        #[cfg(any(unix, windows))]
+        if cmd == file_import::COMMAND
+            && (restrict || (!session.wrapper && !session.trusted) || session.admin)
+        {
+            return Err("Importing files requires a local Xite session".into());
+        }
+        if matches!(cmd, file_join::COMMAND | file_upload::COMMAND)
+            && (restrict || (!session.wrapper && !session.trusted) || session.admin)
+        {
+            return Err("Joining files requires a local Xite session".into());
+        }
+        if cmd == shared_asset::COMMAND
+            && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
+        {
+            return Err(shared_asset::UNAVAILABLE.into());
+        }
+        if public_file::COMMANDS.contains(&cmd)
+            && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
+        {
+            return Err("Public files require a local Xite session".into());
         }
         if cmd == "networkRetry" && params.get("address").is_none() && !session.trusted {
             let admin = session.admin
@@ -798,10 +934,30 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
-            if inner_cmd == user_sync::COMMAND {
+            if xid_secret::COMMANDS.contains(&inner_cmd.as_str())
+                || xid_box::COMMANDS.contains(&inner_cmd.as_str())
+            {
+                return Err(xid_secret::UNAVAILABLE.into());
+            }
+            if inner_cmd == merger_setting::COMMAND {
+                return Err(merger_setting::UNAVAILABLE.into());
+            }
+            if inner_cmd == download_removal::COMMAND {
+                return Err(download_removal::SESSION.into());
+            }
+            if file_sharing::COMMANDS.contains(&inner_cmd.as_str()) {
+                return Err("File sharing cannot be accessed through as".into());
+            }
+            if inner_cmd == prerequisite::COMMAND {
+                return Err("Xite prerequisites cannot be requested through as".into());
+            }
+            if inner_cmd == shared_asset::COMMAND {
+                return Err(shared_asset::UNAVAILABLE.into());
+            }
+            if inner_cmd == user_sync::COMMAND || public_file::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("User directories cannot be synced through as".into());
             }
-            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) {
+            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) || creator::wrapper_only(&inner_cmd) || purchases::wrapper_only(&inner_cmd) {
                 return Err("Xite signers cannot be accessed through as".into());
             }
             if AvatarCommand::is_cache_command(&inner_cmd) {
@@ -847,6 +1003,11 @@ impl CommandRegistry {
             // echoed back to the connection that sent it, and every other
             // connection still hears of it.
             rebound.id = session.id;
+            #[cfg(any(unix, windows))]
+            {
+                rebound.import_pages = session.import_pages.clone();
+            }
+            rebound.browser_proxy = session.browser_proxy;
             let inner_id = if wrapper_authority { req_id.max(WRAPPER_ID_BASE) } else { req_id };
             return Box::pin(self.dispatch(&rebound, &inner_cmd, &inner_params, inner_id)).await;
         }
@@ -874,8 +1035,23 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
     #[allow(unused_mut)]
     let mut cmds: Vec<Arc<dyn WsCommand>> = vec![
         Arc::new(Ping),
+        Arc::new(shared_asset::SharedAssetGet),
+        Arc::new(download_removal::RemoveLocal::default()),
+        Arc::new(file_sharing::SharingCommand::Get),
+        Arc::new(file_sharing::SharingCommand::Set(Default::default())),
+        Arc::new(prerequisite::XitePrerequisite::default()),
+        Arc::new(public_file::PublicFile::Get),
+        Arc::new(public_file::PublicFile::GetLocal),
+        Arc::new(public_file::PublicFile::Publish),
         Arc::new(AvatarCommand::Get),
         Arc::new(AvatarCommand::Put),
+        Arc::new(merger_setting::MergerSetting),
+        Arc::new(xid_secret::XidSecret::Seal),
+        Arc::new(xid_secret::XidSecret::Open),
+        Arc::new(xid_box::XidBox::Unlock),
+        Arc::new(xid_box::XidBox::Lock),
+        Arc::new(xid_box::XidBox::Open),
+        Arc::new(xid_box::XidBox::Seal),
         Arc::new(LocalProfileCommand::Info),
         Arc::new(LocalProfileCommand::Create),
         Arc::new(LocalProfileCommand::PublicPost),
@@ -911,9 +1087,14 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(XiteSign),
         Arc::new(XiteSignHybrid),
         Arc::new(XitePublish),
+        Arc::new(XitePublishStatus),
         Arc::new(FileWrite),
         Arc::new(FileWriteSign),
         Arc::new(FileDelete),
+        Arc::new(file_join::FileJoin),
+        Arc::new(file_upload::FileUpload),
+        #[cfg(any(unix, windows))]
+        Arc::new(file_import::FileImport),
         Arc::new(FileRules),
         Arc::new(CorsPermission),
         Arc::new(XiteSetOwned),
@@ -980,6 +1161,13 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(VrfMultiBlockBeacon),
         Arc::new(VrfDeriveRandom),
         Arc::new(VrfInvalidateCache),
+        Arc::new(creator::Command::Prepare),
+        Arc::new(creator::Command::Sign),
+        Arc::new(creator::Command::Verify),
+        Arc::new(purchases::Purchase::Prepare),
+        Arc::new(purchases::Purchase::Register),
+        Arc::new(purchases::Purchase::Sync),
+        Arc::new(purchases::Purchase::Info),
         Arc::new(XidResolveName),
         Arc::new(EccPrivToPub),
         Arc::new(EccPubToAddr),
@@ -1019,6 +1207,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(ChartDbQuery),
         Arc::new(NotificationQuery),
         Arc::new(NotificationCount),
+        Arc::new(ConnectionStatus),
         Arc::new(MobileNotificationCommand::Status),
         Arc::new(MobileNotificationCommand::Set),
         Arc::new(NotificationSubscribe),
@@ -1045,6 +1234,12 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(UserSetGlobalSettings),
         Arc::new(WrapperNonce),
         Arc::new(FileGet),
+        Arc::new(manifest_get::ManifestGetVerified),
+        Arc::new(crate::state::community::Command::List),
+        Arc::new(crate::state::community::Command::Put),
+        Arc::new(crate::state::community::Command::Vote),
+        Arc::new(crate::state::community::Command::SetModeration),
+        Arc::new(file_range::FileReadRange),
         // Identities: link, list and select xIDs, plus the legacy cert*
         // wrappers older xites still call.
         Arc::new(IdentityList),
@@ -1148,7 +1343,45 @@ impl WsCommand for FileGet {
             .to_string();
         // Route `cors-…` (Cors permission) and `merged-…` (MergerSite) paths.
         let (target, inner) = s.resolve_target(&inner_path).await?;
-        let mut bytes = s.state.read_file(&target, &inner).await;
+        // A grant alone must not fetch anything. Load the root on the
+        // first explicit, permitted cross-Xite read, including cold nodes.
+        let limit = public_file::read_limit(p)?;
+        if required && inner == "content.json" && inner_path.starts_with("cors-")
+            && (!s.state.has_xite(&target).await || !s.state.xite_core_complete(&target).await)
+        {
+            if (!s.wrapper && !s.trusted) || (!s.trusted && s.state.ui_restrict().await)
+                || !epix_crypt::is_xite_address(&target)
+                || !s.state.ensure_xite(&target).await
+            {
+                return Err("Requested Xite unavailable".into());
+            }
+            // The user may have revoked access during the network request.
+            s.cors_target(&inner_path).await?;
+        }
+        if let Some(max) = limit {
+            if inner_path.starts_with("cors-") && inner == "content.json" {
+                let bytes = s.state.edx_read_verified_signed(&target, &inner, max).await
+                    .ok_or("Signed manifest unavailable")?;
+                s.cors_target(&inner_path).await?;
+                return Ok(file_result(&bytes, &format));
+            }
+        }
+        // A publisher must inspect the new tree before signing its parent
+        // pin. Drafts are local to an owned Xite and never exposed over Cors.
+        if p["draft"] == true {
+            if required || inner_path.starts_with("cors-") || !s.state.xite_owned(&target).await
+                || !inner.rsplit_once("/pages/").is_some_and(|(_, name)| {
+                    epix_xite::optional_tree::Page::parse(&format!("pages/{name}")).is_some()
+                })
+            {
+                return Err("Expected a local owner index page".into());
+            }
+            let max = (epix_xite::optional_tree::MAX_PAGE as u64).min(limit.unwrap_or(u64::MAX));
+            let data = s.state.read_xite_file_bounded(&target, &inner, max).await?;
+            return Ok(file_result(&data, &format));
+        }
+        let read = || public_file::read_local(&s.state, &target, &inner, limit);
+        let mut bytes = read().await?;
         if bytes.is_none() && required {
             // EpixNet's needFile blocks (up to `timeout`, default 300s) until
             // the file arrives. Our command handling is serial per connection,
@@ -1164,16 +1397,23 @@ impl WsCommand for FileGet {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                bytes = s.state.read_file(&target, &inner).await;
+                bytes = read().await?;
             }
         }
         match bytes {
             // base64 is how xites read binary files (git packs, images) over
             // the WS; lossy text corrupts them.
-            Some(b) if format == "base64" => Ok(Value::from(b64_encode(&b))),
-            Some(b) => Ok(Value::from(String::from_utf8_lossy(&b).into_owned())),
+            Some(b) => Ok(file_result(&b, &format)),
             None => Ok(Value::Null),
         }
+    }
+}
+
+fn file_result(bytes: &[u8], format: &str) -> Value {
+    if format == "base64" {
+        Value::from(b64_encode(bytes))
+    } else {
+        Value::from(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -1367,6 +1607,19 @@ impl WsCommand for NotificationCount {
     }
 }
 
+/// Network connectivity is shared across Xites. No peer identifiers leave the node.
+struct ConnectionStatus;
+#[async_trait]
+impl WsCommand for ConnectionStatus {
+    fn name(&self) -> &'static str {
+        "connectionStatus"
+    }
+    async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
+        let connected = s.state.live_peer_counts().await.total > 0;
+        Ok(json!({ "connected": connected }))
+    }
+}
+
 /// `pluginList` - loaded plugins with their enabled state.
 struct PluginList;
 #[async_trait]
@@ -1509,6 +1762,11 @@ impl WsCommand for ConfigSet {
         let key = key.ok_or("configSet: key required")?;
         // Keep form and WebSocket values in the same canonical string representation.
         let value = match key {
+            "peer_limit" if !value.is_null() => {
+                let limit = crate::config_schema::peer_limit(&value)
+                    .ok_or(crate::config_schema::PEER_LIMIT_ERROR)?;
+                Value::from(limit.to_string())
+            }
             "mobile_sync_interval_minutes" if !value.is_null() => {
                 let minutes = crate::config_schema::mobile_sync_minutes(&value)
                     .ok_or(crate::config_schema::SYNC_INTERVAL_ERROR)?;
@@ -1549,7 +1807,9 @@ impl WsCommand for ServerInfo {
         "serverInfo"
     }
     async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
-        Ok(s.state.server_info().await)
+        let mut info = s.state.server_info().await;
+        s.scope_browser_info(&mut info);
+        Ok(info)
     }
 }
 
@@ -1853,9 +2113,12 @@ impl WsCommand for XiteListModifiedFiles {
     fn name(&self) -> &'static str {
         "siteListModifiedFiles"
     }
-    async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
-        let address = s.address()?.to_string();
-        Ok(json!({ "modified_files": s.state.list_modified_files(&address).await }))
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let address = s.address()?;
+        if p.get("include_new") == Some(&Value::Bool(true)) {
+            return s.state.list_owner_changes(address).await;
+        }
+        Ok(json!({ "modified_files": s.state.list_modified_files(address).await }))
     }
 }
 
@@ -2333,6 +2596,7 @@ impl WsCommand for FileWrite {
         s.state
             .write_file_as(&target, &inner, &bytes, &identity_xite)
             .await?;
+        file_join::record_staged_write(s, &target, &inner, &bytes);
         // Offer written data files to the xite's database ingest (like
         // EpixNet's storage.onUpdated). Indexing is gated on accepted input:
         // on a xite with an accepted (signed) db authority a file is indexed
@@ -2404,8 +2668,13 @@ impl WsCommand for FileDelete {
             .ok_or("fileDelete: inner_path required")?;
         let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
         require_file_permission(s, &address, &inner_path, &identity_xite).await?;
+        let missing = match p.get("only_if_missing") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err("fileDelete: only_if_missing must be a boolean".into()),
+        };
         s.state
-            .delete_file_as(&address, &inner_path, Some(s.id), &identity_xite)
+            .delete_optional_or_file(&address, &inner_path, Some(s.id), &identity_xite, missing)
             .await?;
         Ok(Value::from("ok"))
     }
@@ -2596,72 +2865,27 @@ impl WsCommand for XiteUpdate {
             value.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
                 .map(str::to_string).ok_or("update_request_id must be a nonempty string of at most 128 bytes")
         }).transpose()?;
-        // Run in the background (like EpixNet's updateThread) so this returns
-        // immediately. Progress shows inline on the dashboard's xite row via
-        // setSiteInfo events (`updating` -> spinner, `updated` -> done), not a
-        // popup notification.
+        if s.state.queue_manual_update(&address, update_request_id.as_deref()).await? {
+            // Compatibility acknowledgement. Only the correlated event
+            // reports the outcome of the pass.
+            return Ok(Value::from("Updated"));
+        }
+        // Standalone UI hosts without the runtime still service the command.
         let state = s.state.clone();
+        let generation = state.xite_membership_generation(&address).await.ok_or("Unknown xite")?;
         tokio::spawn(async move {
-            // Phase first, then the event carrying it: the row opens on the
-            // quiet "Checking..." pill and only escalates to "Updating..." if a
-            // peer actually has something newer.
             state.begin_xite_update(&address);
             state.push_xite_info_event(&address, crate::state::UPDATE_PHASE_CHECKING).await;
-            // Own task so a panic mid-sync still reaches the outcome push
-            // below - without it the row's "Updating..." pill never clears.
             let joined = tokio::spawn({
                 let state = state.clone();
                 let address = address.clone();
-                async move {
-                    // Report the real outcome. `is_ok()` alone was true even
-                    // when the pass reached no peer at all, so the row showed
-                    // a successful update for a resync that fetched nothing -
-                    // the "I clicked Update and it says it worked but the xite
-                    // is still stale" complaint. resync_xite now errors when
-                    // nobody answered, which surfaces here as a failed update.
-                    let applied = match state.resync_xite(&address).await {
-                        Ok(applied) => Some(applied),
-                        Err(e) => {
-                            state
-                                .log("INFO", format!("Update of {address} failed: {e}"))
-                                .await;
-                            None
-                        }
-                    };
-                    // Root files alone miss a user_contents xite's actual data
-                    // (topics and posts live in per-user files) - sync those
-                    // too, like the periodic resync cycle does. Bytes pulled
-                    // here count as an update: the user clicked Update and new
-                    // posts arrived, even if the root content.json was current.
-                    let user_bytes = state.sync_user_content(&address).await;
-                    // Posts/comments/upvotes are CRDT merge records that bypass
-                    // hash sync. The syncs above only fetch merge files for dirs
-                    // whose content.json changed in the pass; when we already
-                    // hold the author's current content.json (the common case -
-                    // it arrived on the live push, which is why the timestamp
-                    // shows at once), nothing is "changed" and a new upvote stays
-                    // invisible until the 5-min sweep. Pull them unconditionally
-                    // so a user who clicks Update sees them now.
-                    state.resync_merge_files_for(&address).await;
-                    match applied {
-                        Some(true) => crate::state::UpdateOutcome::Applied,
-                        Some(false) if user_bytes > 0 => crate::state::UpdateOutcome::Applied,
-                        Some(false) => crate::state::UpdateOutcome::NoChange,
-                        None => crate::state::UpdateOutcome::Failed,
-                    }
-                }
-            })
-            .await;
+                async move { state.run_update_pass(&address, generation, false).await }
+            }).await;
             state.end_xite_update(&address);
-            // A panicked task lost its outcome; report the failure rather than
-            // leaving the pill up forever.
-            state
-                .push_update_result_for_request(
-                    &address,
-                    joined.unwrap_or(crate::state::UpdateOutcome::Failed),
-                    update_request_id.as_deref(),
-                )
-                .await;
+            if state.xite_update_is_current(&address, generation).await {
+                let outcome = joined.ok().flatten().unwrap_or(crate::state::UpdateOutcome::Failed);
+                state.complete_pass(&address, generation, outcome, Some(Arc::new(update_request_id))).await;
+            }
         });
         Ok(Value::from("Updated"))
     }
@@ -2724,7 +2948,7 @@ impl WsCommand for XiteSignHybrid {
             || fields.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "inner_path" | "privatekey" | "update_changed_files"
+                    "inner_path" | "privatekey" | "update_changed_files" | "keep_missing"
                 )
             })
         {
@@ -2736,7 +2960,7 @@ impl WsCommand for XiteSignHybrid {
             address,
             "content.json",
             Some(key),
-            Default::default(),
+            sign_opts(p),
             address,
             true,
         )
@@ -2764,58 +2988,34 @@ impl WsCommand for XitePublish {
         let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
         let sign = p.get("sign").and_then(|v| v.as_bool()).unwrap_or(true);
         let inner_path = s.state.content_inner_path(&address, &inner_path).await;
+        let receipt = p.get("publish_receipt").and_then(Value::as_bool) == Some(true);
+        let attempt = if inner_path == "content.json" {
+            let mut publication = s.publication.lock().await;
+            publication.confirmed = None;
+            publication.pending = None;
+            publication.attempt = publication.attempt.wrapping_add(1);
+            Some(publication.attempt)
+        } else {
+            None
+        };
+        let progress = |message: &str, percent: i64| {
+            s.state.push_event_routed(
+                "progress",
+                json!(["publish", message, percent]),
+                None,
+                Some(address.clone()),
+                None,
+                Some(s.id),
+            );
+        };
         if sign {
             // Signing re-registers the xite's objects and rebuilds its
             // database, a second or two on a big xite, and the page hears
             // nothing until the publish starts. Open the publish toast now,
             // under the key publish_progress uses, so its "Publishing"
             // message replaces this one in place.
-            let progress = |message: &str, percent: i64| {
-                s.state.push_event_routed(
-                    "progress",
-                    json!(["publish", message, percent]),
-                    None,
-                    Some(address.clone()),
-                    None,
-                    Some(s.id),
-                );
-            };
             progress("Signing changes...", 0);
-            let signed: Result<(), String> = async {
-                // `"stored"` = use the xite key saved in users.json (see sign_for).
-                let privatekey = match sign_privatekey(p) {
-                    Some(pk) if pk == "stored" => Some(
-                        s.state
-                            .xite_privatekey(&address)
-                            .await
-                            .ok_or("Xite sign failed: Private key not found in users.json")?,
-                    ),
-                    other => other,
-                };
-                if inner_path == "content.json" {
-                    // Root: sign with the given key or the saved xite key; with
-                    // neither, the file is assumed already signed.
-                    let key = match privatekey {
-                        Some(pk) => Some(pk),
-                        None => s.state.xite_privatekey(&address).await,
-                    };
-                    if let Some(pk) = key {
-                        s.state.sign_xite(&address, &pk).await?;
-                    }
-                } else {
-                    s.state
-                        .sign_user_content_for(
-                            &address,
-                            &inner_path,
-                            privatekey,
-                            Some(s.id),
-                            &identity_xite,
-                        )
-                        .await?;
-                }
-                Ok(())
-            }
-            .await;
+            let signed = sign_before_publish(s, &address, &inner_path, &identity_xite, sign_privatekey(p)).await;
             if let Err(error) = signed {
                 // A negative percent closes the toast as a failure; the
                 // command's error reaches the page as well.
@@ -2825,31 +3025,89 @@ impl WsCommand for XitePublish {
         }
         // Exhaustive: a user is watching this publish fail, so walk past the
         // first batch of dead candidates instead of giving up at 20.
-        let published = s.state.publish(&address, &inner_path, Some(s.id), true).await?;
-        // Fresh siteInfo so the page re-renders post-publish (the sidebar's
-        // sign/publish panel and modified-files list reset) - EpixNet's
-        // `xite.updateWebsocket()` at the end of cbSitePublish.
+        let result = s.state.publish_with_receipt(&address, &inner_path, Some(s.id), true).await;
         s.state.push_xite_info(&address).await;
-        // The page checks for the literal "ok" (EpixNet's actionSitePublish
-        // responds "ok"; the peer count arrives as a notification - to the
-        // publishing page only, like EpixNet's self.cmd).
-        if published > 0 {
-            // One acceptance means the network has it: the acceptor
-            // re-gossips on commit and the periodic sync covers the rest,
-            // while the remaining dials of the batch finish in the
-            // background. A peer count here would just be dial plumbing.
-            // No "it will spread" note either - the progress line that lands
-            // just before this already says it reached the network.
-            s.state.push_notification_to(s.id, "done", "Changes published.", 5000);
-        } else {
-            s.state.push_notification_to(
-                s.id,
-                "info",
-                "Content publish failed: no peers reachable right now. It will spread on the next sync.",
-                7000,
-            );
+        let outcome = result.inspect_err(|_| {
+            if sign {
+                progress("Publication failed.", -1);
+            }
+        })?;
+        let queued = outcome.queued();
+        let peers = outcome.peers;
+        let published = peers > 0;
+        let sha512 = outcome.sha512;
+        if let Some(attempt) = attempt.filter(|_| receipt && (published || queued)) {
+            let target = s.state.canonical_key(&address).await;
+            let mut publication = s.publication.lock().await;
+            if publication.attempt != attempt {
+                return Err("A newer publish has replaced this receipt".into());
+            }
+            if let Some(pending) = outcome.pending {
+                publication.pending = Some((target, sha512.clone(), pending));
+            } else {
+                publication.confirmed = Some((target, sha512.clone()));
+            }
         }
-        Ok(Value::from("ok"))
+        let (level, message) = if published {
+            ("done", "Changes published.")
+        } else if queued {
+            ("info", "No peer confirmed yet. EpixNet will retry automatically.")
+        } else {
+            ("error", "Saved locally. No peer confirmed this publication. Retry publishing.")
+        };
+        s.state.push_notification_to(s.id, level, message, 6000);
+        if receipt || p.get("publish_status").and_then(Value::as_bool) == Some(true) {
+            let mut reply = json!({ "published": published, "peers": peers, "sha512": sha512 });
+            if queued {
+                reply["queued"] = Value::Bool(true);
+            }
+            Ok(reply)
+        } else if published {
+            Ok(Value::from("ok"))
+        } else {
+            Err(message.into())
+        }
+    }
+}
+
+/// The queue can outlive a browser. Authority to consume an inbox file cannot.
+/// Only the initiating session can collect its last requested root receipt.
+struct XitePublishStatus;
+#[async_trait]
+impl WsCommand for XitePublishStatus {
+    fn name(&self) -> &'static str {
+        "sitePublishStatus"
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let path = p["inner_path"].as_str().ok_or("Missing publication path")?;
+        let digest = p["sha512"].as_str().ok_or("Missing publication digest")?;
+        let (address, inner_path, _) = s.resolve_write_target(path).await?;
+        if inner_path != "content.json" {
+            return Err("Only signed root receipts can be collected".into());
+        }
+        let target = s.state.canonical_key(&address).await;
+        let mut publication = s.publication.lock().await;
+        if let Some((_, _, pending)) = publication.pending.as_ref()
+            .filter(|(site, hash, _)| site == &target && hash == digest)
+        {
+            match pending.delivered() {
+                None => return Ok(json!({
+                    "published": false, "queued": true, "peers": 0, "sha512": digest
+                })),
+                Some(true) => {
+                    publication.pending = None;
+                    publication.confirmed = Some((target.clone(), digest.to_owned()));
+                }
+                Some(false) => publication.pending = None,
+            }
+        }
+        if publication.confirmed.as_ref().is_some_and(|(site, hash)| site == &target && hash == digest) {
+            // One is the guaranteed lower bound, even if other dials succeeded.
+            Ok(json!({ "published": true, "queued": false, "peers": 1, "sha512": digest }))
+        } else {
+            Err("This session has no current receipt for that publication".into())
+        }
     }
 }
 
@@ -2890,6 +3148,32 @@ async fn sign_for(
             .await?;
     }
     Ok(content_path)
+}
+
+/// A root may already be signed, so publishing it without a key is valid.
+/// Included content still needs the caller's linked identity.
+async fn sign_before_publish(
+    s: &WsSession,
+    address: &str,
+    inner_path: &str,
+    identity_xite: &str,
+    privatekey: Option<String>,
+) -> Result<(), String> {
+    let privatekey = resolve_signing_privatekey(s, address, privatekey).await?;
+    if inner_path == "content.json" {
+        let key = match privatekey {
+            Some(key) => Some(key),
+            None => s.state.xite_privatekey(address).await,
+        };
+        if let Some(key) = key {
+            s.state.sign_xite(address, &key).await?;
+        }
+    } else {
+        s.state
+            .sign_user_content_for(address, inner_path, privatekey, Some(s.id), identity_xite)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn resolve_signing_privatekey(
@@ -3146,6 +3430,7 @@ impl WsCommand for EcdsaSign {
                 // manifest signature in the same way.
                 if data.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
                     || data.starts_with(epix_content::signers::DOMAIN)
+                    || data.starts_with(creator::DOMAIN)
                     || is_xite_signer_list(data)
                 {
                     return Err("ecdsaSign: the identity key does not sign content.json \
@@ -3205,6 +3490,7 @@ impl WsCommand for SiteSignMessage {
         let message = arg_str(p, "message", 0).ok_or("siteSignMessage: message required")?;
         if message.starts_with(epix_content::signers::DOMAIN)
             || message.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
+            || message.starts_with(creator::DOMAIN)
             || is_xite_signer_list(message)
             // A bare JSON manifest is also a valid root signature. Continue
             // accepting ordinary JSON challenges for ownership verification.
@@ -3278,8 +3564,8 @@ impl WsCommand for RecordSigningKey {
     }
 }
 
-/// `recordSign(record)` - sign one merge-file post record (a `posts.json`
-/// entry) with the current user's CERT-AWARE auth key, over the canonical
+/// `recordSign(record, inner_path?, address?)` signs one merge-file record
+/// with the current user's cert-aware auth key over the canonical
 /// record payload. Returns the record with `sign` embedded. Canonicalization
 /// happens only here (server side), so there is no JS/Rust byte-parity risk.
 struct RecordSign;
@@ -3311,7 +3597,16 @@ impl WsCommand for RecordSign {
         // not in another user's folder, not on another hub.
         // Without a path the proof still binds this page's own hub.
         // A strict hub continues to require an explicit merge file.
-        let Some(inner_path) = arg_str(p, "inner_path", 1) else {
+        let path = arg_str(p, "inner_path", 1);
+        if let Some(origin) = record.get("xid_edit_of") {
+            if origin.as_str().is_none_or(|v| v.trim().is_empty())
+                || record["post_id"].as_i64().is_none()
+                || !path.is_some_and(epix_content::verify::is_valid_relative_path)
+            {
+                return Err("Linked edits require an original signature, post_id and canonical file path".into());
+            }
+        }
+        let Some(inner_path) = path else {
             return s.state.sign_record(&address, record).await;
         };
         let target = arg_str(p, "address", 2).unwrap_or(&address);
@@ -3882,6 +4177,29 @@ impl WsCommand for FileNeed {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("fileNeed: inner_path required")?;
         let (address, inner_path) = s.resolve_target(inner_path).await?;
+        if epix_content::verify::is_child_manifest_path(&inner_path) {
+            let limit = public_file::read_limit(p)?;
+            let asker = s.state.dialog_conn(s.id);
+            if let Some(result) = s.state.need_optional_page(&address, &inner_path, limit, asker).await {
+                result?;
+                return Ok(Value::from("ok"));
+            }
+        }
+        let limit = public_file::read_limit(p)?;
+        if let Some(result) = s.state.need_optional_tree_page(
+            &address, &inner_path, limit, s.state.dialog_conn(s.id),
+        ).await {
+            result?;
+            return Ok(Value::from("ok"));
+        }
+        s.state.need_file_proof(&address, &inner_path).await?;
+        if let Some(max) = limit {
+            let (entry, _) = s.state.file_info_any(&address, &inner_path).await
+                .ok_or("File has no signed declaration")?;
+            if u64::try_from(entry.size).map_or(true, |size| size > max) {
+                return Err("File exceeds max_bytes".into());
+            }
+        }
         // Optional files are opt-in: a page can't bypass the user's toggle by
         // calling fileNeed directly - same prompt-once flow as the media path.
         // Already-present files pass (file_need just verifies them).
@@ -3995,6 +4313,9 @@ impl WsCommand for OptionalFileInfo {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("optionalFileInfo: inner_path required")?;
         let (address, inner_path) = s.resolve_target(inner_path).await?;
+        if p["need_proof"] == true {
+            s.state.need_file_proof(&address, &inner_path).await?;
+        }
         s.state.optional_file_info(&address, &inner_path).await
     }
 }
@@ -5754,6 +6075,22 @@ mod tests {
     use epix_xite::XiteStorage;
 
     #[tokio::test]
+    async fn connection_status_is_a_wrapper_read_and_ignores_client_values() {
+        let state = AppState::new("test");
+        let commands = CommandRegistry::with_defaults();
+        let page = WsSession::new(state.clone(), Some("unregistered.epix".into()));
+        let name = "connectionStatus";
+        let params = json!({ "address": crate::state::DASHBOARD_XITE_ADDRESS, "connected": true });
+        assert!(commands.dispatch(&page, name, &params, WRAPPER_ID_BASE).await.is_err());
+        assert!(GATEWAY_READ_COMMANDS.contains(&name));
+        let wrapper = WsSession::new_wrapper(state, page.xite.clone());
+        assert_eq!(
+            commands.dispatch(&wrapper, name, &params, WRAPPER_ID_BASE).await.unwrap(),
+            json!({ "connected": false })
+        );
+    }
+
+    #[tokio::test]
     async fn wrapper_nonce_command_issues_fresh_one_time_tokens() {
         let state = AppState::new("test");
         // Only the wrapper chrome (a wrapper socket with an elevated id) may
@@ -6219,6 +6556,22 @@ mod tests {
         state.config_set("ui_restrict", json!("true")).await;
         let info = ServerInfo.handle(&session, &Value::Null).await.unwrap();
         assert_eq!(info["ui_restrict"], true);
+    }
+
+    #[tokio::test]
+    async fn config_set_validates_peer_limits_and_can_restore_the_default() {
+        let state = AppState::new("test");
+        let session = WsSession::new(state.clone(), Some("1site".into()));
+        for value in [json!(0), json!(-1), json!(1.5), json!("129"), json!(""), json!(false)] {
+            assert!(ConfigSet.handle(&session, &json!(["peer_limit", value])).await.is_err());
+            assert_eq!(state.config_get("peer_limit").await, None);
+        }
+        for (input, stored) in [(json!(1), "1"), (json!(" 128 "), "128")] {
+            ConfigSet.handle(&session, &json!(["peer_limit", input])).await.unwrap();
+            assert_eq!(state.config_get("peer_limit").await, Some(json!(stored)));
+        }
+        ConfigSet.handle(&session, &json!(["peer_limit", null])).await.unwrap();
+        assert_eq!(state.config_get("peer_limit").await, None);
     }
 
     #[tokio::test]

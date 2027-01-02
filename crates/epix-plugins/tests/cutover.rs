@@ -23,7 +23,7 @@ const CONVERSATION: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
 /// The tables of the released v0.7.0, as the channel crate's own tests use
 /// them.
 const RELEASED_SCHEMA: &str =
-    include_str!("../../epix-channel/src/fixtures/released_v0_7_0.sql");
+    include_str!("../../epix-channel/src/fixtures/released_v0_7_0.sqlite-schema");
 
 struct Xites {
     directory_key: String,

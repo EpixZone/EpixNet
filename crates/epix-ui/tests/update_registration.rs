@@ -22,6 +22,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 struct DelayedRootFetcher {
     peer: PeerAddr,
+    stalled: Option<PeerAddr>,
     address: String,
     manifest: Vec<u8>,
     entered: Notify,
@@ -39,6 +40,9 @@ impl EdxFetcher for DelayedRootFetcher {
         address: &str,
         path: &str,
     ) -> Result<Option<Vec<u8>>, String> {
+        if Some(&peer) == self.stalled.as_ref() {
+            return std::future::pending().await;
+        }
         assert_eq!(peer, self.peer);
         assert_eq!(address, self.address);
         assert_eq!(path, "content.json");
@@ -145,7 +149,7 @@ fn signed_manifest(key: &str, address: &str, modified: u64) -> (Value, Vec<u8>) 
     (content, bytes)
 }
 
-async fn delayed_root_response(replace_registration: bool) {
+async fn delayed_root_response(replace_registration: bool, stall_first: bool) {
     let directory = tempfile::tempdir().unwrap();
     let state = AppState::new("update-registration-test");
     let key = epix_crypt::new_seed();
@@ -170,8 +174,20 @@ async fn delayed_root_response(replace_registration: bool) {
     // only the resync eligibility marker; no socket or external peer is used.
     state.set_transport(Arc::new(TcpTransport)).await;
     state.add_peers(&address, [peer.clone()]).await;
+    let stalled = stall_first.then(|| PeerAddr::parse("127.0.0.1:26553").unwrap());
+    if let Some(slow) = &stalled {
+        state.add_peers(&address, [slow.clone()]).await;
+        state
+            .note_edx_dials(&address, vec![(slow.clone(), true)])
+            .await;
+        assert_eq!(
+            state.fetch_candidate_peers(&address, 10).await.first(),
+            Some(slow)
+        );
+    }
     let fetcher = Arc::new(DelayedRootFetcher {
         peer,
+        stalled,
         address: address.clone(),
         manifest: new_bytes.clone(),
         entered: Notify::new(),
@@ -254,12 +270,17 @@ async fn delayed_root_response(replace_registration: bool) {
 
 #[tokio::test]
 async fn delayed_root_response_applies_to_its_original_registration() {
-    delayed_root_response(false).await;
+    delayed_root_response(false, false).await;
+}
+
+#[tokio::test]
+async fn stalled_first_peer_does_not_block_a_signed_root_update() {
+    delayed_root_response(false, true).await;
 }
 
 #[tokio::test]
 async fn delayed_root_response_cannot_mutate_replacement_at_the_same_path() {
-    delayed_root_response(true).await;
+    delayed_root_response(true, false).await;
 }
 
 struct DelayedContentSyncer {

@@ -478,20 +478,19 @@
     }
 
     Menu.prototype.show = function() {
-      var button_pos, left;
       if (window.visible_menu && window.visible_menu.button[0] === this.button[0]) {
         window.visible_menu.hide();
         return this.hide();
       } else {
-        button_pos = this.chrome.position(this.button[0]);
-        left = button_pos.left;
+        const compact = this.chrome.element.classList.contains("controls-compact-menu");
+        const position = this.chrome.position(this.button[0]);
         this.elem.css({
-          "top": button_pos.top + this.button.outerHeight(),
-          "left": left
+          "top": position.top + this.button.outerHeight(),
+          "left": compact ? "" : position.left
         });
         this.button.addClass("menu-active");
         this.elem.addClass("visible");
-        if (this.chrome.position(this.elem[0]).left + this.elem.width() + 20 > this.chrome.width) {
+        if (!compact && this.chrome.position(this.elem[0]).left + this.elem.width() + 20 > this.chrome.width) {
           this.elem.css("left", this.chrome.width - this.elem.width() - 20);
         }
         if (window.visible_menu) {
@@ -737,6 +736,7 @@ window.initScrollable = function (chrome) {
     }
 
     status(message, error = false) {
+      this.queuedRoot = false;
       const status = this.statusText;
       status.textContent = this.t(message);
       status.classList.toggle("error", error);
@@ -829,16 +829,31 @@ window.initScrollable = function (chrome) {
       this.status("Signed locally. Publishing to peers…");
       // Reuse the signed manifest. Asking sitePublish to sign again would use a
       // different credential and could include other edits.
-      // Peers must learn the grant before receiving its first owner edition.
+      // Offer the root grant first. An offline owner needs the signed
+      // directory edition queued too, without granting inbox cleanup.
+      let queued = false, legacy = false;
       for (const inner_path of initialPath ? [path, initialPath] : [path]) {
         this.checkContext();
-        const result = await this.request("sitePublish", {inner_path, sign: false});
-        if (result !== "ok") throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
+        const result = await this.request("sitePublish", {inner_path, sign: false, publish_status: true});
+        if (result === "ok") {
+          legacy = true;
+          continue;
+        }
+        if (result.published === true) continue;
+        if (result.published !== false || result.queued !== true) {
+          throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
+        }
+        queued = true;
       }
-      // "ok" acknowledges the queue. Keep a retry available in case the
-      // asynchronous notification reports that no peer accepted the manifest.
+      if (queued) {
+        this.lastSigned = null;
+        this.retry.hidden = true;
+        this.status("Signed locally. EpixNet queued the update for automatic retry.");
+        this.queuedRoot = path === "content.json" && !initialPath;
+        return;
+      }
       this.retry.textContent = this.t("Publish again");
-      this.status("Signed locally. Check the publish notification for peer delivery.");
+      this.status(legacy ? "Signed locally. Check the publish notification for peer delivery." : "Changes published.");
     }
   }
 
@@ -1406,6 +1421,7 @@ window.initScrollable = function (chrome) {
       this.page_width = this.wrapper.chrome.width;
       this.page_height = this.wrapper.chrome.height;
       this.frame = $("#inner-iframe");
+      this.fileManager = this.frame[0]?.hasAttribute("data-file-manager");
       this.initFixbutton();
       this.dragStarted = 0;
       this.globe = null;
@@ -1423,21 +1439,36 @@ window.initScrollable = function (chrome) {
       this.translations = {};
       this.update_requested = false;
       this.original_set_xite_info = this.wrapper.setXiteInfo;
-      if (window.top.location.hash === "#EpixNet:OpenSidebar") {
-        this.startDrag();
-        this.moved("x");
-        this.fixbutton_targetx = this.fixbutton_initx - this.width;
-        this.stopDrag();
-      }
+      if (window.top.location.hash === "#EpixNet:OpenSidebar") this.openProperties();
     }
 
+    Sidebar.prototype.openProperties = function() {
+      if (this.opened) return;
+      this.startDrag();
+      this.moved("x");
+      this.fixbutton_targetx = this.fixbutton_initx - this.width;
+      this.stopDrag();
+    };
+
     Sidebar.prototype.initFixbutton = function() {
-      this.fixbutton.find(".fixbutton-bg").attr("aria-keyshortcuts", "ArrowDown").on("keydown", event => {
-        if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const link = this.fixbutton.find(".fixbutton-bg");
+      if (this.fileManager) {
+        link.attr("aria-label", "Open Xite").attr("title", "Open Xite or drag sideways for properties");
+      }
+      const keys = this.fileManager ? "ArrowLeft ArrowRight ArrowDown" : "ArrowDown";
+      link.attr("aria-keyshortcuts", keys).on("keydown", event => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "ArrowDown") {
           event.preventDefault();
           this.console.open();
+        } else if (this.fileManager && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+          event.preventDefault();
+          this.openProperties();
         }
       });
+      this.resized();
+      $(window).on("epixchromechange.sidebar", this.resized);
+      if (this.fileManager) return this.bindFileManagerDrag(link[0]);
       this.fixbutton.on("mousedown touchstart", (function(_this) {
         return function(e) {
           if (e.button > 0) {
@@ -1464,8 +1495,61 @@ window.initScrollable = function (chrome) {
           return _this.stopDrag();
         };
       })(this));
-      this.resized();
-      return $(window).on("epixchromechange.sidebar", this.resized);
+    };
+
+    // The file list links to a page that may immediately redirect. Capture
+    // the pointer across the frame and suppress only the click after a drag.
+    Sidebar.prototype.bindFileManagerDrag = function(link) {
+      let press = null, dragged = false;
+      link.draggable = false;
+      link.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        if (event.pointerType === "touch" && window.Fixbutton.outsideCircle(link, event)) return;
+        dragged = false;
+        press = {id: event.pointerId, ...this.pointer(event)};
+        link.setPointerCapture(event.pointerId);
+      });
+      const move = event => {
+        if (press?.id !== event.pointerId) return;
+        const point = this.pointer(event);
+        const dx = point.left - press.left, dy = point.top - press.top;
+        if (!dragged) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+          dragged = true;
+          const origin = this.wrapper.chrome.position(this.fixbutton[0]);
+          this.fixbutton_addx = origin.left - press.left;
+          this.fixbutton_addy = origin.top - press.top;
+          this.startDrag();
+          this.moved(Math.abs(dx) > Math.abs(dy) ? "x" : "y");
+        }
+        if (!this.move_lock) return;
+        this.animDrag(event);
+        // There are only a few pixels between this handle and the right
+        // edge. A short outward pull should open the same drawer.
+        if (this.move_lock === "x" && !this.opened && dx >= 14) {
+          this.fixbutton_targetx = this.fixbutton_initx - this.width;
+        }
+      };
+      link.addEventListener("pointermove", move);
+      link.addEventListener("pointerup", event => {
+        if (press?.id !== event.pointerId) return;
+        move(event);
+        press = null;
+        if (dragged) this.stopDrag();
+      });
+      const cancel = event => {
+        if (press?.id !== event.pointerId) return;
+        press = null;
+        if (!dragged) return;
+        this.fixbutton_targetx = this.opened ? this.fixbutton_initx - this.width : this.fixbutton_initx;
+        this.fixbutton_targety = this.console.opened ? this.page_height - this.fixbutton_inity - this.fixbutton_bottom : this.fixbutton_inity;
+        this.stopDrag();
+      };
+      link.addEventListener("pointercancel", cancel);
+      link.addEventListener("lostpointercapture", cancel);
+      link.addEventListener("click", event => {
+        if (dragged && event.detail) event.preventDefault();
+      });
     };
 
     Sidebar.prototype.pointer = function(e) {
@@ -1500,6 +1584,7 @@ window.initScrollable = function (chrome) {
       this.fixbutton_targetx = this.fixbutton_initx;
       this.fixbutton_targety = this.fixbutton_inity;
       this.fixbutton.addClass("dragging");
+      if (this.fileManager) return;
       if (navigator.userAgent.indexOf('MSIE') !== -1 || navigator.appVersion.indexOf('Trident/') > 0) {
         this.fixbutton.css("pointer-events", "none");
       }
@@ -1574,6 +1659,13 @@ window.initScrollable = function (chrome) {
     };
 
     Sidebar.prototype.setXiteInfo = function(xite_info) {
+      // Only the root has a siteInfo flag. Do not clear an independent
+      // directory notice when that root is delivered or superseded.
+      if (xite_info.address === this.wrapper.xite_info?.address && xite_info.publish_pending === false) {
+        for (const panel of [this.signers, this.directories]) {
+          if (panel?.queuedRoot) panel.status("");
+        }
+      }
       if (this.update_requested && xite_info.update_request_id === this.update_request_id && xite_info.address === this.wrapper.xite_info.address && xite_info.event && xite_info.event[0] === "updated") {
         this.update_requested = false;
         this.setActionBusy("#button-update", false);
@@ -1779,7 +1871,7 @@ window.initScrollable = function (chrome) {
         tabs[next].focus();
       }).on("click.properties", "#sidebar-peer-map-toggle", function() {
         sidebar.setPeerMapOpen(!sidebar.peer_map_open, true);
-      }).on("input.properties", "#peer-endpoint, #input-xitelimit, #input-autodownload_bigfile_size_limit, #input-contents, #settings-title, #settings-description, #settings-xid-name", function() {
+      }).on("input.properties", "#peer-endpoint, #input-peer-limit, #input-xitelimit, #input-autodownload_bigfile_size_limit, #input-contents, #settings-title, #settings-description, #settings-xid-name", function() {
         sidebar.property_drafts[this.id] = this.value;
         if (this.id === "peer-endpoint") { sidebar.peer_feedback = ""; sidebar.tag.find("#peer-add-status").text(""); }
         if (this.id === "input-contents") sidebar.updateContentSelection();
@@ -1873,15 +1965,17 @@ window.initScrollable = function (chrome) {
       var left, top;
       // A programmatic open ends the drag without a touchend. Leaving its
       // one-shot handler armed would swallow the first tap on a control.
-      this.fixbutton.parents().off("mousemove touchmove .sidebarDrag");
-      this.fixbutton.off("mousemove touchmove");
-      this.fixbutton.css("pointer-events", "");
-      $(".drag-bg").remove();
+      if (!this.fileManager) {
+        this.fixbutton.parents().off("mousemove touchmove .sidebarDrag");
+        this.fixbutton.off("mousemove touchmove");
+        this.fixbutton.css("pointer-events", "");
+        $(".drag-bg").remove();
+      }
       if (!this.fixbutton.hasClass("dragging")) {
         return;
       }
       this.fixbutton.removeClass("dragging");
-      if (this.fixbutton_targetx !== this.wrapper.chrome.position(this.fixbutton[0]).left || this.fixbutton_targety !== this.wrapper.chrome.position(this.fixbutton[0]).top) {
+      if (this.fileManager || this.fixbutton_targetx !== this.wrapper.chrome.position(this.fixbutton[0]).left || this.fixbutton_targety !== this.wrapper.chrome.position(this.fixbutton[0]).top) {
         if (this.move_lock === "y") {
           top = this.fixbutton_targety;
           left = this.fixbutton_initx;
@@ -2032,11 +2126,15 @@ window.initScrollable = function (chrome) {
 
     Sidebar.prototype.publish = function(inner_path, privatekey, sign) {
       if (inner_path === "content.json" && privatekey === null && sign !== false && this.signers) return this.signers.sign("local", true);
-      // The backend reports actual peer acceptance. Do not add a second
-      // success message for its acknowledgement of a queued publish.
+      // The node sends one notification for each outcome, including a
+      // manual retry if the queue could not be saved. Only command errors
+      // need a separate notice here.
       return this.runAction("#button-sign-publish", "sitePublish", {
-        privatekey: privatekey, inner_path: inner_path, sign: sign !== false, update_changed_files: true
-      }, {error: "Publishing failed"});
+        privatekey, inner_path, sign: sign !== false, update_changed_files: true, publish_status: true
+      }, {
+        accept: result => result === "ok" || (!result?.error && typeof result?.published === "boolean"),
+        error: "Publishing failed"
+      });
     };
 
     Sidebar.prototype.withSigningKey = function(inner_path, action) {
@@ -2122,7 +2220,7 @@ window.initScrollable = function (chrome) {
       if (hasKey) question += "<br>" + this.escapeText(this.t("This xite has a saved private key"));
       var options = hasKey ? [this.t("Forget private key and delete xite")] : [this.t("Delete this xite"), this.t("Blacklist")];
       function leaveXite() {
-        document.location = $(".fixbutton-bg").attr("href");
+        document.location = sidebar.fileManager ? sidebar.frame[0].dataset.dashboard || "/" : $(".fixbutton-bg").attr("href");
       }
       function remove() {
         sidebar.runAction("#button-delete", "siteDelete", sidebar.wrapper.xite_info.address, {
@@ -2269,6 +2367,19 @@ window.initScrollable = function (chrome) {
       });
       this.tag.find("#button-settings").off("click touchend").on("click", function() { return sidebar.saveSettings(); });
       bind("#link-directory", "serverShowdirectory", function() { return ["xite", sidebar.wrapper.xite_info.address]; }, {refresh: false, error: "Could not open directory"});
+      this.tag.find("#form-peer-limit").off("submit").on("submit", function(event) {
+        event.preventDefault();
+        var input = sidebar.tag.find("#input-peer-limit")[0];
+        var value = input.value;
+        var params = {peer_limit: value === "" ? null : input.valueAsNumber};
+        return sidebar.runAction("#button-peer-limit", "siteSetPeerLimit", params, {
+          success: value === "" ? "Using the default peer limit" : "Peer limit saved",
+          error: "Could not save peer limit",
+          done: function() {
+            if (sidebar.property_drafts["input-peer-limit"] === value) delete sidebar.property_drafts["input-peer-limit"];
+          }
+        });
+      });
       this.tag.find("#form-addpeer").off("submit").on("submit", (function(_this) {
         return function(e) {
           e.preventDefault();

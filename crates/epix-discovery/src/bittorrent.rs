@@ -379,7 +379,7 @@ fn extract_bstring(body: &[u8], key: &str) -> Vec<u8> {
     i += 1;
     body.get(i..)
         .and_then(|rest| rest.get(..len))
-        .map(|s| s.to_vec())
+        .map(<[u8]>::to_vec)
         .unwrap_or_default()
 }
 

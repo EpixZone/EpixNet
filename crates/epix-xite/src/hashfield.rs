@@ -38,6 +38,12 @@ impl Hashfield {
         self.ids.insert(id)
     }
 
+    pub fn remove_all(&mut self, other: &Self) {
+        for id in &other.ids {
+            self.ids.remove(id);
+        }
+    }
+
     pub fn remove_hash(&mut self, sha512_hex: &str) -> bool {
         match Self::hash_id(sha512_hex) {
             Some(id) => self.ids.remove(&id),

@@ -127,7 +127,7 @@ impl VerifyContext for VerifiedWalkCtx<'_> {
 /// The local sign cache at the xite root. A dotfile, so [`skip_hashing`]
 /// keeps it out of every signed manifest; it never syncs to peers.
 const SIGN_CACHE: &str = ".sign-cache.json";
-const MAX_STORED_MANIFEST_WALK_ENTRIES: usize = 100_000;
+const MAX_STORED_MANIFESTS: usize = 100_000;
 
 /// One file's cached hashes, trusted only while its (size, mtime_ns) is
 /// unchanged - the same stat contract git's index uses. The cache exists
@@ -143,6 +143,25 @@ struct CachedHash {
 }
 
 type SignCache = std::collections::HashMap<String, CachedHash>;
+
+fn read_sign_cache(storage: &XiteStorage, max_bytes: u64) -> SignCache {
+    storage
+        .read_bounded(SIGN_CACHE, max_bytes)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Performance hints from the last local sign. Only reuse a hint when
+/// both the current metadata and the signed declaration still match.
+/// A large or invalid sidecar just causes the usual streaming checks.
+pub fn cached_signing_hashes(
+    storage: &XiteStorage,
+) -> impl Iterator<Item = (String, (u64, i64), String)> {
+    read_sign_cache(storage, 64 * 1024 * 1024)
+        .into_iter()
+        .map(|(path, hash)| (path, (hash.size, hash.mtime_ns), hash.sha512))
+}
 
 /// Per-invocation sign options (`siteSign --full`, `--keep-missing`).
 #[derive(Clone, Copy, Default)]
@@ -182,8 +201,8 @@ impl PreparedRootSign {
     }
 }
 
-/// A fully verified child candidate plus data-file edits required by its
-/// `max_items` rules. None of these bytes have been written yet.
+/// A fully verified child candidate plus staged data edits and any changed
+/// file index pages. None of these bytes have been written yet.
 pub struct PreparedChildSign {
     content: Value,
     bytes: Vec<u8>,
@@ -210,7 +229,7 @@ impl PreparedChildSign {
 /// stale mtime with fresh hashes and the NEXT sign re-reads - never the
 /// reverse, which would freeze a wrong hash into the manifest.
 fn stat_size_mtime(storage: &XiteStorage, inner: &str) -> Option<(u64, i64)> {
-    let meta = storage.path(inner).ok().and_then(|p| std::fs::metadata(p).ok())?;
+    let meta = storage.complete_metadata(inner)?;
     let mtime = meta
         .modified()
         .ok()
@@ -238,31 +257,48 @@ fn reuse_cached(
     (c.size == size && c.mtime_ns == mtime_ns).then(|| c.clone())
 }
 
-/// Hash `bytes` into a manifest entry (`b3` is the EDX per-file BLAKE3 root,
-/// docs/edx-manifest.md; `sha512` stays alongside for the migration window),
-/// recording the result in `fresh` when the pre-read stat still describes
-/// these bytes.
-fn hash_entry(
+/// Hash one opened, non-bundled file in a single fixed-memory pass.
+fn hash_stream(
+    file: std::fs::File,
     rel: &str,
-    bytes: &[u8],
     stat: Option<(u64, i64)>,
     fresh: &mut SignCache,
-) -> Value {
-    let sha512 = XiteStorage::hash_bytes(bytes);
-    let b3 = epix_blob::ObjId::of(bytes).to_string();
-    if let Some((size, mtime_ns)) = stat {
-        if size == bytes.len() as u64 {
+) -> Result<Value> {
+    use sha2::{Digest, Sha512};
+    use std::io::Read;
+
+    let expected = file.metadata()?.len();
+    let mut sha = Sha512::new();
+    let (id, size) = epix_blob::ObjId::hash_reader(file.take(expected.saturating_add(1)), |block| {
+        sha.update(block);
+    })?;
+    if size != expected {
+        return Err(Error::Other("file size changed during signing".into()));
+    }
+    let sha512 = hex::encode(&sha.finalize()[..32]);
+    let b3 = id.to_string();
+    if let Some((before, mtime_ns)) = stat {
+        if size == before {
             fresh.insert(
                 rel.to_string(),
                 CachedHash { size, mtime_ns, sha512: sha512.clone(), b3: b3.clone() },
             );
         }
     }
-    json!({ "size": bytes.len(), "sha512": sha512, "b3": b3 })
+    Ok(json!({ "size": size, "sha512": sha512, "b3": b3 }))
+}
+
+/// Only an in-memory override or a small required bundle member comes here.
+fn hash_entry(bytes: &[u8]) -> Value {
+    json!({
+        "size": bytes.len(),
+        "sha512": XiteStorage::hash_bytes(bytes),
+        "b3": epix_blob::ObjId::of(bytes).to_string(),
+    })
 }
 
 /// Paths a sign never declares whatever the `ignore` pattern says: dotfiles
-/// (the sign cache), anything inside a git metadata folder (`.git/config`
+/// (the sign cache), Explorer metadata, anything inside a git metadata folder (`.git/config`
 /// and every NTFS or HFS spelling of `.git`) and Mercurial's settings in a
 /// `.hg` folder (`.hg/hgrc`, see
 /// [`epix_content::verify::vcs_control_refusal`]), the `-old`/`-new` swap
@@ -272,9 +308,11 @@ fn hash_entry(
 /// soon as the database is touched again. The `.db` file itself is a
 /// content decision (a xite may ship a static database), so it stays under
 /// `ignore`.
-fn skip_hashing(rel: &str) -> bool {
+pub fn skip_hashing(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
     base.starts_with('.')
+        || base.eq_ignore_ascii_case("thumbs.db")
+        || base.eq_ignore_ascii_case("desktop.ini")
         || epix_content::verify::is_vcs_control_path(rel)
         || rel.ends_with("-old")
         || rel.ends_with("-new")
@@ -286,6 +324,16 @@ fn skip_hashing(rel: &str) -> bool {
 #[cfg(test)]
 mod skip_hashing_tests {
     use super::skip_hashing;
+
+    #[test]
+    fn signers_skip_file_manager_metadata_at_every_depth() {
+        for path in ["Thumbs.db", "Documents/Desktop.ini", "photos/THUMBS.DB", "photos/.DS_Store"] {
+            assert!(skip_hashing(path), "{path}");
+        }
+        for path in ["thumbs.db.jpg", "desktop.ini.txt", ".github/workflows/ci.yml"] {
+            assert!(!skip_hashing(path), "{path}");
+        }
+    }
 
     #[test]
     fn sqlite_runtime_files_are_never_signed() {
@@ -356,6 +404,40 @@ fn pattern_matches(re: &Option<fancy_regex::Regex>, rel: &str) -> bool {
     re.as_ref().is_some_and(|re| re.is_match(rel).unwrap_or(false))
 }
 
+/// Apply the same relative path patterns used by the signer to a new file.
+pub fn is_optional_path(manifest: &Value, relative: &str) -> bool {
+    !ignores_paths(manifest, [relative])
+        && pattern_matches(&path_pattern(manifest.get("optional")), relative)
+}
+
+/// Check a batch of staging paths against the same compiled signing policy.
+pub fn ignores_paths<'a>(manifest: &Value, paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let ignore = path_pattern(manifest.get("ignore"));
+    paths.into_iter().all(|path| skip_hashing(path) || pattern_matches(&ignore, path))
+}
+
+/// Compile both path filters once per signed unit.
+#[derive(Default)]
+struct UnitPatterns {
+    tree: bool,
+    file_tree: bool,
+    ignore: Option<fancy_regex::Regex>,
+    optional: Option<fancy_regex::Regex>,
+}
+
+impl UnitPatterns {
+    fn compile(ignore: Option<&Value>, optional: Option<&Value>) -> Self {
+        Self { ignore: path_pattern(ignore), optional: path_pattern(optional), ..Self::default() }
+    }
+
+    fn from_manifest(map: &serde_json::Map<String, Value>) -> Self {
+        let mut patterns = Self::compile(map.get("ignore"), map.get("optional"));
+        patterns.tree = map.get("optional_tree").and_then(Value::as_u64) == Some(1);
+        patterns.file_tree = map.get("file_tree").and_then(Value::as_u64) == Some(1);
+        patterns
+    }
+}
+
 /// How `hash_unit_files` treats one dir-relative path: `None` skips it
 /// (content.json units, transient files, ignored paths, nested units, and
 /// declared-optional entries whose stored metadata must survive), otherwise
@@ -365,13 +447,12 @@ fn unit_file_class(
     nested_dirs: &[String],
     declared_optional: &serde_json::Map<String, Value>,
     declared_merged: &serde_json::Map<String, Value>,
-    ignore: &Option<fancy_regex::Regex>,
-    optional: &Option<fancy_regex::Regex>,
+    patterns: &UnitPatterns,
 ) -> Option<bool> {
     if rel == "content.json" || rel.ends_with("/content.json") {
         return None;
     }
-    if skip_hashing(rel) || pattern_matches(ignore, rel) {
+    if skip_hashing(rel) || pattern_matches(&patterns.ignore, rel) {
         return None;
     }
     // A declared merge file (posts.json) is verified per-record, NEVER hashed
@@ -382,11 +463,62 @@ fn unit_file_class(
     if nested_dirs.iter().any(|d| rel.starts_with(d.as_str())) {
         return None;
     }
-    let is_optional = pattern_matches(optional, rel);
+    // A recursive collection owns its descendants through parent hashes.
+    // Re-signing must not pull them back into the flat manifest.
+    if patterns.tree {
+        if let Some(page) = crate::optional_tree::Page::parse(rel) {
+            // Managed descriptor pages are generated from the payloads
+            // after hashing and never become payloads themselves.
+            return (page.depth() == 1 && !patterns.file_tree).then_some(true);
+        }
+    }
+    let is_optional = pattern_matches(&patterns.optional, rel);
     if !is_optional && declared_optional.contains_key(rel) {
         return None;
     }
     Some(is_optional)
+}
+
+/// Use exactly the same bounded, no-link traversal for the owner change
+/// panel and the signer. A child unit owns its directory.
+fn signing_unit_paths(
+    storage: &XiteStorage,
+    content: Option<&Value>,
+    dir: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let listing = storage
+        .list_unit_files_checked(dir, XiteStorage::MAX_WALK_ENTRIES)?;
+    // Directories governed by their own content.json own their subtrees.
+    let mut nested_dirs: Vec<String> = listing
+        .iter()
+        .filter_map(|f| f.strip_prefix(prefix.as_str()))
+        .filter(|rel| rel.ends_with("/content.json"))
+        .map(|rel| rel[..rel.len() - "content.json".len()].to_string())
+        .collect();
+    // A root grant reserves its directory even before the first child
+    // arrives. Never absorb its files into the root or its EDX bundles.
+    if dir.is_empty() {
+        let includes = content.and_then(|root| root["includes"].as_object());
+        nested_dirs.extend(includes.into_iter().flatten()
+            .filter(|(_, rules)| rules.get(epix_content::delegation::POLICY).is_some())
+            .filter_map(|(path, _)| path.strip_suffix("content.json").map(str::to_owned)));
+    }
+    Ok((listing, nested_dirs))
+}
+
+/// The on-disk paths that a root signature would hash, before reading any
+/// file payload. Optional files absent from disk are not deletions.
+pub fn root_signing_files(storage: &XiteStorage, root: &Value) -> Result<Vec<String>> {
+    let (mut paths, nested) = signing_unit_paths(storage, Some(root), "")?;
+    let empty = serde_json::Map::new();
+    let declared_optional = root.get("files_optional").and_then(Value::as_object).unwrap_or(&empty);
+    let declared_merged = root.get("files_merged").and_then(Value::as_object).unwrap_or(&empty);
+    let patterns = UnitPatterns::from_manifest(root.as_object().unwrap_or(&empty));
+    paths.retain(|rel| {
+        unit_file_class(rel, &nested, declared_optional, declared_merged, &patterns).is_some()
+    });
+    Ok(paths)
 }
 
 /// Apply a `sign` `extend` map onto a content.json object: every key is added
@@ -472,9 +604,10 @@ impl VerifiedManifest {
     }
 
     /// Required hashed files declared by this verified unit, with paths
-    /// prefixed by the unit's own directory.
+    /// prefixed by the unit's own directory. The sync walk queues these
+    /// immediately. Leave optional entries to on-demand and bulk downloads.
     pub fn files(&self) -> Vec<FileEntry> {
-        Xite::child_file_entries(&self.inner_path, &self.content)
+        Xite::child_entries_under(&self.inner_path, &self.content, &["files"])
     }
 
     /// Included manifest paths declared by this verified unit, prefixed by
@@ -874,6 +1007,10 @@ impl Xite {
     }
 
     fn child_file_entries(inner_path: &str, json: &Value) -> Vec<FileEntry> {
+        Self::child_entries_under(inner_path, json, &["files", "files_optional"])
+    }
+
+    fn child_entries_under(inner_path: &str, json: &Value, sections: &[&str]) -> Vec<FileEntry> {
         // The child's declared files are relative to its own directory.
         let dir = match inner_path.rsplit_once('/') {
             Some((d, _)) => d.to_string(),
@@ -881,7 +1018,7 @@ impl Xite {
         };
         let join = |rel: &str| if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") };
         let mut out = Vec::new();
-        for node in ["files", "files_optional"] {
+        for &node in sections {
             if let Some(files) = json.get(node).and_then(|f| f.as_object()) {
                 for (path, info) in files {
                     // Left out like the root's (see `files_under`), judged by
@@ -1258,6 +1395,9 @@ impl Xite {
             ))
         })?;
         let bytes = self.storage.read(&inner_path)?;
+        if let Some(root) = walk.verified_contents.get("content.json") {
+            crate::optional_page::verify_pin(root, &inner_path, &bytes).map_err(Error::Crypt)?;
+        }
         let content: Value = serde_json::from_slice(&bytes)?;
         let ctx = VerifiedWalkCtx {
             address: self.address.as_str(),
@@ -1349,7 +1489,7 @@ impl Xite {
         });
         self.begin_archive_replay_from_paths(
             manifests,
-            MAX_STORED_MANIFEST_WALK_ENTRIES,
+            MAX_STORED_MANIFESTS,
         )
     }
 
@@ -1493,9 +1633,9 @@ impl Xite {
             for entry in entries {
                 let entry = entry?;
                 visited = visited.saturating_add(1);
-                if visited > MAX_STORED_MANIFEST_WALK_ENTRIES {
+                if visited > XiteStorage::MAX_WALK_ENTRIES {
                     return Err(Error::Other(format!(
-                        "stored manifest walk exceeds {MAX_STORED_MANIFEST_WALK_ENTRIES} entries"
+                        "stored manifest walk exceeds {} entries", XiteStorage::MAX_WALK_ENTRIES
                     )));
                 }
                 let file_type = entry.file_type()?;
@@ -1539,7 +1679,7 @@ impl Xite {
         let mut pruned = std::collections::BTreeMap::new();
         for inner in self
             .storage
-            .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?
+            .list_unit_files_checked(dir, XiteStorage::MAX_WALK_ENTRIES)?
         {
             if !inner.starts_with(&prefix) || !inner.ends_with("data.json") {
                 continue;
@@ -1697,8 +1837,7 @@ impl Xite {
         dir: &str,
         declared_optional: &serde_json::Map<String, Value>,
         declared_merged: &serde_json::Map<String, Value>,
-        ignore: &Option<fancy_regex::Regex>,
-        optional: &Option<fancy_regex::Regex>,
+        patterns: &UnitPatterns,
         cache: Option<&SignCache>,
         overrides: Option<&std::collections::BTreeMap<String, Vec<u8>>>,
     ) -> Result<(
@@ -1708,24 +1847,7 @@ impl Xite {
         SignCache,
     )> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-        let listing = self
-            .storage
-            .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?;
-        // Directories governed by their own content.json own their subtrees.
-        let mut nested_dirs: Vec<String> = listing
-            .iter()
-            .filter_map(|f| f.strip_prefix(prefix.as_str()))
-            .filter(|rel| rel.ends_with("/content.json"))
-            .map(|rel| rel[..rel.len() - "content.json".len()].to_string())
-            .collect();
-        // A root grant reserves its directory even before the first child
-        // arrives. Never absorb its files into the root or its EDX bundles.
-        if dir.is_empty() {
-            let includes = self.content.as_ref().and_then(|root| root["includes"].as_object());
-            nested_dirs.extend(includes.into_iter().flatten()
-                .filter(|(_, rules)| rules.get(epix_content::delegation::POLICY).is_some())
-                .filter_map(|(path, _)| path.strip_suffix("content.json").map(str::to_owned)));
-        }
+        let (listing, nested_dirs) = signing_unit_paths(&self.storage, self.content.as_ref(), dir)?;
         let mut files = serde_json::Map::new();
         let mut files_optional = serde_json::Map::new();
         let mut hashed_bytes = std::collections::BTreeMap::new();
@@ -1739,15 +1861,17 @@ impl Xite {
                 &nested_dirs,
                 declared_optional,
                 declared_merged,
-                ignore,
-                optional,
+                patterns,
             ) else {
                 continue;
             };
             // Stat BEFORE any read (see stat_size_mtime for why).
             let override_bytes = overrides.and_then(|files| files.get(&inner));
-            let stat = override_bytes
-                .is_none()
+            // A child optional file is streamed unconditionally. No child
+            // sign cache is persisted, so avoid a second open and retaining
+            // every payload's hashes in a throwaway cache.
+            let need_stat = !is_optional || cache.is_some() || dir.is_empty();
+            let stat = (override_bytes.is_none() && need_stat)
                 .then(|| stat_size_mtime(&self.storage, &inner))
                 .flatten();
             let entry = match reuse_cached(&rel, stat, is_optional, cache) {
@@ -1756,12 +1880,16 @@ impl Xite {
                     fresh_cache.insert(rel.clone(), hit);
                     entry
                 }
+                None if override_bytes.is_none() && (is_optional
+                    || !stat.is_some_and(|(size, _)| epix_blob::bundle::is_bundleable(size))) => {
+                    hash_stream(self.storage.open_regular(&inner)?, &rel, stat, &mut fresh_cache)?
+                }
                 None => {
                     let bytes = match override_bytes {
                         Some(bytes) => bytes.clone(),
-                        None => self.storage.read(&inner)?,
+                        None => self.storage.read_bounded(&inner, epix_blob::bundle::BUNDLE_FILE_MAX - 1)?,
                     };
-                    let entry = hash_entry(&rel, &bytes, stat, &mut fresh_cache);
+                    let entry = hash_entry(&bytes);
                     // Only bundle-eligible required files are worth keeping:
                     // the bundle builder needs their bytes, and an
                     // optional-heavy xite must not pay for a cache nothing
@@ -1789,11 +1917,7 @@ impl Xite {
         if full {
             return SignCache::new();
         }
-        self.storage
-            .read(SIGN_CACHE)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_sign_cache(&self.storage, u64::MAX)
     }
 
     /// Merge `files_optional` rebuilt by [`hash_unit_files`](Self::hash_unit_files)
@@ -1808,6 +1932,11 @@ impl Xite {
         declared_optional: serde_json::Map<String, Value>,
     ) {
         for (rel, entry) in declared_optional {
+            if map.get("optional_tree").and_then(Value::as_u64) == Some(1)
+                && crate::optional_tree::Page::parse(&rel).is_some_and(|p| p.depth() > 1)
+            {
+                continue;
+            }
             files_optional.entry(rel).or_insert(entry);
         }
         if !files_optional.is_empty() {
@@ -1983,8 +2112,7 @@ impl Xite {
             .cloned()
             .unwrap_or_default();
 
-        let ignore = path_pattern(content.get("ignore"));
-        let optional = path_pattern(content.get("optional"));
+        let patterns = UnitPatterns::from_manifest(content.as_object().ok_or_else(|| Error::Protocol("Invalid Xite root".into()))?);
         // Files matching the `shard` pattern are self-encrypted (private).
         let shard = path_pattern(content.get("shard"));
         let sign_cache = self.load_sign_cache(opts.full);
@@ -1993,8 +2121,7 @@ impl Xite {
                 "",
                 &declared_optional,
                 &declared_merged,
-                &ignore,
-                &optional,
+                &patterns,
                 Some(&sign_cache),
                 None,
             )?;
@@ -2218,7 +2345,7 @@ impl Xite {
             }
             let bytes = match hashed_bytes.remove(path) {
                 Some(bytes) => bytes,
-                None => self.storage.read(path)?,
+                None => self.storage.read_bounded(path, epix_blob::bundle::BUNDLE_FILE_MAX - 1)?,
             };
             bundleable.insert(path.clone(), bytes);
         }
@@ -2313,6 +2440,22 @@ impl Xite {
         }
         let (mut registered, mut skipped) =
             self.register_file_entries(store, content, dir_prefix, now)?;
+        if content["file_tree"] == 1 {
+            // Startup can use a fresh Xite with no in-memory root. Resolve
+            // the signed root again before walking any cached branches.
+            let root = self.verify_root_content(&self.storage.read("content.json")?, i64::MAX)?;
+            crate::file_tree::visit_local_leaves(
+                &root, inner_path, content, &self.storage,
+                |rows| -> Result<()> {
+                    let mut unit = json!({});
+                    unit["files_optional"] = Value::Object(rows.into_iter().collect());
+                    let (added, missed) = self.register_file_entries(store, &unit, dir_prefix, now)?;
+                    registered += added;
+                    skipped += missed;
+                    Ok(())
+                },
+            )?;
+        }
         let (bundles, bundle_skips) =
             self.register_bundles(store, content, dir_prefix, now)?;
         registered += bundles;
@@ -2336,13 +2479,10 @@ impl Xite {
         for id in epix_blob::manifest::bundles(content).keys() {
             out.push((*id, String::new()));
         }
-        for cj in self.storage.list_files().unwrap_or_else(|e| {
+        for cj in self.storage.list_child_manifests().unwrap_or_else(|e| {
             eprintln!("edx_object_paths: xite file walk failed: {e}");
             Vec::new()
         }) {
-            if cj == "content.json" || !cj.ends_with("/content.json") {
-                continue;
-            }
             let dir = &cj[..cj.len() - "content.json".len()]; // trailing '/'
             let Ok(bytes) = self.storage.read(&cj) else { continue };
             let Ok(child) = serde_json::from_slice::<Value>(&bytes) else { continue };
@@ -2367,64 +2507,90 @@ impl Xite {
         // durable index commit per file. Bound the outstanding eviction holds
         // and never keep a write transaction open across file IO.
         const CLAIM_BATCH: usize = 128;
+        let mut small = store.small_manifest_batch(now);
         let mut pending = Vec::new();
         let mut holds = Vec::new();
         let mut registered = 0usize;
         let mut skipped = 0usize;
-        for key in ["files", "files_optional"] {
-            let Some(entries) = content.get(key).and_then(Value::as_object) else { continue };
-            for (rel, e) in entries {
-                let path = format!("{dir_prefix}{rel}");
-                if epix_content::verify::is_vcs_control_path(&path) {
-                    continue; // never stored, so never served
-                }
-                let Some(id) =
-                    e.get("b3").and_then(Value::as_str).and_then(epix_blob::ObjId::from_hex)
-                else {
-                    continue; // pre-EDX entry: nothing to register
-                };
-                let Some(size) = e
-                    .get("size")
-                    .and_then(epix_content::verify::exact_nonnegative_size)
-                    .and_then(|size| u64::try_from(size).ok())
-                else {
-                    skipped += 1;
-                    continue;
-                };
+        let entries = ["files", "files_optional"]
+            .into_iter()
+            .filter_map(|key| content.get(key).and_then(Value::as_object))
+            .flatten();
+        for (rel, entry) in entries {
+            let path = format!("{dir_prefix}{rel}");
+            if epix_content::verify::is_vcs_control_path(&path) {
+                continue; // never stored, so never served
+            }
+            let Some(id) = entry
+                .get("b3")
+                .and_then(Value::as_str)
+                .and_then(epix_blob::ObjId::from_hex)
+            else {
+                continue; // pre-EDX entry: nothing to register
+            };
+            let Some(size) = entry
+                .get("size")
+                .and_then(epix_content::verify::exact_nonnegative_size)
+                .and_then(|size| u64::try_from(size).ok())
+            else {
+                skipped += 1;
+                continue;
+            };
+            let result = if epix_blob::bundle::is_bundleable(size) {
+                self.register_small_entry(&mut small, id, &path, size)
+            } else {
                 let hold = store.hold_eviction(id);
-                match self.register_entry(store, id, &path, size, now) {
-                    Ok(true) => {
-                        registered += 1;
-                        pending.push(id);
-                        holds.push(hold);
-                    }
-                    Ok(false) => skipped += 1,
-                    Err(error) => {
-                        // Keep ownership of the entries that succeeded before
-                        // the error, just as with individual claims.
-                        store.claim_manifests(&pending).map_err(Error::Io)?;
-                        return Err(error);
-                    }
+                let result = self.register_large_entry(store, id, &path, size, now);
+                if matches!(result, Ok(true)) {
+                    pending.push(id);
+                    holds.push(hold);
                 }
-                if pending.len() == CLAIM_BATCH {
-                    store.claim_manifests(&pending).map_err(Error::Io)?;
-                    holds.clear();
-                    pending.clear();
+                result
+            };
+            match result {
+                Ok(true) => registered += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => {
+                    // Keep ownership of the entries that succeeded before
+                    // the error, just as with individual claims.
+                    store.claim_manifests(&pending)?;
+                    small.finish()?;
+                    return Err(error);
                 }
             }
+            if pending.len() == CLAIM_BATCH {
+                store.claim_manifests(&pending)?;
+                holds.clear();
+                pending.clear();
+            }
         }
-        store.claim_manifests(&pending).map_err(Error::Io)?;
+        store.claim_manifests(&pending)?;
+        small.finish()?;
         Ok((registered, skipped))
     }
 
-    /// Register one local file as the object `id`. The caller holds it out
-    /// of eviction until the group's manifest claims commit. Small files
-    /// insert into slabs, files >= the bundle cutoff are adopted where they
+    fn register_small_entry(
+        &self,
+        batch: &mut epix_blob::store::SmallManifestBatch<'_>,
+        id: epix_blob::ObjId,
+        path: &str,
+        size: u64,
+    ) -> Result<bool> {
+        // The bounded read checks the marker and file type on the open
+        // descriptor. Avoid a redundant path stat.
+        let Ok(bytes) = self.storage.read_bounded(path, size) else {
+            return Ok(false);
+        };
+        Ok(bytes.len() as u64 == size && batch.add(id, bytes)?)
+    }
+
+    /// The caller holds this object out of eviction until the group's
+    /// manifest claims commit. Large files are adopted where they
     /// lie (the file in the xite tree IS the object's bytes - nothing is
     /// copied or linked). Returns whether it was registered - a `false` is a
     /// missing/mismatched local file, which simply stays fetchable from the
     /// swarm instead.
-    fn register_entry(
+    fn register_large_entry(
         &self,
         store: &epix_blob::store::Store,
         id: epix_blob::ObjId,
@@ -2435,62 +2601,50 @@ impl Xite {
         if !self.storage.exists(path) {
             return Ok(false);
         }
-        if epix_blob::bundle::is_bundleable(size) {
-            let Ok(bytes) = self.storage.read(path) else {
-                return Ok(false);
-            };
-            if bytes.len() as u64 != size || epix_blob::ObjId::of(&bytes) != id {
-                return Ok(false);
-            }
-            store
-                .insert_bytes(id, epix_blob::Ns::Plain, &bytes, now)
-                .map_err(Error::Io)?;
-        } else {
-            let Ok(path) = self.storage.path(path) else {
-                return Ok(false);
-            };
-            // Already adopted as this exact file, and revalidate has just
-            // re-proven it. `of_file` below hashes the whole file only to
-            // rediscover an id we are holding right here, so on a node with a
-            // large xite that is a second full read of the tree at every
-            // startup - on top of revalidate's. Skip straight to the claim.
-            // Any doubt (different path, incomplete, not extern) answers
-            // false and falls through to the full check.
-            if store.is_extern_at(id, &path).unwrap_or(false) {
-                return Ok(true);
-            }
-            // A fresh adopt hashes the whole file and refuses one that does
-            // not hash to `id` (the root covers the length too), so it is the
-            // only read a new file needs. Hashing it with `of_file` first, as
-            // this used to, read every newly signed file twice.
-            let file_matches = || {
-                matches!(epix_blob::ObjId::of_file(&path),
-                    Ok((actual, actual_size)) if actual == id && actual_size == size)
-            };
-            match store.adopt_extern(id, epix_blob::Ns::Plain, &path, now) {
-                Ok(true) => {}
-                Ok(false) => {
-                    // A record already existed, so the adopt returned without
-                    // reading this file. Check it here before claiming.
-                    if !file_matches() {
-                        return Ok(false);
-                    }
-                    // If the record is a store-side copy of this same file,
-                    // hand the space back and read through to the tree
-                    // instead. No-op for anything else.
-                    store.reclaim_duplicate(id, &path, now).map_err(Error::Io)?;
+        let Ok(path) = self.storage.path(path) else {
+            return Ok(false);
+        };
+        // Already adopted as this exact file, and revalidate has just
+        // re-proven it. `of_file` below hashes the whole file only to
+        // rediscover an id we are holding right here, so on a node with a
+        // large xite that is a second full read of the tree at every
+        // startup - on top of revalidate's. Skip straight to the claim.
+        // Any doubt (different path, incomplete, not extern) answers
+        // false and falls through to the full check.
+        if store.is_extern_at(id, &path).unwrap_or(false) {
+            return Ok(true);
+        }
+        // A fresh adopt hashes the whole file and refuses one that does
+        // not hash to `id` (the root covers the length too), so it is the
+        // only read a new file needs. Hashing it with `of_file` first, as
+        // this used to, read every newly signed file twice.
+        let file_matches = || {
+            matches!(epix_blob::ObjId::of_file(&path),
+                Ok((actual, actual_size)) if actual == id && actual_size == size)
+        };
+        match store.adopt_extern(id, epix_blob::Ns::Plain, &path, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A record already existed, so the adopt returned without
+                // reading this file. Check it here before claiming.
+                if !file_matches() {
+                    return Ok(false);
                 }
-                // Keep the old outcome for every failure: a file that is not
-                // `id` is a stale or missing local copy (fetch it from the
-                // swarm), while a matching file that still failed to adopt is
-                // a real error. The adopt can fail before hashing, e.g. when
-                // the previous version's object still claims this path.
-                Err(error) => {
-                    if !file_matches() {
-                        return Ok(false);
-                    }
-                    return Err(Error::Io(error));
+                // If the record is a store-side copy of this same file,
+                // hand the space back and read through to the tree
+                // instead. No-op for anything else.
+                store.reclaim_duplicate(id, &path, now).map_err(Error::Io)?;
+            }
+            // Keep the old outcome for every failure: a file that is not
+            // `id` is a stale or missing local copy (fetch it from the
+            // swarm), while a matching file that still failed to adopt is
+            // a real error. The adopt can fail before hashing, e.g. when
+            // the previous version's object still claims this path.
+            Err(error) => {
+                if !file_matches() {
+                    return Ok(false);
                 }
+                return Err(Error::Io(error));
             }
         }
         Ok(true)
@@ -2585,7 +2739,7 @@ impl Xite {
     fn read_bundle_members(&self, paths: &[(u64, String)]) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         for (off, path) in paths {
-            let data = self.storage.read(path).ok()?;
+            let data = self.storage.read_bounded(path, epix_blob::bundle::BUNDLE_FILE_MAX - 1).ok()?;
             // A zero-byte member shares its `off` with the member that follows
             // it, so the (off, path) sort can put it after that member. It
             // contributes nothing either way; only its position is odd.
@@ -2673,13 +2827,7 @@ impl Xite {
     ) -> Result<(usize, usize)> {
         let mut registered = 0usize;
         let mut skipped = 0usize;
-        for cj in self
-            .storage
-            .list_files_checked(MAX_STORED_MANIFEST_WALK_ENTRIES)?
-        {
-            if cj == "content.json" || !cj.ends_with("/content.json") {
-                continue;
-            }
+        for cj in self.storage.list_child_manifests()? {
             let dir = &cj[..cj.len() - "content.json".len()]; // trailing '/'
             let Ok(bytes) = self.storage.read(&cj) else { continue };
             let Ok(child) = serde_json::from_slice::<Value>(&bytes) else { continue };
@@ -2863,6 +3011,8 @@ impl Xite {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
             Err(error) => return Err(error),
         };
+        let file_pages = crate::file_tree::unpack(&self.storage, inner_path, &mut content, context)
+            .map_err(Error::Protocol)?;
         let map = content
             .as_object_mut()
             .ok_or_else(|| Error::Protocol("content.json is not a JSON object".into()))?;
@@ -2907,9 +3057,9 @@ impl Xite {
         // (they may not be on disk); new files matching this content's
         // `optional` pattern sign as optional.
         let declared_optional: serde_json::Map<String, Value> = map
-            .get("files_optional")
-            .and_then(|v| v.as_object())
-            .cloned()
+            .get_mut("files_optional")
+            .and_then(Value::as_object_mut)
+            .map(std::mem::take)
             .unwrap_or_default();
         // Declared merge files (a user's posts.json) are re-emitted untouched
         // and never hashed - integrity is per-record, not whole-file.
@@ -2918,15 +3068,13 @@ impl Xite {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        let ignore = path_pattern(map.get("ignore"));
-        let optional = path_pattern(map.get("optional"));
+        let patterns = UnitPatterns::from_manifest(map);
         // Child units are not EDX-bundled, so the hashed bytes are dropped.
         let (mut files, mut files_optional, _, _) = self.hash_unit_files(
             dir,
             &declared_optional,
             &declared_merged,
-            &ignore,
-            &optional,
+            &patterns,
             None,
             Some(&pruned_files),
         )?;
@@ -2938,10 +3086,10 @@ impl Xite {
             if user_folder && !relative.contains('/')
                 && !files.contains_key(relative) && !self.storage.exists(path)
                 && unit_file_class(
-                    relative, &[], &declared_optional, &declared_merged, &ignore, &optional,
+                    relative, &[], &declared_optional, &declared_merged, &patterns,
                 ) == Some(false)
             {
-                let entry = hash_entry(relative, bytes, None, &mut SignCache::new());
+                let entry = hash_entry(bytes);
                 files.insert(relative.to_string(), entry);
             }
         }
@@ -2953,13 +3101,13 @@ impl Xite {
         // "File not allowed", leaving the user unable to publish anything -
         // including the key bundle that gets them onto the new scheme. Declare
         // only what the rules permit; the data file itself is left untouched.
-        if let Some(rules) = rules.as_ref() {
-            if let Some(pat) = rules.get("files_allowed").and_then(|v| v.as_str()) {
-                files.retain(|name, _| epix_content::verify::regex_full_match(pat, name));
-            }
-            if let Some(pat) = rules.get("files_allowed_optional").and_then(|v| v.as_str()) {
-                files_optional.retain(|name, _| epix_content::verify::regex_full_match(pat, name));
-            }
+        for (section, rule) in [
+            (&mut files, "files_allowed"),
+            (&mut files_optional, "files_allowed_optional"),
+        ] {
+            let Some(pattern) = rules.as_ref().and_then(|r| r[rule].as_str()) else { continue };
+            let allowed = epix_content::verify::full_match_pattern(pattern);
+            section.retain(|name, _| allowed.as_ref().is_some_and(|re| re.is_match(name)));
         }
         for path in replacements.keys() {
             let relative = path.strip_prefix(&format!("{dir}/"));
@@ -2981,6 +3129,11 @@ impl Xite {
         });
         map.insert("files".into(), Value::Object(files));
         Self::merge_files_optional(map, files_optional, declared_optional);
+        if let Some(rules) = &rules {
+            crate::file_tree::stage(
+                &self.storage, dir, rules, map, &file_pages, &mut pruned_files,
+            ).map_err(Error::Protocol)?;
+        }
         if modified.fract() == 0.0 {
             map.insert("modified".into(), json!(modified as i64));
         } else {
@@ -4897,6 +5050,27 @@ mod tests {
     }
 
     #[test]
+    fn signing_streams_dual_digests_for_large_and_optional_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pk = epix_crypt::new_seed();
+        let addr = epix_crypt::privatekey_to_address(&pk).unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let xite = Xite::new(Address::parse(addr).unwrap(), storage.clone());
+        let bytes = vec![42; 1_048_593];
+        storage.write("public.bin", &bytes).unwrap();
+        storage.write("large.bin", &bytes).unwrap();
+        let none = serde_json::Map::new();
+        let patterns = UnitPatterns::compile(None, Some(&json!("public")));
+        let (files, optional, bundle, cache) =
+            xite.hash_unit_files("", &none, &none, &patterns, None, None).unwrap();
+        assert!(bundle.is_empty());
+        assert_eq!(files["large.bin"], hash_entry(&bytes));
+        assert_eq!(optional["public.bin"], files["large.bin"]);
+        assert_eq!(cache["public.bin"].sha512, XiteStorage::hash_bytes(&bytes));
+        assert_eq!(cache["large.bin"].b3, epix_blob::ObjId::of(&bytes).to_string());
+    }
+
+    #[test]
     fn hashing_hands_back_the_bytes_bundles_are_built_from() {
         // hash_unit_files hands back the bytes it hashed, and only for the
         // files that bundle: a file over the cutoff is never cached, so an
@@ -4913,7 +5087,7 @@ mod tests {
         storage.write("big.bin", &vec![7u8; 200_000]).unwrap();
         let none = serde_json::Map::new();
         let (files, _optional, hashed, _cache) =
-            xite.hash_unit_files("", &none, &none, &None, &None, None, None).unwrap();
+            xite.hash_unit_files("", &none, &none, &UnitPatterns::default(), None, None).unwrap();
 
         assert_eq!(hashed.get("small.txt").map(|b| b.as_slice()), Some(&b"small"[..]));
         assert!(!hashed.contains_key("big.bin"), "over the bundle cutoff: never bundled");
@@ -4937,7 +5111,7 @@ mod tests {
         storage.write("small.txt", b"small").unwrap();
         let none = serde_json::Map::new();
         let (files, _optional, hashed, _cache) =
-            xite.hash_unit_files("", &none, &none, &None, &None, None, None).unwrap();
+            xite.hash_unit_files("", &none, &none, &UnitPatterns::default(), None, None).unwrap();
 
         // Rewrite between the two passes, keeping the length identical.
         storage.write("small.txt", b"DIRTY").unwrap();

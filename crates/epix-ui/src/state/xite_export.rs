@@ -1,7 +1,15 @@
 //! Bind an export to the currently accepted public manifest tree.
-use super::*;
+use super::{
+    canonical_address, AppState, VerifiedAuthorityContext, VerifiedDeclarationSection,
+    VerifiedFileDeclaration, MAX_MERGE_DELTA_OBJECT_BYTES,
+};
 use crate::xite_zip::{ExportInput, MergeRule};
-use std::collections::HashSet;
+use serde_json::Value;
+use std::{
+    collections::{hash_map::Entry, HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 struct MergeUnit {
     declaration: VerifiedFileDeclaration,
@@ -41,6 +49,32 @@ pub(crate) struct ExportStamp {
 }
 
 impl AppState {
+    fn export_merge_unit(
+        &self,
+        address: &str,
+        governing: &str,
+        path: &str,
+        contents: &HashMap<String, Value>,
+        names: &mut HashSet<String>,
+    ) -> Result<MergeUnit, String> {
+        let declaration = self
+            .verified_file_declaration(address, path, VerifiedDeclarationSection::Merged)
+            .ok_or_else(|| format!("Unverified merge file: {path}"))?;
+        if declaration.governing != governing {
+            return Err(format!("Ambiguous merge file declaration: {path}"));
+        }
+        for name in Self::merge_authority_xid_names(&declaration, contents)? {
+            names.insert(name);
+            if names.len() > 8192 {
+                return Err("Xite export exceeds the identity count limit".into());
+            }
+        }
+        Ok(MergeUnit {
+            declaration,
+            paths: Vec::new(),
+        })
+    }
+
     pub(crate) async fn xite_export_snapshot(
         &self,
         address: &str,
@@ -105,7 +139,7 @@ impl AppState {
             .iter()
             .map(|unit| (unit.inner_path.clone(), unit.content.clone()))
             .collect();
-        let mut merged_units: HashMap<String, MergeUnit> = HashMap::new();
+        let mut merged_units: HashMap<&str, MergeUnit> = HashMap::new();
         let mut merged_count = 0;
         let mut names = HashSet::new();
         for unit in &authority.manifests {
@@ -123,38 +157,18 @@ impl AppState {
                 if path.len() > 1024 || !epix_content::verify::is_valid_relative_path(&path) {
                     return Err("Unsafe merge file path".into());
                 }
-                // A governing manifest has one signer policy. Keep its chain
-                // and resolve its names once, rather than once per file.
-                if !merged_units.contains_key(&unit.inner_path) {
-                    let declaration = self
-                        .verified_file_declaration(
-                            address,
-                            &path,
-                            VerifiedDeclarationSection::Merged,
-                        )
-                        .ok_or_else(|| format!("Unverified merge file: {path}"))?;
-                    if declaration.governing != unit.inner_path {
-                        return Err(format!("Ambiguous merge file declaration: {path}"));
-                    }
-                    for name in Self::merge_authority_xid_names(&declaration, &contents)? {
-                        names.insert(name);
-                        if names.len() > 8192 {
-                            return Err("Xite export exceeds the identity count limit".into());
-                        }
-                    }
-                    merged_units.insert(
-                        unit.inner_path.clone(),
-                        MergeUnit {
-                            declaration,
-                            paths: Vec::new(),
-                        },
-                    );
-                }
-                merged_units
-                    .get_mut(&unit.inner_path)
-                    .expect("inserted merge unit")
-                    .paths
-                    .push((path, relative));
+                // Resolve the governing manifest's signer policy once for all its files.
+                let group = match merged_units.entry(unit.inner_path.as_str()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(self.export_merge_unit(
+                        address,
+                        &unit.inner_path,
+                        &path,
+                        &contents,
+                        &mut names,
+                    )?),
+                };
+                group.paths.push((path, relative));
             }
         }
         let store = self.edx_store().await;
@@ -162,7 +176,7 @@ impl AppState {
         drop(activation);
         // Only merge signer identities may need chain proofs. No xite content
         // is cloned, downloaded, or requested from peers by an export.
-        let xid_map = tokio::time::timeout(
+        let (xid_map, _) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             Self::resolve_xid_names_checked(names.into_iter().collect()),
         )
@@ -179,9 +193,9 @@ impl AppState {
         };
         for (governing, unit) in merged_units {
             let content = contents
-                .get(&governing)
+                .get(governing)
                 .ok_or("Verified merge manifest disappeared")?;
-            let signers = epix_content::verify::valid_signers(&governing, content, &context);
+            let signers = epix_content::verify::valid_signers(governing, content, &context);
             signer_budget.charge(&signers, "signer")?;
             let signers = Arc::new(signers);
             let rules =
@@ -200,7 +214,7 @@ impl AppState {
                     .insert(
                         path.clone(),
                         MergeRule {
-                            governing: governing.clone(),
+                            governing: governing.to_owned(),
                             signers: signers.clone(),
                             max_size,
                         },
@@ -250,7 +264,10 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AppState, Arc, StringBudget};
+    use crate::XiteEntry;
+    use epix_xite::XiteStorage;
+    use serde_json::json;
 
     #[test]
     fn repeated_signer_policies_cannot_exceed_the_aggregate_metadata_budget() {

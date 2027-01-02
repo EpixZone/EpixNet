@@ -2,11 +2,31 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod child_promotion;
+mod live_updates;
+mod modified_files;
+mod publish_queue;
+pub(crate) use publish_queue::PendingPublication;
+mod update_sync;
+pub use update_sync::{SignedReply, VerifiedRoot};
+use update_sync::RootProbe;
+mod connection_progress;
+mod live_peers;
+mod peer_limit;
+pub use live_peers::{LiveHosts, LivePeerCounts};
+pub use connection_progress::UpdateRequest;
+mod live_catchup;
+pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
+pub(crate) mod community;
+pub(crate) mod linked_signer;
+mod community_sync;
 mod evx_ping;
 mod evx_connect;
 mod xite_export;
 mod xid_directory;
+mod xid_delta;
+mod xid_edits;
+mod xid_edit_rules;
 mod xid_inventory;
 pub(crate) mod xite_signers;
 mod tracker_contribution;
@@ -20,17 +40,36 @@ mod xite_removal_transaction;
 mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
+mod optional_pages;
+mod optional_tree;
+mod file_tree;
+mod retirement;
+mod seeding;
+pub use optional_pages::is_optional_page;
+mod download_removal;
+mod file_delete;
+mod file_join;
+pub(crate) mod file_upload;
+mod sparse_mirror;
+mod file_sharing;
+pub(crate) use file_sharing::FileSharing;
 mod sidebar_details;
 mod sidebar_peers;
 mod merger_index;
+pub(crate) mod merger_setting;
+pub(crate) mod xid_box;
+pub(crate) mod purchases;
+pub(crate) mod xid_secret;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;
+pub(crate) mod shared_asset;
 pub(crate) mod local_profile;
 pub(crate) mod mobile_notifications;
 pub mod native_radio;
 
 use epix_core::{Address, AttemptError, DeferredAttempt, PeerAddr};
 use epix_db::{Database, DbSchema};
+pub use epix_peer::interleave_networks;
 use epix_peer::{DialableNets, Peer, PeerCounts, Peers};
 use epix_transport::Transport;
 use epix_user::{NewXiteData, User};
@@ -166,6 +205,9 @@ pub struct ResolvedHost {
 /// heart: served under `dashboard.epix` from the saved copy while the chain is
 /// unreachable, and the only xite granted ADMIN without a prompt.
 pub const DASHBOARD_XITE_ADDRESS: &str = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+
+/// Default public profile image service. This pin never grants Cors or write access.
+pub(crate) const PUBLIC_IMAGE_STORE: &str = "epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802";
 
 /// The Epix chain's xID xite: where identities are linked on chain, and (as
 /// the channel hub) where identities publish their key bundles. EpixNet's
@@ -315,6 +357,25 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Counts of live authenticated identities. A host needs a matching root reply.
+    fn live_peer_counts(&self) -> LivePeerCounts {
+        LivePeerCounts::default()
+    }
+
+    /// Trim idle associations immediately when the user lowers a live limit.
+    fn set_xite_peer_limit(&self, _canonical: &str, _limit: usize) {}
+
+    /// Check the existing control route after a network or foreground wake.
+    /// Return true if the ordinary update loop should retry this peer's xites.
+    async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
+    /// Pin an existing authenticated control link. This must never dial.
+    fn live_record_source(&self, _peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+        None
+    }
+
     /// Exchange a channel packet over a peer that negotiated EVX_CONNECT.
     async fn evx_exchange(&self, _peer: PeerAddr, _packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         None
@@ -394,6 +455,29 @@ pub trait EdxFetcher: Send + Sync {
         inner_path: &str,
     ) -> Result<Option<Vec<u8>>, String>;
 
+    /// A local capacity decision must not damage the peer's reputation.
+    async fn fetch_signed_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        inner_path: &str,
+    ) -> Result<Option<Vec<u8>>, AttemptError<String>> {
+        self.fetch_signed(peer, address, inner_path).await.map_err(AttemptError::Failed)
+    }
+
+    /// Probe only the signed root. Older fetchers can always supply the
+    /// original bytes. Missing files and failed attempts remain distinct.
+    async fn check_root_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        _local: Option<&VerifiedRoot>,
+    ) -> Result<Option<SignedReply>, AttemptError<String>> {
+        self.fetch_signed_attempt(peer, address, "content.json")
+            .await
+            .map(|body| body.map(SignedReply::Bytes))
+    }
+
     /// Fetch many signed inner_paths (the child/user content.json files a
     /// user_contents xite declares) in ONE session: dial `peers` once and
     /// `GetSigned` each path over the reused links. Returns the paths that were
@@ -423,6 +507,18 @@ pub trait EdxFetcher: Send + Sync {
         start: u64,
         len: u64,
     ) -> Result<Option<Vec<u8>>, String>;
+
+    /// Fetch only the groups covering this pinned object range. Never fall
+    /// back to HTTP streaming, which can start a full background download.
+    async fn fetch_exact_range(
+        &self,
+        _address: &str,
+        _inner_path: &str,
+        _object: EdxObjectRef,
+        _range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        Err("Exact range transfer unavailable".into())
+    }
 
     /// Push a signed update to a single `peer` over EDX (the `Req::Update`
     /// message: the content.json `signed` body, `modified` version, per-file
@@ -537,6 +633,11 @@ pub trait EdxFetcher: Send + Sync {
         peer: PeerAddr,
         after: u64,
     ) -> Result<(Vec<(String, i64)>, u64), String>;
+
+    /// A verified local range returned without calling the network fetcher.
+    fn note_cached_range(
+        &self, _address: &str, _path: &str, _object: EdxObjectRef, _range: std::ops::Range<u64>,
+    ) {}
 
     /// Live transfer telemetry for one file: which peers are serving it,
     /// at what rate, what is in flight and what failed. `Value::Null` when
@@ -944,6 +1045,109 @@ struct PromotedArchive {
     externs: Vec<epix_blob::store::ExternPrefixEntry>,
 }
 
+/// Portable path comparisons must detect a match in either case mapping.
+#[derive(Default)]
+struct PortablePaths {
+    lower: HashMap<String, String>,
+    upper: HashMap<String, String>,
+}
+
+impl PortablePaths {
+    fn get(&self, keys: &(String, String)) -> Option<&str> {
+        self.lower.get(&keys.0).or_else(|| self.upper.get(&keys.1)).map(String::as_str)
+    }
+
+    fn insert(&mut self, keys: (String, String), path: String) {
+        self.lower.insert(keys.0, path.clone());
+        self.upper.insert(keys.1, path);
+    }
+}
+
+struct PromotionPaths {
+    governing: (String, String),
+    candidates: PortablePaths,
+    claimed: PortablePaths,
+}
+
+impl PromotionPaths {
+    fn new(lease: &ManifestLease) -> Result<Self, String> {
+        let destination_prefix = lease
+            .governing
+            .strip_suffix("content.json")
+            .ok_or_else(|| format!("unsafe governing manifest: {}", lease.governing))?;
+        let mut candidates = PortablePaths::default();
+        // A sharded file leaves files entirely. An archive must still preserve it.
+        for section in ["files", "files_optional", "files_merged", "includes", "files_shard"] {
+            let Some(entries) = lease.content.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            for relative in entries.keys() {
+                let full = format!("{destination_prefix}{relative}");
+                let keys = epix_content::verify::portable_path_case_keys(&full);
+                if let Some(previous) = candidates.get(&keys) {
+                    return Err(format!(
+                        "case-insensitive candidate destination collision: {previous} and {full}"
+                    ));
+                }
+                candidates.insert(keys, full);
+            }
+        }
+        Ok(Self {
+            governing: epix_content::verify::portable_path_case_keys(&lease.governing),
+            candidates,
+            claimed: PortablePaths::default(),
+        })
+    }
+
+    fn aliases_manifest(&self, keys: &(String, String)) -> bool {
+        keys.0 == self.governing.0 || keys.1 == self.governing.1
+    }
+
+    fn claim_staged(&mut self, path: &str) -> Result<(), String> {
+        let keys = epix_content::verify::portable_path_case_keys(path);
+        if self.aliases_manifest(&keys) {
+            return Err(format!("staged path aliases governing manifest: {path}"));
+        }
+        if let Some(candidate) = self.candidates.get(&keys) {
+            if candidate != path {
+                return Err(format!(
+                    "staged path case-aliases candidate destination: {path} and {candidate}"
+                ));
+            }
+        }
+        if let Some(previous) = self.claimed.get(&keys) {
+            return Err(format!("case-insensitive staged path collision: {previous} and {path}"));
+        }
+        self.claimed.insert(keys, path.to_owned());
+        Ok(())
+    }
+
+    /// A candidate or previously claimed destination wins over an archive
+    /// directive for the exact same path. Reject case aliases in either set.
+    fn claim_archive(&mut self, path: &str) -> Result<bool, String> {
+        let keys = epix_content::verify::portable_path_case_keys(path);
+        if self.aliases_manifest(&keys) {
+            return Err(format!("archive target aliases governing manifest: {path}"));
+        }
+        if let Some(candidate) = self.candidates.get(&keys) {
+            if candidate != path {
+                return Err(format!(
+                    "archive target case-aliases candidate destination: {path} and {candidate}"
+                ));
+            }
+            return Ok(false);
+        }
+        if let Some(previous) = self.claimed.get(&keys) {
+            if previous == path {
+                return Ok(false);
+            }
+            return Err(format!("case-insensitive promotion path collision: {previous} and {path}"));
+        }
+        self.claimed.insert(keys, path.to_owned());
+        Ok(true)
+    }
+}
+
 struct StagedPromotion {
     stage_root: PathBuf,
     journal_path: PathBuf,
@@ -957,6 +1161,7 @@ struct StagedPromotion {
 
 #[derive(Clone)]
 struct ObjectDeclarationCandidate {
+    optional: bool,
     id: epix_blob::ObjId,
     kind: ObjectDeclarationKind,
     accounting_key: String,
@@ -1021,11 +1226,19 @@ struct VerifiedMergeAuthority {
     accepted_contents: HashMap<String, Value>,
     declaration: Value,
     xid_map: epix_content::XidMap,
+    edit_devices: epix_content::XidMap,
     signers: Vec<String>,
     max_size: Option<u64>,
 }
 
 impl VerifiedMergeAuthority {
+    fn edit_rules(&self, path: &str) -> Option<xid_edit_rules::EditRules> {
+        xid_edit_rules::resolve(
+            &self.canonical, path, &self.governing, self.accepted_contents.get(&self.governing)?,
+            &self.accepted_contents, &self.xid_map,
+        )
+    }
+
     fn record_context(&self, path: &str) -> epix_content::RecordContext {
         epix_content::RecordContext::of(
             &self.canonical, path, self.accepted_contents.get("content.json"),
@@ -1091,6 +1304,8 @@ struct VerifiedXiteIndex {
     stale: bool,
 }
 
+type VerifiedStoreIndexes = Vec<(String, VerifiedXiteIndex)>;
+
 /// The outcome of resolving a verification pass's xID names: the map the
 /// verifier gets, plus the names whose absence is "could not ask" rather than
 /// "the chain said no" (see [`AppState::resolve_xid_names_deferrable`]).
@@ -1126,7 +1341,7 @@ struct AcceptedDbSnapshot {
 }
 
 enum AcceptedDbInput {
-    Immutable(Value),
+    Immutable { entry: Value, optional: bool },
     Merged(VerifiedFileDeclaration),
 }
 
@@ -1189,9 +1404,12 @@ const MAX_REHOME_OBJECTS: usize = 128;
 const MAX_REHOME_CANDIDATES_PER_OBJECT: usize = 8;
 const MAX_REHOME_CANDIDATES_TOTAL: usize = 512;
 const MAX_VERIFIED_MANIFESTS_PER_XITE: usize = 100_000;
-const MAX_VERIFIED_WALK_ENTRIES_PER_XITE: usize = 100_000;
+const MAX_VERIFIED_WALK_ENTRIES_PER_XITE: usize = XiteStorage::MAX_WALK_ENTRIES;
 const MAX_VERIFIED_DECLARATIONS_PER_MANIFEST: usize = 100_000;
-const MAX_VERIFIED_DECLARATIONS_PER_XITE: usize = 100_000;
+// A declaration is a physical chunk. Allow multiple chunks per logical
+// object and room for old and new generations during key rotation. Each
+// signed unit still has its original declaration and transfer limits.
+const MAX_VERIFIED_DECLARATIONS_PER_XITE: usize = 512_000;
 const MAX_DB_SCHEMA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DB_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_XITE_REMOVAL_INTENTS: usize = 100_000;
@@ -2173,6 +2391,71 @@ fn discover_promotion_stage_roots(
     Ok(stage_roots)
 }
 
+// Files and archives share one set of destinations. Both spelling and
+// resolved path must be unique, including on case-insensitive filesystems.
+struct RecoveryDestinations<'a> {
+    governing_path: &'a Path,
+    governing_lower: String,
+    governing_upper: String,
+    lower: std::collections::HashSet<String>,
+    upper: std::collections::HashSet<String>,
+    paths: std::collections::HashSet<PathBuf>,
+}
+
+impl<'a> RecoveryDestinations<'a> {
+    fn new(governing: &str, governing_path: &'a Path) -> Self {
+        let (governing_lower, governing_upper) =
+            epix_content::verify::portable_path_case_keys(governing);
+        Self {
+            governing_path,
+            governing_lower,
+            governing_upper,
+            lower: Default::default(),
+            upper: Default::default(),
+            paths: Default::default(),
+        }
+    }
+
+    fn claim(&mut self, kind: &str, inner_path: &str, path: &Path) -> Result<(), String> {
+        let (lower, upper) = epix_content::verify::portable_path_case_keys(inner_path);
+        if lower == self.governing_lower || upper == self.governing_upper || path == self.governing_path {
+            return Err(format!("promotion {kind} aliases governing manifest: {inner_path}"));
+        }
+        if !self.lower.insert(lower) || !self.upper.insert(upper) || !self.paths.insert(path.to_owned()) {
+            return Err(format!("duplicate promotion destination: {inner_path}"));
+        }
+        Ok(())
+    }
+}
+
+fn recovery_prune_dirs(
+    storage: &XiteStorage,
+    destination_prefix: &str,
+    directories: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let mut archive_prune_dirs = Vec::with_capacity(directories.len());
+    for inner_path in directories {
+        validate_recovery_inner_path(inner_path, "archive prune directory")?;
+        if !destination_prefix.is_empty() {
+            let unit_dir = destination_prefix.trim_end_matches('/');
+            let nested_prefix = format!("{unit_dir}/");
+            if inner_path != unit_dir && !inner_path.starts_with(&nested_prefix) {
+                return Err(format!(
+                    "promotion prune directory escaped governing unit: {inner_path}"
+                ));
+            }
+        }
+        let path = storage.path(inner_path).map_err(|error| error.to_string())?;
+        if path == storage.root() {
+            return Err("promotion journal tried to prune the storage root".into());
+        }
+        validate_recovery_path(storage.root(), &path)?;
+        validate_recovery_directory_endpoint(&path, "archive prune path")?;
+        archive_prune_dirs.push(path);
+    }
+    Ok(archive_prune_dirs)
+}
+
 fn load_promotion_recovery_plan(
     canonical: &str,
     storage: &XiteStorage,
@@ -2255,27 +2538,21 @@ fn load_promotion_recovery_plan(
         .governing
         .strip_suffix("content.json")
         .ok_or_else(|| format!("unsafe governing manifest: {}", journal.governing))?;
-    let (governing_lower, governing_upper) =
-        epix_content::verify::portable_path_case_keys(&journal.governing);
-    let mut claimed_lower = std::collections::HashSet::new();
-    let mut claimed_upper = std::collections::HashSet::new();
-    let mut claimed_paths = std::collections::HashSet::new();
+    let mut destinations = RecoveryDestinations::new(&journal.governing, &governing_path);
     let mut files = Vec::with_capacity(journal.files.len());
     for file in &journal.files {
         validate_recovery_inner_path(&file.inner_path, "file destination")?;
         validate_recovery_inner_path(&file.staged_inner, "staged file")?;
         validate_recovery_inner_path(&file.backup_inner, "file backup")?;
         let final_path = storage.path(&file.inner_path).map_err(|error| error.to_string())?;
-        let expected_prefix = format!("{destination_prefix}");
-        if !expected_prefix.is_empty() && !file.inner_path.starts_with(&expected_prefix) {
+        if !destination_prefix.is_empty() && !file.inner_path.starts_with(destination_prefix) {
             return Err(format!("promotion file escaped governing unit: {}", file.inner_path));
         }
-        let new_id = match file.new_id.as_deref() {
-            Some(id) => {
-                Some(parse_journal_object_id(id, "new object id")?)
-            }
-            None => None,
-        };
+        let new_id = file
+            .new_id
+            .as_deref()
+            .map(|id| parse_journal_object_id(id, "new object id"))
+            .transpose()?;
         let expected_staged = match new_id {
             Some(id) => format!("objects/{id}/{}", file.inner_path),
             None => format!("files/{}", file.inner_path),
@@ -2302,19 +2579,7 @@ fn load_promotion_recovery_plan(
         validate_recovery_file_endpoint(&final_path, "file destination")?;
         validate_recovery_file_endpoint(&staged_path, "staged file")?;
         validate_recovery_file_endpoint(&backup_path, "file backup")?;
-        let (lower, upper) = epix_content::verify::portable_path_case_keys(&file.inner_path);
-        if lower == governing_lower || upper == governing_upper || final_path == governing_path {
-            return Err(format!(
-                "promotion file aliases governing manifest: {}",
-                file.inner_path
-            ));
-        }
-        if !claimed_lower.insert(lower)
-            || !claimed_upper.insert(upper)
-            || !claimed_paths.insert(final_path.clone())
-        {
-            return Err(format!("duplicate promotion destination: {}", file.inner_path));
-        }
+        destinations.claim("file", &file.inner_path, &final_path)?;
         files.push(PromotionRecoveryFile {
             inner_path: file.inner_path.clone(),
             new_id,
@@ -2346,45 +2611,15 @@ fn load_promotion_recovery_plan(
         validate_recovery_path(stage_root, &backup_path)?;
         validate_recovery_file_endpoint(&final_path, "archive destination")?;
         validate_recovery_file_endpoint(&backup_path, "archive backup")?;
-        let (lower, upper) = epix_content::verify::portable_path_case_keys(&archive.inner_path);
-        if lower == governing_lower || upper == governing_upper || final_path == governing_path {
-            return Err(format!(
-                "promotion archive aliases governing manifest: {}",
-                archive.inner_path
-            ));
-        }
-        if !claimed_lower.insert(lower)
-            || !claimed_upper.insert(upper)
-            || !claimed_paths.insert(final_path.clone())
-        {
-            return Err(format!("duplicate promotion destination: {}", archive.inner_path));
-        }
+        destinations.claim("archive", &archive.inner_path, &final_path)?;
         archives.push(PromotionRecoveryArchive {
             final_path,
             backup_path,
             had_final: archive.had_final,
         });
     }
-    let mut archive_prune_dirs = Vec::with_capacity(journal.archive_prune_dirs.len());
-    for inner_path in &journal.archive_prune_dirs {
-        validate_recovery_inner_path(inner_path, "archive prune directory")?;
-        if !destination_prefix.is_empty() {
-            let unit_dir = destination_prefix.trim_end_matches('/');
-            let nested_prefix = format!("{unit_dir}/");
-            if inner_path != unit_dir && !inner_path.starts_with(&nested_prefix) {
-                return Err(format!(
-                    "promotion prune directory escaped governing unit: {inner_path}"
-                ));
-            }
-        }
-        let path = storage.path(inner_path).map_err(|error| error.to_string())?;
-        if path == storage.root() {
-            return Err("promotion journal tried to prune the storage root".into());
-        }
-        validate_recovery_path(storage.root(), &path)?;
-        validate_recovery_directory_endpoint(&path, "archive prune path")?;
-        archive_prune_dirs.push(path);
-    }
+    let archive_prune_dirs =
+        recovery_prune_dirs(storage, destination_prefix, &journal.archive_prune_dirs)?;
     Ok(Some(PromotionRecoveryPlan {
         stage_root: stage_root.to_path_buf(),
         journal_path,
@@ -2398,6 +2633,27 @@ fn load_promotion_recovery_plan(
         archives,
         archive_prune_dirs,
     }))
+}
+
+async fn read_recovery_verification_file(
+    storage: &XiteStorage,
+    plan: &PromotionRecoveryPlan,
+    inner_path: &str,
+    expected: &str,
+    checking_old: bool,
+) -> Result<Vec<u8>, String> {
+    if checking_old {
+        if let Some(file) = plan.files.iter().find(|file| file.inner_path == inner_path) {
+            if recovery_path_exists(&file.backup_path)? {
+                return tokio::fs::read(&file.backup_path).await.map_err(|error| error.to_string());
+            }
+        }
+    }
+    if !storage.verify(inner_path, expected) {
+        let version = if checking_old { "old" } else { "candidate" };
+        return Err(format!("{version} recovery data is unavailable for {inner_path}"));
+    }
+    storage.read(inner_path).map_err(|error| error.to_string())
 }
 
 async fn verified_parent_still_authorizes(
@@ -2489,27 +2745,9 @@ async fn verified_parent_still_authorizes(
                 .get("sha512")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("trusted child has no hash for {inner_path}"))?;
-            let bytes = if checking_old {
-                if let Some(file) = plan.files.iter().find(|file| file.inner_path == inner_path) {
-                    if recovery_path_exists(&file.backup_path)? {
-                        tokio::fs::read(&file.backup_path).await.map_err(|error| error.to_string())?
-                    } else if storage.verify(&inner_path, expected) {
-                        storage.read(&inner_path).map_err(|error| error.to_string())?
-                    } else {
-                        return Err(format!(
-                            "old recovery data is unavailable for {inner_path}"
-                        ));
-                    }
-                } else if storage.verify(&inner_path, expected) {
-                    storage.read(&inner_path).map_err(|error| error.to_string())?
-                } else {
-                    return Err(format!("old recovery data is unavailable for {inner_path}"));
-                }
-            } else if storage.verify(&inner_path, expected) {
-                storage.read(&inner_path).map_err(|error| error.to_string())?
-            } else {
-                return Err(format!("candidate recovery data is unavailable for {inner_path}"));
-            };
+            let bytes = read_recovery_verification_file(
+                storage, plan, &inner_path, expected, checking_old,
+            ).await?;
             if XiteStorage::hash_bytes(&bytes) != expected {
                 return Err(format!("recovery data failed verification for {inner_path}"));
             }
@@ -2738,8 +2976,15 @@ fn verify_recovery_old_file(
     })?;
     let entry = ["files", "files_optional"]
         .into_iter()
-        .find_map(|section| old.get(section)?.get(relative))
-        .ok_or_else(|| format!("old manifest did not declare {}", file.inner_path))?;
+        .find_map(|section| old.get(section)?.get(relative));
+    if entry.is_none() && old["optional_tree"] == 1 {
+        // Indirect pages have no flat declaration. Recheck every restored
+        // ancestor from the old signed manifest through the final leaf.
+        return epix_xite::optional_tree::verify_path(&old, relative, |name, limit| {
+            storage.read_bounded(&format!("{prefix}{name}"), limit).map_err(|e| e.to_string())
+        });
+    }
+    let entry = entry.ok_or_else(|| format!("old manifest did not declare {}", file.inner_path))?;
     let sha512 = entry
         .get("sha512")
         .and_then(Value::as_str)
@@ -2824,6 +3069,10 @@ fn normalize_recovery_rollback(
             }
             rename_recovery_path(&file.final_path, &file.staged_path)?;
         }
+    }
+    // The reverse rename order can restore a leaf before its parent index.
+    // Wait for the whole old branch before verifying any descendant.
+    for file in &plan.files {
         if file.had_final && recovery_path_exists(&file.final_path)? {
             verify_recovery_old_file(storage, plan, file)?;
         }
@@ -2960,6 +3209,156 @@ fn cleanup_orphan_stage_root(stage_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+impl PromotedFile {
+    fn same_object(&self) -> bool {
+        matches!(
+            (&self.old_object, &self.new_object),
+            (Some((_, old_id)), Some((_, new_id))) if old_id == new_id
+        )
+    }
+
+    fn backup_destination(&mut self) -> Result<(), String> {
+        if !self.journal.had_final {
+            if self.final_path.exists() {
+                return Err(format!(
+                    "promotion destination appeared after preflight: {}",
+                    self.final_path.display()
+                ));
+            }
+            return Ok(());
+        }
+        let parent = self
+            .backup_path
+            .parent()
+            .ok_or_else(|| "promotion backup has no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        if let Some((store, id)) = &self.old_object {
+            if store.is_extern(*id).map_err(|error| error.to_string())? {
+                let relocation = store
+                    .move_and_relocate_extern(
+                        *id,
+                        &self.final_path,
+                        &self.final_path,
+                        &self.backup_path,
+                        rename_recovery_path_io,
+                    )
+                    .map_err(|error| error.to_string())?;
+                self.old_relocated = matches!(relocation, epix_blob::store::ExternRelocation::Relocated);
+                return Ok(());
+            }
+        }
+        rename_recovery_path(&self.final_path, &self.backup_path)
+    }
+
+    fn install_staged(&mut self) -> Result<(), String> {
+        if let Some(parent) = self.final_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if let Some((store, id)) = &self.new_object {
+            // When the same object moves twice, its canonical path is
+            // already the backup, even though the source is the stage.
+            let retarget = self.same_object() && self.old_relocated;
+            let canonical = if retarget {
+                &self.backup_path
+            } else {
+                if !store.is_extern(*id).map_err(|error| error.to_string())? {
+                    return Err(format!("staged object {id} stopped being extern"));
+                }
+                &self.staged_path
+            };
+            let relocation = match store.move_and_relocate_extern(
+                *id,
+                canonical,
+                &self.staged_path,
+                &self.final_path,
+                rename_recovery_path_io,
+            ) {
+                Ok(relocation) => relocation,
+                Err(error) => {
+                    self.staged_moved = self.final_path.exists() && !self.staged_path.exists();
+                    return Err(error.to_string());
+                }
+            };
+            // The move succeeded even if another copy now owns the Store row.
+            // Rollback must put the staged bytes back before restoring the backup.
+            self.staged_moved = true;
+            let relocated = matches!(relocation, epix_blob::store::ExternRelocation::Relocated);
+            if retarget {
+                if !relocated {
+                    return Err(format!("same object {id} lost its owned Store row"));
+                }
+                self.old_relocated = false;
+                self.same_object_retargeted = true;
+            }
+            self.new_relocated = relocated;
+        } else {
+            let result = rename_recovery_path(&self.staged_path, &self.final_path);
+            self.staged_moved = result.is_ok() || (self.final_path.exists() && !self.staged_path.exists());
+            result?;
+        }
+        Ok(())
+    }
+
+    fn restore_path(
+        object: Option<&(Arc<epix_blob::store::Store>, epix_blob::ObjId)>,
+        canonical: &Path,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<(), String> {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if let Some((store, id)) = object {
+            if store.is_extern(*id).map_err(|error| error.to_string())? {
+                return store
+                    .move_and_relocate_extern(
+                        *id,
+                        canonical,
+                        source,
+                        destination,
+                        rename_recovery_path_io,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+            }
+        }
+        rename_recovery_path(source, destination)
+    }
+
+    fn rollback(&mut self) -> Result<(), String> {
+        if self.staged_moved {
+            Self::restore_path(
+                self.new_object.as_ref(),
+                &self.final_path,
+                &self.final_path,
+                &self.staged_path,
+            )?;
+            if self.new_object.is_some() {
+                self.new_relocated = false;
+            }
+            self.staged_moved = false;
+        }
+        if self.journal.had_final && self.backup_path.is_file() {
+            let canonical = if self.same_object() && self.same_object_retargeted {
+                &self.staged_path
+            } else {
+                &self.backup_path
+            };
+            Self::restore_path(
+                self.old_object.as_ref(),
+                canonical,
+                &self.backup_path,
+                &self.final_path,
+            )?;
+            if self.old_object.is_some() {
+                self.old_relocated = false;
+                self.same_object_retargeted = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl StagedPromotion {
     fn persist_phase(&mut self, phase: PromotionJournalPhase) -> Result<(), String> {
         self.journal.phase = phase;
@@ -3043,103 +3442,8 @@ impl StagedPromotion {
 
     fn apply(&mut self) -> Result<(), String> {
         for file in &mut self.files {
-            if file.journal.had_final {
-                let parent = file
-                    .backup_path
-                    .parent()
-                    .ok_or_else(|| "promotion backup has no parent".to_string())?;
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                let mut moved_by_store = false;
-                if let Some((store, id)) = &file.old_object {
-                    if store.is_extern(*id).map_err(|error| error.to_string())? {
-                        file.old_relocated = matches!(
-                            store
-                                .move_and_relocate_extern(
-                                    *id,
-                                    &file.final_path,
-                                    &file.final_path,
-                                    &file.backup_path,
-                                    rename_recovery_path_io,
-                                )
-                                .map_err(|error| error.to_string())?,
-                            epix_blob::store::ExternRelocation::Relocated
-                        );
-                        moved_by_store = true;
-                    }
-                }
-                if !moved_by_store {
-                    rename_recovery_path(&file.final_path, &file.backup_path)?;
-                }
-            } else if file.final_path.exists() {
-                return Err(format!(
-                    "promotion destination appeared after preflight: {}",
-                    file.final_path.display()
-                ));
-            }
-            if let Some(parent) = file.final_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-            let same_object = match (&file.old_object, &file.new_object) {
-                (Some((_, old_id)), Some((_, new_id))) => old_id == new_id,
-                _ => false,
-            };
-            if same_object && file.old_relocated {
-                let (store, id) = file
-                    .new_object
-                    .as_ref()
-                    .expect("same object has a new Store entry");
-                let relocation = store.move_and_relocate_extern(
-                    *id,
-                    &file.backup_path,
-                    &file.staged_path,
-                    &file.final_path,
-                    rename_recovery_path_io,
-                );
-                let relocation = match relocation {
-                    Ok(relocation) => relocation,
-                    Err(error) => {
-                        file.staged_moved =
-                            file.final_path.exists() && !file.staged_path.exists();
-                        return Err(error.to_string());
-                    }
-                };
-                if !matches!(relocation, epix_blob::store::ExternRelocation::Relocated) {
-                    return Err(format!("same object {id} lost its owned Store row"));
-                }
-                file.old_relocated = false;
-                file.new_relocated = true;
-                file.same_object_retargeted = true;
-                file.staged_moved = true;
-                continue;
-            }
-            if let Some((store, id)) = &file.new_object {
-                if !store.is_extern(*id).map_err(|error| error.to_string())? {
-                    return Err(format!("staged object {id} stopped being extern"));
-                }
-                match store.move_and_relocate_extern(
-                    *id,
-                    &file.staged_path,
-                    &file.staged_path,
-                    &file.final_path,
-                    rename_recovery_path_io,
-                ) {
-                    Ok(relocation) => {
-                        file.new_relocated = matches!(
-                            relocation,
-                            epix_blob::store::ExternRelocation::Relocated
-                        );
-                    }
-                    Err(error) => {
-                        file.staged_moved =
-                            file.final_path.exists() && !file.staged_path.exists();
-                        return Err(error.to_string());
-                    }
-                }
-            } else if let Err(error) = rename_recovery_path(&file.staged_path, &file.final_path) {
-                file.staged_moved = file.final_path.exists() && !file.staged_path.exists();
-                return Err(error);
-            }
-            file.staged_moved = true;
+            file.backup_destination()?;
+            file.install_staged()?;
         }
 
         for target in &mut self.archives {
@@ -3204,137 +3508,29 @@ impl StagedPromotion {
         }
 
         for file in self.files.iter_mut().rev() {
-            if file.staged_moved {
-                if let Some(parent) = file.staged_path.parent() {
-                    if let Err(error) = std::fs::create_dir_all(parent) {
-                        errors.push(error.to_string());
-                        continue;
-                    }
-                }
-                if let Some((store, id)) = &file.new_object {
-                    let is_extern = match store.is_extern(*id) {
-                        Ok(is_extern) => is_extern,
-                        Err(error) => {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    };
-                    if is_extern {
-                        if let Err(error) = store.move_and_relocate_extern(
-                            *id,
-                            &file.final_path,
-                            &file.final_path,
-                            &file.staged_path,
-                            rename_recovery_path_io,
-                        ) {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    } else if let Err(error) =
-                        rename_recovery_path(&file.final_path, &file.staged_path)
-                    {
-                        errors.push(error);
-                        continue;
-                    }
-                    file.new_relocated = false;
-                } else if let Err(error) =
-                    rename_recovery_path(&file.final_path, &file.staged_path)
-                {
-                    errors.push(error);
-                    continue;
-                }
-                file.staged_moved = false;
+            if let Err(error) = file.rollback() {
+                errors.push(error);
             }
-            if file.journal.had_final && file.backup_path.is_file() {
-                if let Some(parent) = file.final_path.parent() {
-                    if let Err(error) = std::fs::create_dir_all(parent) {
-                        errors.push(error.to_string());
-                        continue;
-                    }
-                }
-                let same_object = match (&file.old_object, &file.new_object) {
-                    (Some((_, old_id)), Some((_, new_id))) => old_id == new_id,
-                    _ => false,
-                };
-                if let Some((store, id)) = &file.old_object {
-                    let canonical_old = if same_object && file.same_object_retargeted {
-                        &file.staged_path
-                    } else {
-                        &file.backup_path
-                    };
-                    let is_extern = match store.is_extern(*id) {
-                        Ok(is_extern) => is_extern,
-                        Err(error) => {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    };
-                    if is_extern {
-                        if let Err(error) = store.move_and_relocate_extern(
-                            *id,
-                            canonical_old,
-                            &file.backup_path,
-                            &file.final_path,
-                            rename_recovery_path_io,
-                        ) {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    } else if let Err(error) =
-                        rename_recovery_path(&file.backup_path, &file.final_path)
-                    {
-                        errors.push(error);
-                        continue;
-                    }
-                    file.old_relocated = false;
-                    file.same_object_retargeted = false;
-                } else if let Err(error) =
-                    rename_recovery_path(&file.backup_path, &file.final_path)
-                {
-                    errors.push(error);
-                    continue;
-                }
-            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
 
-        let mut manifest_changed = false;
-        if errors.is_empty() {
-            if self.old_manifest_backup.is_file() {
-                match std::fs::read(&self.old_manifest_backup) {
-                    Ok(bytes) => {
-                        if let Err(error) = storage.write_atomic_durable(governing, &bytes) {
-                            errors.push(error.to_string());
-                        } else {
-                            manifest_changed = true;
-                        }
-                    }
-                    Err(error) => errors.push(error.to_string()),
-                }
-            } else {
-                if let Err(error) = storage.delete_durable(governing) {
-                    errors.push(error.to_string());
-                } else {
-                    manifest_changed = true;
-                }
-            }
+        // Restore the manifest only after all files and archives are back.
+        // Keep both recovery markers if the write or parent sync fails.
+        if self.old_manifest_backup.is_file() {
+            let bytes = std::fs::read(&self.old_manifest_backup).map_err(|error| error.to_string())?;
+            storage.write_atomic_durable(governing, &bytes).map_err(|error| error.to_string())?;
+        } else {
+            storage.delete_durable(governing).map_err(|error| error.to_string())?;
         }
-        if errors.is_empty() && manifest_changed {
-            match storage.path(governing) {
-                Ok(path) => {
-                    if let Err(error) = sync_rollback_manifest_parent(&path) {
-                        errors.push(error);
-                    }
-                }
-                Err(error) => errors.push(error.to_string()),
-            }
-        }
-        if errors.is_empty() {
-            Self::remove_cleanup_file(
-                &self.old_manifest_backup,
-                "old-manifest backup",
-                &mut errors,
-            );
-        }
+        let path = storage.path(governing).map_err(|error| error.to_string())?;
+        sync_rollback_manifest_parent(&path)?;
+        Self::remove_cleanup_file(
+            &self.old_manifest_backup,
+            "old-manifest backup",
+            &mut errors,
+        );
         if errors.is_empty() {
             Self::remove_cleanup_file(
                 &self.journal_path,
@@ -3360,10 +3556,7 @@ impl StagedPromotion {
             if !file.journal.had_final || !file.backup_path.is_file() {
                 continue;
             }
-            let same_object = match (&file.old_object, &file.new_object) {
-                (Some((_, old_id)), Some((_, new_id))) => old_id == new_id,
-                _ => false,
-            };
+            let same_object = file.same_object();
             let safe_to_remove = match &file.old_object {
                 Some((_, _)) if same_object => true,
                 Some((store, id)) => self.retire_owned_extern(
@@ -3883,6 +4076,7 @@ struct ManagedXite {
     /// same address creates a new value, invalidating capabilities such as a
     /// pending bigfile upload nonce.
     membership_generation: u64,
+    sync: update_sync::SyncProgress,
     settings: XiteSettings,
     /// The human-readable `.epix` name (xID) this xite was resolved from, if
     /// any. Display metadata only - the map is keyed by the bech32 address and
@@ -3947,6 +4141,16 @@ struct ManagedXite {
     /// peer's own dial timeout, which is why it can sit for a minute or more on
     /// a cold registry - this is the only honest progress there is for it.
     check_peers: (usize, usize),
+    /// Where the next merge sweep starts: the first merge file the last one
+    /// could not ask every peer for. A sweep has a time limit, and without
+    /// this each one would cover the same head of the list again.
+    merge_sweep_resume: Option<String>,
+    /// Merge files asked of every peer in turn, for nothing, by the sweeps
+    /// that ran out of time since a peer last served one. Once that covers
+    /// every declared file the sweeps have been all the way round with
+    /// nothing to show for it. With the network they were asked on: what
+    /// failed on another one says nothing about this one.
+    merge_sweep_barren: (u64, std::collections::BTreeSet<String>),
 }
 
 /// Per-file state within an [`OptionalProgress`] run. Serialized to the sidebar
@@ -4015,7 +4219,8 @@ impl OptionalProgress {
             } else {
                 0.0
             },
-            "files": self.files.iter().map(|f| json!({
+            // Keep exact counters without serializing 100k rows for every update.
+            "files": self.files.iter().take(256).map(|f| json!({
                 "path": f.path,
                 "size": f.size,
                 "state": f.state.as_str(),
@@ -4048,6 +4253,42 @@ impl PendingUpdate {
     fn digest(&self) -> epix_blob::ObjId {
         epix_blob::ObjId::of(&self.bytes)
     }
+}
+
+/// All aliases sharing this root must still match the preflight snapshot
+/// when the transaction publishes the signed bytes.
+struct RootCommit<'a> {
+    keys: &'a [String],
+    canonical: &'a str,
+    storage: &'a XiteStorage,
+    transaction: &'a ManifestTransaction,
+}
+
+impl RootCommit<'_> {
+    fn includes(&self, key: &str, xite: &ManagedXite) -> bool {
+        xite.storage.root() == self.storage.root()
+            && (self.keys.iter().any(|alias| alias == key)
+                || canonical_address(xite.content.as_ref(), key) == self.canonical)
+    }
+}
+
+struct RootArchive {
+    prepared: epix_xite::xite::PreparedArchiveUpdate,
+    targets: Vec<String>,
+    prune_dirs: Vec<String>,
+    withdrawals: std::collections::BTreeSet<retirement::Revision>,
+}
+
+struct RootAliasDatabase {
+    generation: u64,
+    canonical: String,
+    built: Option<(Database, DbSchema)>,
+}
+
+#[derive(Default)]
+struct RootAdoption {
+    author_optout: bool,
+    rebuild_mergers: bool,
 }
 
 struct RootFinalize<'a> {
@@ -4088,6 +4329,17 @@ struct PendingChildRetention {
     removed: Vec<PendingChildRelay>,
 }
 
+/// Keep the signed child bytes, required files and their lease together
+/// across the handoff to the commit worker.
+struct ChildCandidate<'a> {
+    key: &'a str,
+    xite: &'a Xite,
+    inner_path: &'a str,
+    bytes: &'a [u8],
+    files: &'a [FileEntry],
+    transaction: &'a ManifestTransaction,
+}
+
 struct ChildMergeStage<'a> {
     address: &'a str,
     canonical: &'a str,
@@ -4102,6 +4354,8 @@ struct ChildMergeStage<'a> {
 
 struct ChildMergeCommit<'a> {
     canonical: &'a str,
+    verified_contents: &'a HashMap<String, Value>,
+    xid_map: &'a epix_content::XidMap,
     inner_path: &'a str,
     storage: &'a XiteStorage,
     content: &'a Value,
@@ -4119,6 +4373,8 @@ pub struct MergeFetchRequest<'a> {
     pub sender_peers: &'a [PeerAddr],
     pub union_from: usize,
     transaction: Option<&'a ManifestTransaction>,
+    /// The sweep this fetch is one file of, if any.
+    sweep: Option<&'a MergeSweep>,
 }
 
 struct InboundFinish {
@@ -4308,8 +4564,20 @@ const XID_RETRY_BACKOFF_MAX_SECS: u64 = 30 * 60;
 /// xite's bech32 address to its stored EVX grant as JSON, or `None`.
 pub type EvxGrantSummarySource = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
+/// Registered by the native shell for this run. A saved preference alone
+/// says nothing about which browser is connected to a standalone node.
+#[derive(Clone, Copy)]
+pub enum BrowserHost {
+    Desktop { tor_on: bool },
+    Mobile,
+}
+
 pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
+    file_sharing: std::sync::RwLock<Option<file_sharing::Policy>>,
+    retirements: retirement::Retirements,
+    /// Cached replicas waiting for their startup check or a verified replacement.
+    seeding: std::sync::RwLock<seeding::Seeding>,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
     addon_profiles: std::sync::Mutex<crate::addons::Profiles>,
     /// Weak self-reference used only to detach cancellation-safe completion
@@ -4366,6 +4634,7 @@ pub struct AppState {
     native_radio: native_radio::NativeRadioControl,
     /// Latest I2P status snapshot for the Stats page (JSON; `{}` when off).
     i2p_status: RwLock<Value>,
+    peer_routes_changed: tokio::sync::Notify,
     /// On-demand resolver: resolve + clone a `.epix` host not yet served (set by
     /// the node, which has the chain + worker). Lets the browser open any
     /// `talk.epix` by typing it, cloning it live.
@@ -4407,6 +4676,8 @@ pub struct AppState {
     verified_manifest_contents:
         std::sync::RwLock<HashMap<String, HashMap<String, Value>>>,
     verified_index_epochs: std::sync::Mutex<HashMap<String, u64>>,
+    // Display-only. Never used for peer selection or content authorization.
+    live_hosts: std::sync::RwLock<HashMap<String, (u64, LiveHosts)>>,
     /// Per-xite memo of the remote signed listing (see
     /// `edx_verified_signed_list`); its async lock is also what makes
     /// concurrent requests share one computation.
@@ -4452,6 +4723,8 @@ pub struct AppState {
     /// pool machinery has no knowledge of its consumers.
     pub(crate) pool_events: tokio::sync::broadcast::Sender<crate::pool::PoolDelta>,
     pub(crate) private_channel_changes: tokio::sync::watch::Sender<()>,
+    community_syncs: community_sync::Syncs,
+    community_indexes: community::Indexes,
     /// Per-shard sweep backoff, keyed by "address\0inner_path": how many
     /// consecutive sweeps found nothing new there, and the earliest time to ask
     /// again. Most shard paths are permanently empty (a pool fans out over 16
@@ -4587,6 +4860,7 @@ pub struct AppState {
     /// reader and the writer took them in opposite orders, and an overlapping
     /// read and write deadlocked every later reader, `serverInfo` included.
     tor_state: RwLock<(bool, String)>,
+    tor_bootstrap_percent: std::sync::atomic::AtomicU8,
     /// Our onion address and the local SOCKS port, once the runtime has them.
     tor_socks_port: RwLock<Option<u16>>,
     /// A Tor transport that routes clearnet peers through an exit, for the
@@ -4756,6 +5030,8 @@ pub struct AppState {
     active_child_syncs: std::sync::Mutex<HashMap<String, usize>>,
     /// Bound the extra peer pushes triggered by verified local completions.
     child_announcements: Arc<tokio::sync::Semaphore>,
+    // Keep capacity for fresh pushes while a clone promotes a backlog.
+    live_announcements: Arc<tokio::sync::Semaphore>,
     /// Xite addresses with an update pass (periodic resync or `siteUpdate`)
     /// currently running, mapped to the phase it is in
     /// ([`UPDATE_PHASE_CHECKING`] -> [`UPDATE_PHASE_UPDATING`]), bracketed by
@@ -4768,13 +5044,21 @@ pub struct AppState {
     /// phase as `update_phase`, so a dashboard that loads (or reloads)
     /// mid-pass renders the row's pill from the xite list instead of waiting
     /// for an event it already missed.
-    xite_updates_in_flight: std::sync::Mutex<HashMap<String, &'static str>>,
+    xite_updates_in_flight: std::sync::Mutex<HashMap<String, connection_progress::Activity>>,
+    /// Peers whose last dial failed, and when, for every xite at once. Many
+    /// fetch candidates are tracker addresses that no xite's peer registry
+    /// holds, so the registry's backoff never covered them: each update pass
+    /// dialed every dead one again, at up to 45 seconds a dial. Root checks
+    /// and merge sweeps leave these peers for last until the entry expires,
+    /// or until anything shows the peer is alive.
+    unreachable_peers: std::sync::Mutex<UnreachablePeers>,
     /// Xite addresses with an on-demand clone currently downloading files,
     /// bracketed by [`Self::begin_clone`] / [`Self::end_clone`]. The html
     /// serving gate reads this: while a clone runs, the page document waits
     /// for the whole core set instead of booting half-downloaded.
     clones_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
     clone_statuses: std::sync::Mutex<HashMap<String, CloneStatus>>,
+    publish_queue: publish_queue::Queue,
     clone_retry_wakes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     clone_retry_dirty: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Per address, how many of its registrations a removal ended this run
@@ -4819,10 +5103,7 @@ pub struct AppState {
     /// re-read, so repeat scans are one stat per file instead of a full
     /// read + sha512 of the whole xite. The declared hash is part of the key
     /// because a re-sign changes the judgement without touching the file.
-    modified_scan_cache: std::sync::Mutex<
-        std::collections::HashMap<String, std::collections::HashMap<String, ((u64, i64), String, bool)>,
-        >,
-    >,
+    modified_scan_cache: std::sync::Mutex<HashMap<String, modified_files::FileCache>>,
     /// Live UI connections bound to each xite address (`session.id`s). Pushed
     /// confirms/prompts route to a bound connection; when NONE is bound the
     /// broadcast reaches nobody and the dialog is lost - the "prompt only
@@ -4880,6 +5161,7 @@ pub struct AppState {
     /// Per-run secret used only by the native-messaging host. Unlike the UI
     /// CSRF token, this is never rendered into a page served to xite content.
     nmh_token: std::sync::OnceLock<String>,
+    browser_host: std::sync::OnceLock<BrowserHost>,
     /// Hosts allowed as WebSocket `Origin`s (a wrapper's Host is added when
     /// served), so a cross-origin page can't drive the local WS API.
     allowed_ws_origins: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -4928,6 +5210,9 @@ pub struct AppState {
     /// re-add cannot turn an old wake into work for the replacement xite.
     xite_update_requests: std::sync::Mutex<HashMap<String, u64>>,
     update_requests_changed: Arc<tokio::sync::Notify>,
+    manual_probe_requested: Arc<tokio::sync::Notify>,
+    live_view_opened: Arc<tokio::sync::Notify>,
+    live_network_wake: Arc<tokio::sync::Notify>,
     /// Fired when the Tor bridges setting (`tor_use_bridges`) changes, so the
     /// Tor loop can re-bootstrap through (or away from) Snowflake without a
     /// node restart.
@@ -5033,6 +5318,19 @@ enum ChildApproval {
     Directory { expected_revision: String, as_owner: bool },
 }
 
+// Keep borrowed authority and the tree guard in the signing task through
+// every durable write, including rollback. A paginated draft can require
+// thousands of journal flushes. Hand the runtime worker to other tasks
+// while they run so that WebSocket keepalives and peer RPCs still progress.
+fn signing_io<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 struct ChildSigningDraft<'a> {
     path: &'a str,
     modified: f64,
@@ -5040,6 +5338,14 @@ struct ChildSigningDraft<'a> {
     governing_parent: &'a str,
     context: VerifiedAuthorityContext<'a>,
     replacements: &'a std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// One direct child of a linked identity's signed directory. An absent
+/// expected value means the filename must still be vacant at commit time.
+pub struct IdentityFileWrite {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub expected: Option<Vec<u8>>,
 }
 
 struct SignedFileWrite {
@@ -5068,16 +5374,6 @@ impl SignedFileWrite {
             || ["files_optional", "files_merged", "files_shard"].into_iter().any(declared)
         {
             return Err("signed writes require an existing required hashed file".into());
-        }
-        // A signed folder can arrive before its device files. Rebuilding it
-        // from incomplete or stale disk contents would drop a sibling or
-        // mistake its primary slot for a vacant one.
-        if self.identity_publication {
-            for file in AppState::signed_child_required_files(manifest_path, content)? {
-                if !storage.verify(&file.inner_path, &file.sha512) {
-                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
-                }
-            }
         }
         let current = match storage.read(&self.inner_path) {
             Ok(bytes) => Some(bytes),
@@ -5643,6 +5939,7 @@ fn now_secs() -> i64 {
 /// actually started (the progress denominator), `done` counts completed
 /// dials, `published` counts acceptors. `origin` is the progress routing
 /// (None = silent re-broadcast).
+#[derive(Default)]
 struct PublishRun {
     origin: Option<Option<u64>>,
     published: usize,
@@ -5669,7 +5966,23 @@ impl PublishRun {
     }
 }
 
+/// Delivery status for the exact signed bytes submitted by an author.
+pub struct PublicationOutcome {
+    pub peers: usize,
+    pub sha512: String,
+    pub(crate) pending: Option<PendingPublication>,
+}
+
+impl PublicationOutcome {
+    pub fn queued(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 pub(crate) struct PublishOptions {
+    /// An author needs evidence of delivery. Background relays and pool
+    /// offers keep their own acknowledgement rules.
+    confirm: bool,
     pub(crate) limit: usize,
     pub(crate) exhaustive: bool,
     pub(crate) expected_modified: Option<f64>,
@@ -5678,13 +5991,64 @@ pub(crate) struct PublishOptions {
 
 #[derive(Clone)]
 struct PublishJob {
+    confirmation: Confirmation,
     address: String,
+    wire_address: String,
     inner_path: String,
     body: Arc<Vec<u8>>,
     modified: f64,
     payload: Arc<UpdatePayload>,
     sender_peers: Arc<Vec<String>>,
     edx: Arc<dyn EdxFetcher>,
+}
+
+#[derive(Clone)]
+enum Confirmation {
+    Ack,
+    Root(Arc<VerifiedRoot>),
+    Child,
+}
+
+impl PublishJob {
+    /// Update acknowledges a staged root, a duplicate and a newer version
+    /// identically. Require the same peer to serve our exact signed snapshot.
+    /// CheckRoot uses a fresh challenge, falling back to GetSigned on older
+    /// peers. Wait briefly for the receiver to commit its required files.
+    async fn confirms_publication(&self, peer: &PeerAddr) -> bool {
+        match &self.confirmation {
+            Confirmation::Ack => true,
+            Confirmation::Child => matches!(
+                self.edx.fetch_signed_attempt(peer.clone(), &self.wire_address, &self.inner_path).await,
+                Ok(Some(bytes)) if bytes == *self.body
+            ),
+            Confirmation::Root(root) => {
+                for wait_ms in [0, 150, 450, 1200, 3000, 5000] {
+                    if wait_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    }
+                    let reply = self.edx.check_root_attempt(
+                        peer.clone(), &self.wire_address, Some(root),
+                    ).await;
+                    match reply {
+                        Ok(Some(SignedReply::Unchanged)) => return true,
+                        Ok(Some(SignedReply::Bytes(bytes))) if bytes == *self.body => return true,
+                        Ok(Some(SignedReply::Bytes(bytes))) => {
+                            // Rechecking cannot help if a different revision
+                            // already won at this timestamp or a newer one.
+                            let version = serde_json::from_slice::<Value>(&bytes).ok()
+                                .and_then(|root| root["modified"].as_f64());
+                            if version.is_none_or(|modified| modified >= self.modified) {
+                                return false;
+                            }
+                        }
+                        Ok(None) | Err(AttemptError::Deferred(_)) => continue,
+                        Err(AttemptError::Failed(_)) => return false,
+                    }
+                }
+                false
+            }
+        }
+    }
 }
 
 struct PushAttempt {
@@ -5890,8 +6254,7 @@ impl<T> Drop for AbortOnDropJoin<T> {
 /// rode that push; migrating the propagation-hint layer to EDX is separate,
 /// and the re-broadcast flood + beacon + periodic resync still spread updates.)
 async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
-    let PushAttempt { job,
-    peer } = attempt;
+    let PushAttempt { job, peer } = attempt;
     // A child ACK is an availability receipt: the receiver holds the Update
     // open while it pulls required files over this same session, so a child
     // or payload-bearing push gets a second file budget on top of the dial.
@@ -5912,30 +6275,31 @@ async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
     // The push owns any reverse-transfer holds. Run it independently so the
     // UI deadline can return without cancelling an in-flight receiver pull.
     let mut push = AbortOnDropJoin::new(tokio::spawn(async move {
-            match job
-            .edx
-                .push_update(
-                    peer.clone(),
-                    &job.address,
-                    &job.inner_path,
-                job.body,
-                job.modified,
-                job.payload,
-                // Only our addresses of this peer's transport class.
-                Arc::new(AppState::fitting_self_addrs(&job.sender_peers, &peer)),
-                push_progress,
-                )
-                .await
-            {
-                Ok(payload_aware) => PushOutcome::Accepted(peer, payload_aware),
-                Err(EdxPushError::Refused(e)) => PushOutcome::Refused(peer, e),
-                Err(EdxPushError::Busy {
-                message,
-                retry_after,
-            }) => PushOutcome::Deferred(peer, message, retry_after),
-                Err(EdxPushError::Unreachable(_)) => PushOutcome::Unreachable(peer),
+        let result = job.edx.push_update(
+            peer.clone(),
+            &job.wire_address,
+            &job.inner_path,
+            job.body.clone(),
+            job.modified,
+            job.payload.clone(),
+            Arc::new(AppState::fitting_self_addrs(&job.sender_peers, &peer)),
+            push_progress,
+        ).await;
+        match result {
+            Ok(payload_aware) => {
+                if job.confirms_publication(&peer).await {
+                    PushOutcome::Accepted(peer, payload_aware)
+                } else {
+                    PushOutcome::Deferred(peer, "signed revision not confirmed".into(), None)
+                }
             }
-        }));
+            Err(EdxPushError::Refused(e)) => PushOutcome::Refused(peer, e),
+            Err(EdxPushError::Busy { message, retry_after }) => {
+                PushOutcome::Deferred(peer, message, retry_after)
+            }
+            Err(EdxPushError::Unreachable(_)) => PushOutcome::Unreachable(peer),
+        }
+    }));
     match tokio::time::timeout(deadline, push.handle_mut()).await {
         Ok(Ok(outcome)) => {
             drop(push.disarm());
@@ -6014,34 +6378,22 @@ fn tracker_supported(tracker: &epix_xite::Tracker) -> bool {
     }
 }
 
-/// Whether the overlay state makes `tracker` unusable this pass. Tor Always
-/// routes every peer dial through Tor - but BitTorrent announces do their own
-/// networking (UDP cannot ride Tor at all, and a direct HTTP announce would
-/// leak the real IP), so they are skipped outright in that mode; Epix
-/// announcers keep working over the (Tor-routed) transport. Symmetrically,
-/// onion announcers are unreachable without Tor and i2p announcers without a
-/// ready I2P transport, so they are skipped while their overlay is off rather
-/// than piling up failures (an i2p bootstrap entry used to be dialed - and
-/// scored dead - even on nodes with I2P disabled).
+/// Defer trackers without a usable route before charging a failed attempt.
+/// BitTorrent trackers do their own networking outside the peer transport.
 fn tracker_gated(
     tracker: &epix_xite::Tracker,
     tor_on: bool,
     tor_status: &str,
     i2p_on: bool,
 ) -> bool {
+    let routed = tor_on && tor_status == "Always";
+    let private = epix_core::route_all_via_overlay() || routed;
     match tracker {
-        // The configured route policy, not only the live status: in Tor
-        // Always mode the status moves to Bootstrapping, Recovering or Failed
-        // when Tor degrades, and a direct announce then would leak the real IP.
-        epix_xite::Tracker::Bt(_) => {
-            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
-        }
-        epix_xite::Tracker::CommunityBt(_) => {
-            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
-        }
-        epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on,
+        epix_xite::Tracker::Bt(_) | epix_xite::Tracker::CommunityBt(_) => private,
+        epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on || (private && !routed),
         epix_xite::Tracker::Epix(PeerAddr::I2p { .. }) => !i2p_on,
-        epix_xite::Tracker::Epix(_) => false,
+        epix_xite::Tracker::Epix(PeerAddr::Ip(_)) => private && !routed,
+        epix_xite::Tracker::Epix(_) => private,
     }
 }
 
@@ -6278,6 +6630,9 @@ impl AppState {
             .map(|directory| crate::deletion_reserve::DeletionReserve::new(directory.to_path_buf()));
         let state = Arc::new(Self {
             avatar_cache: avatar_cache::AvatarCache::default(),
+            file_sharing: std::sync::RwLock::new(file_sharing::load(persist.data_root.as_deref())),
+            retirements: retirement::Retirements::default(),
+            seeding: Default::default(),
             local_profile_lock: Arc::new(tokio::sync::Mutex::new(())),
             addon_profiles: std::sync::Mutex::new(crate::addons::Profiles::default()),
             self_weak: std::sync::OnceLock::new(),
@@ -6305,6 +6660,7 @@ impl AppState {
             rns_transport: RwLock::new(None),
             native_radio: native_radio::NativeRadioControl::default(),
             i2p_status: RwLock::new(json!({})),
+            peer_routes_changed: tokio::sync::Notify::new(),
             on_demand: RwLock::new(None),
             xite_domain_lookups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             peer_finder: RwLock::new(None),
@@ -6318,6 +6674,7 @@ impl AppState {
             verified_manifest_chains: std::sync::RwLock::new(HashMap::new()),
             verified_manifest_contents: std::sync::RwLock::new(HashMap::new()),
             verified_index_epochs: std::sync::Mutex::new(HashMap::new()),
+            live_hosts: std::sync::RwLock::new(HashMap::new()),
             edx_signed_list_memos: std::sync::Mutex::new(HashMap::new()),
             feed_source_epochs: std::sync::Mutex::new(HashMap::new()),
             db_source_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6337,6 +6694,8 @@ impl AppState {
             pool_sweep_backoff: std::sync::Mutex::new(HashMap::new()),
             pool_events: tokio::sync::broadcast::channel(1024).0,
             private_channel_changes: tokio::sync::watch::channel(()).0,
+            community_syncs: Default::default(),
+            community_indexes: Default::default(),
             pool_admission: RwLock::new(None),
             capabilities: std::sync::RwLock::new(HashMap::new()),
             evx_grant_summary_source: std::sync::RwLock::new(None),
@@ -6370,6 +6729,7 @@ impl AppState {
             clearnet_listener: RwLock::new(None),
             port_reachability: RwLock::new((false, None)),
             tor_state: RwLock::new((false, "Disabled".to_string())),
+            tor_bootstrap_percent: std::sync::atomic::AtomicU8::new(0),
             tor_socks_port: RwLock::new(None),
             tor_exit_transport: RwLock::new(None),
             onion_address: RwLock::new(None),
@@ -6419,9 +6779,12 @@ impl AppState {
             boot_restore_pending: std::sync::atomic::AtomicBool::new(false),
             active_child_syncs: std::sync::Mutex::new(HashMap::new()),
             child_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
+            live_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             xite_updates_in_flight: std::sync::Mutex::new(HashMap::new()),
+            unreachable_peers: std::sync::Mutex::new(UnreachablePeers::default()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
+            publish_queue: publish_queue::Queue::load(persist.data_root.as_deref()),
             clone_retry_wakes: std::sync::Mutex::new(HashMap::new()),
             clone_retry_dirty: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_generations: std::sync::Mutex::new(HashMap::new()),
@@ -6447,6 +6810,7 @@ impl AppState {
             pending_wrapper_keys: std::sync::Mutex::new(HashMap::new()),
             ui_csrf: std::sync::OnceLock::new(),
             nmh_token: std::sync::OnceLock::new(),
+            browser_host: std::sync::OnceLock::new(),
             allowed_ws_origins: std::sync::Mutex::new(std::collections::HashSet::new()),
             launch_homepage: std::sync::Mutex::new(None),
             launch_status: RwLock::new(LaunchStatus::default()),
@@ -6463,6 +6827,9 @@ impl AppState {
             listener_wake: tokio::sync::watch::channel(()).0,
             xite_update_requests: std::sync::Mutex::new(HashMap::new()),
             update_requests_changed: Arc::new(tokio::sync::Notify::new()),
+            manual_probe_requested: Arc::new(tokio::sync::Notify::new()),
+            live_view_opened: Arc::new(tokio::sync::Notify::new()),
+            live_network_wake: Arc::new(tokio::sync::Notify::new()),
             tor_config_changed: Arc::new(tokio::sync::Notify::new()),
             plugin_changes: tokio::sync::watch::channel(()).0,
             #[cfg(feature = "multiuser")]
@@ -6505,6 +6872,7 @@ impl AppState {
         let dir = data_root.join("private");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(data_root.join("data"));
+        file_upload::prune_startup(&dir);
         let user_path = dir.join("users.json");
         let user = User::load_or_create(&user_path).unwrap_or_else(|_| User::generate());
         // The xite registry is `xites.json`. A node written by an older build
@@ -6816,12 +7184,18 @@ impl AppState {
     /// refresh). Every announce pass folds these in; a change wakes the
     /// announce loop so new announcers are used right away.
     pub async fn set_extra_trackers(&self, trackers: Vec<epix_xite::Tracker>) {
-        let changed = {
+        let (changed, seed_added) = {
             let mut current = self.extra_trackers.write().await;
             let changed = *current != trackers;
+            let seed_added = trackers.iter().any(|t| {
+                matches!(t, epix_xite::Tracker::Epix(_)) && !current.contains(t)
+            });
             *current = trackers;
-            changed
+            (changed, seed_added)
         };
+        if seed_added {
+            self.request_unchecked_updates().await;
+        }
         if changed {
             // notify_one stores a permit: the announce loop is usually still
             // inside its boot pass when Beacon's first refresh lands, and a
@@ -6973,6 +7347,7 @@ impl AppState {
 
     /// Startup, foreground, and transport readiness refresh all serving xites.
     pub async fn request_all_xite_updates(&self) {
+        self.live_view_opened.notify_one();
         let requested = {
             let xites = self.xites.read().await;
             let mut pending = self.xite_update_requests.lock().unwrap();
@@ -7009,7 +7384,7 @@ impl AppState {
     }
 
     /// Remember a tracker that answered, so it is reused (and shared) later.
-    async fn add_shared_tracker(&self, tracker: &str) {
+    async fn add_shared_tracker(&self, tracker: &str) -> bool {
         let mut list: Vec<String> = self
             .config_get("shared_trackers")
             .await
@@ -7021,7 +7396,9 @@ impl AppState {
         if !list.iter().any(|t| t == tracker) {
             list.push(tracker.to_string());
             self.config_set("shared_trackers", json!(list)).await;
+            return true;
         }
+        false
     }
 
     /// Drop `tracker` from the persisted shared list once it has been dead
@@ -7569,6 +7946,9 @@ impl AppState {
                 let _ = std::fs::write(path, bytes);
             }
         }
+        if key == "peer_limit" {
+            self.apply_default_peer_limit().await;
+        }
         // Snowflake bridges apply live: wake the Tor loop to re-bootstrap through
         // (or away from) the bridge instead of waiting for a node restart.
         if key == "tor_use_bridges" {
@@ -7695,21 +8075,15 @@ impl AppState {
         }
     }
 
-    async fn add_xite_owned(&self, address: String, mut entry: XiteEntry) {
-        let _activation = self.acquire_activation_write().await;
-        let mut settings = XiteSettings::new(now_secs());
-        // A xite starts with no permissions. ADMIN (and other permissions) are
-        // granted only when the xite requests one and the user approves the
-        // wrapper's grant prompt; those grants are restored here from disk.
-        // Grants are keyed by the signed content address so a xite served under
-        // both its raw address and a `.epix` alias shares one grant.
-        let canonical = canonical_address(entry.content.as_ref(), &address);
-        let candidate_root = match Self::absolute_removal_root(entry.storage.root()) {
+    // The caller holds the activation write guard across these checks and
+    // registration. A pending removal must retain exclusive use of its roots.
+    async fn registration_root_available(&self, canonical: &str, storage: &XiteStorage) -> bool {
+        let candidate_root = match Self::absolute_removal_root(storage.root()) {
             Ok(root) => root,
             Err(error) => {
                 self.log("ERROR", format!("Could not add {canonical}: {error}"))
                     .await;
-                return;
+                return false;
             }
         };
         let live_root_overlap = {
@@ -7730,14 +8104,14 @@ impl AppState {
                 ),
             )
             .await;
-            return;
+            return false;
         }
         if self.xites_path.is_some() {
             let pending = {
                 let _registry = self.xite_registry_lock.lock().await;
                 self.read_xite_removal_intents().and_then(|intents| {
                     for (removed, intent) in &intents {
-                        if removed == &canonical {
+                        if removed == canonical {
                             return Ok(Some(removed.clone()));
                         }
                         let roots = self.validated_removal_roots(removed, intent)?;
@@ -7760,7 +8134,7 @@ impl AppState {
                         ),
                     )
                     .await;
-                    return;
+                    return false;
                 }
                 Err(error) => {
                     self.log(
@@ -7768,48 +8142,44 @@ impl AppState {
                         format!("Could not inspect pending xite removals: {error}"),
                     )
                     .await;
-                    return;
+                    return false;
                 }
             }
         }
-        let recovery = match self
-            .normalize_xite_promotions(&address, &canonical, &entry.storage)
+        true
+    }
+
+    async fn recover_registration(
+        &self,
+        address: &str,
+        canonical: &str,
+        entry: &mut XiteEntry,
+    ) -> Result<PromotionRecoveryBatch, String> {
+        let recovery = self
+            .normalize_xite_promotions(address, canonical, &entry.storage)
             .await
-        {
-            Ok(recovery) => recovery,
-            Err(error) => {
-                self.log(
-                    "ERROR",
-                    format!("promotion recovery failed for {canonical}: {error}"),
-                )
-                .await;
-                return;
-            }
-        };
+            .map_err(|error| format!("promotion recovery failed for {canonical}: {error}"))?;
         if !recovery.plans.is_empty() {
             entry.content = match entry.storage.read("content.json") {
-                Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(content) => Some(content),
-                    Err(error) => {
-                        self.log(
-                            "ERROR",
-                            format!("recovered root is invalid for {canonical}: {error}"),
-                        )
-                        .await;
-                        return;
-                    }
-                },
+                Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| {
+                    format!("recovered root is invalid for {canonical}: {error}")
+                })?),
                 Err(error) if entry.storage.exists("content.json") => {
-                    self.log(
-                        "ERROR",
-                        format!("could not read recovered root for {canonical}: {error}"),
-                    )
-                    .await;
-                    return;
+                    return Err(format!("could not read recovered root for {canonical}: {error}"));
                 }
                 Err(_) => None,
             };
         }
+        Ok(recovery)
+    }
+
+    async fn restore_registration_settings(
+        &self,
+        address: &str,
+        canonical: &str,
+        entry: &XiteEntry,
+        settings: &mut XiteSettings,
+    ) {
         // A xite we've served before keeps its SAVED per-xite state - add_xite
         // re-runs for the launch xite every boot and for every restored xite,
         // and rebuilding settings from scratch silently undid the user's
@@ -7823,15 +8193,16 @@ impl AppState {
         let prev = {
             let xites = self.xites.read().await;
             xites
-                .get(&address)
-                .or_else(|| xites.get(&canonical))
+                .get(address)
+                .or_else(|| xites.get(canonical))
                 .map(|x| x.settings.clone())
         };
-        match prev.or_else(|| self.saved_settings(&canonical)) {
+        match prev.or_else(|| self.saved_settings(canonical)) {
             Some(prev) => {
                 settings.own = prev.own;
                 settings.serving = prev.serving;
                 settings.size_limit = prev.size_limit;
+                settings.peer_limit = prev.peer_limit;
                 settings.pool_retention_weeks = prev.pool_retention_weeks;
                 settings.download_optional = prev.download_optional;
                 settings.autodownloadoptional = prev.autodownloadoptional && prev.download_optional;
@@ -7857,11 +8228,9 @@ impl AppState {
                 settings.ajax_key = prev.ajax_key;
             }
             None => {
-                // Default OFF. This is not "seed what you have" - a node
-                // already serves every chunk it holds, with no toggle. This
-                // one PREFETCHES the entire optional set, so defaulting it on
-                // meant opening a multi-GB xite silently pulled all of it over
-                // Tor. Fetch on demand; seed what that leaves behind.
+                // Default OFF. Bulk prefetch would download an entire optional
+                // collection just by opening a Xite. Fetch on demand and share
+                // held chunks unless the user opted out for those objects.
                 //
                 // A xite can opt its visitors out of prefetch-by-default with
                 // `"autodownloadoptional_default": false` in its content.json
@@ -7891,8 +8260,8 @@ impl AppState {
         // seeder's originals could be deleted out from under it.
         if !settings.own {
             let user = self.user.read().await;
-            if user.xite_privatekey(&canonical).is_some()
-                || (address != canonical && user.xite_privatekey(&address).is_some())
+            if user.xite_privatekey(canonical).is_some()
+                || (address != canonical && user.xite_privatekey(address).is_some())
             {
                 settings.own = true;
             }
@@ -7904,6 +8273,47 @@ impl AppState {
             // can't push content for xites we never voluntarily fetched.
             settings.downloaded = Some(now_secs());
         }
+    }
+
+    fn registration_peers(&self, canonical: &str) -> Peers {
+        // Restore any peers persisted by the PeerDb plugin, keyed by the signed
+        // content address - including their learned reputation/error state, so
+        // a restart doesn't flatten selection back to a blind lottery.
+        let mut peers = Peers::new();
+        let mut saved_peers = self.load_persisted_peers(canonical);
+        if saved_peers.len() > epix_peer::MAX_PEERS {
+            // A table persisted before the cap existed (or a flooded one):
+            // keep the peers that proved themselves, drop the overflow here
+            // instead of evicting it one insert at a time.
+            saved_peers.sort_by_key(|p| p.time_response == 0 && p.time_data == 0);
+            saved_peers.truncate(epix_peer::MAX_PEERS);
+        }
+        for saved in saved_peers {
+            peers.restore(saved);
+        }
+        peers
+    }
+
+    async fn add_xite_owned(&self, address: String, mut entry: XiteEntry) {
+        let _activation = self.acquire_activation_write().await;
+        let mut settings = XiteSettings::new(now_secs());
+        // A xite starts with no permissions. ADMIN (and other permissions) are
+        // granted only when the xite requests one and the user approves the
+        // wrapper's grant prompt; those grants are restored here from disk.
+        // Grants are keyed by the signed content address so a xite served under
+        // both its raw address and a `.epix` alias shares one grant.
+        let canonical = canonical_address(entry.content.as_ref(), &address);
+        if !self.registration_root_available(&canonical, &entry.storage).await {
+            return;
+        }
+        let recovery = match self.recover_registration(&address, &canonical, &mut entry).await {
+            Ok(recovery) => recovery,
+            Err(error) => {
+                self.log("ERROR", error).await;
+                return;
+            }
+        };
+        self.restore_registration_settings(&address, &canonical, &entry, &mut settings).await;
         // The optional-file inventory is a disk walk that needs nothing from
         // the verified index, and nothing below changes the files it reads.
         // Start it now so it overlaps the index and database work.
@@ -7977,21 +8387,7 @@ impl AppState {
             Some((db, schema)) => (if schema.version == 3 { None } else { Some(db) }, Some(schema)),
             None => (None, None),
         };
-        // Restore any peers persisted by the PeerDb plugin, keyed by the signed
-        // content address - including their learned reputation/error state, so
-        // a restart doesn't flatten selection back to a blind lottery.
-        let mut peers = Peers::new();
-        let mut saved_peers = self.load_persisted_peers(&canonical);
-        if saved_peers.len() > epix_peer::MAX_PEERS {
-            // A table persisted before the cap existed (or a flooded one):
-            // keep the peers that proved themselves, drop the overflow here
-            // instead of evicting it one insert at a time.
-            saved_peers.sort_by_key(|p| p.time_response == 0 && p.time_data == 0);
-            saved_peers.truncate(epix_peer::MAX_PEERS);
-        }
-        for saved in saved_peers {
-            peers.restore(saved);
-        }
+        let peers = self.registration_peers(&canonical);
         // Restore optional-file pins persisted by OptionalManager.
         let pinned = self.load_persisted_pins(&canonical);
         // Seed the optional-file hashfield from what's already on disk, so we
@@ -8039,6 +8435,7 @@ impl AppState {
                 content: entry.content,
                 registered_address,
                 membership_generation: self.next_db_generation(),
+                sync: update_sync::SyncProgress::default(),
                 settings,
                 display: None,
                 db,
@@ -8061,8 +8458,11 @@ impl AppState {
                 optional_owed: 0,
                 tasks_total: 0,
                 check_peers: (0, 0),
+                merge_sweep_resume: None,
+                merge_sweep_barren: Default::default(),
             },
         );
+            self.register_seeding(&canonical, &xites);
         }
         match verified_index {
             Some(index) => self.install_verified_xite_index(&canonical, index),
@@ -9052,6 +9452,91 @@ impl AppState {
         true
     }
 
+    // Checkpoint each cleanup phase before the next one can delete data.
+    // A recoverable failure defers this Xite while others can still proceed.
+    async fn settle_pending_removal(
+        &self,
+        canonical: &str,
+        roots: &[PathBuf],
+        store: &Arc<epix_blob::store::Store>,
+        current: &mut XiteRemovalIntent,
+        intents: &mut std::collections::BTreeMap<String, XiteRemovalIntent>,
+        failures: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        if current.store_cleanup_required {
+            let warnings = self.release_xite_removal_ownership(
+                canonical, current, store,
+            ).await;
+            if !warnings.is_empty() {
+                failures.extend(warnings);
+                return Ok(false);
+            }
+            let entries = store.extern_entries().map_err(|error| {
+                format!("could not inspect pending Store cleanup: {error}")
+            })?;
+            let mut settled = true;
+            let mut rehome_ids = Self::removal_rehome_ids(current)?;
+            for entry in entries
+                .into_iter()
+                .filter(|entry| {
+                    Self::removal_entry_is_under_roots(&entry.path, roots)
+                })
+            {
+                if let Err(error) = store.internalize_extern_at(entry.id, &entry.path) {
+                    settled = false;
+                    failures.push(format!(
+                        "could not preserve {} before deleting {canonical}: {error}",
+                        entry.id
+                    ));
+                } else if self
+                    .edx_paths
+                    .read()
+                    .expect("edx_paths")
+                    .get(&entry.id)
+                    .is_some_and(|entries| {
+                        entries.iter().any(Self::declaration_is_rehomeable)
+                    })
+                {
+                    rehome_ids.push(entry.id);
+                }
+            }
+            if !settled {
+                return Ok(false);
+            }
+            rehome_ids.sort_by_key(|id| id.0);
+            rehome_ids.dedup();
+            current.store_cleanup_required = false;
+            current.owner_cleanup_required = true;
+            current.rehome_ids = rehome_ids.iter().map(ToString::to_string).collect();
+            intents.insert(canonical.to_owned(), current.clone());
+            if let Err(error) = self.write_xite_removal_intents(intents) {
+                failures.push(format!(
+                    "could not persist Store cleanup for {canonical}: {error}"
+                ));
+                return Ok(false);
+            }
+        }
+        if current.owner_cleanup_required {
+            let warnings = self
+                .settle_xite_removal_owners(canonical, current, store.clone())
+                .await;
+            if !warnings.is_empty() {
+                failures.extend(warnings);
+                return Ok(false);
+            }
+            current.owner_cleanup_required = false;
+            current.rehome_ids.clear();
+            intents.insert(canonical.to_owned(), current.clone());
+            if let Err(error) = self.write_xite_removal_intents(intents) {
+                failures.push(format!(
+                    "could not persist owner cleanup for {canonical}: {error}"
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Finish removal intents whose tree may still back Store objects. The
     /// activation write gate is held, and the accepted indexes describe the
     /// remaining verified memberships before ownership is reconciled here.
@@ -9109,77 +9594,16 @@ impl AppState {
                 ));
                 continue;
             }
-            let mut current = intent.clone();
-            if current.store_cleanup_required {
-                let warnings = self.release_xite_removal_ownership(
-                    &canonical, &current, &store,
-                ).await;
-                if !warnings.is_empty() {
-                    failures.extend(warnings);
-                    continue;
-                }
-                let entries = store.extern_entries().map_err(|error| {
-                    format!("could not inspect pending Store cleanup: {error}")
-                })?;
-                let mut settled = true;
-                let mut rehome_ids = Self::removal_rehome_ids(&current)?;
-                for entry in entries
-                    .into_iter()
-                    .filter(|entry| {
-                        Self::removal_entry_is_under_roots(&entry.path, &roots)
-                    })
-                {
-                    if let Err(error) = store.internalize_extern_at(entry.id, &entry.path) {
-                        settled = false;
-                        failures.push(format!(
-                            "could not preserve {} before deleting {canonical}: {error}",
-                            entry.id
-                        ));
-                    } else if self
-                        .edx_paths
-                        .read()
-                        .expect("edx_paths")
-                        .get(&entry.id)
-                        .is_some_and(|entries| {
-                            entries.iter().any(Self::declaration_is_rehomeable)
-                        })
-                    {
-                        rehome_ids.push(entry.id);
-                    }
-                }
-                if !settled {
-                    continue;
-                }
-                rehome_ids.sort_by_key(|id| id.0);
-                rehome_ids.dedup();
-                current.store_cleanup_required = false;
-                current.owner_cleanup_required = true;
-                current.rehome_ids = rehome_ids.iter().map(ToString::to_string).collect();
-                intents.insert(canonical.clone(), current.clone());
-                if let Err(error) = self.write_xite_removal_intents(&intents) {
-                    failures.push(format!(
-                        "could not persist Store cleanup for {canonical}: {error}"
-                    ));
-                    continue;
-                }
-            }
-            if current.owner_cleanup_required {
-                let warnings = self
-                    .settle_xite_removal_owners(&canonical, &current, store.clone())
-                    .await;
-                if !warnings.is_empty() {
-                    failures.extend(warnings);
-                    continue;
-                }
-                current.owner_cleanup_required = false;
-                current.rehome_ids.clear();
-                intents.insert(canonical.clone(), current.clone());
-                if let Err(error) = self.write_xite_removal_intents(&intents) {
-                    failures.push(format!(
-                        "could not persist owner cleanup for {canonical}: {error}"
-                    ));
-                    continue;
-                }
+            let mut current = intent;
+            if !self.settle_pending_removal(
+                &canonical,
+                &roots,
+                &store,
+                &mut current,
+                &mut intents,
+                &mut failures,
+            ).await? {
+                continue;
             }
             let mut roots_removed = true;
             for root in &roots {
@@ -9369,6 +9793,7 @@ impl AppState {
             self.private_channel_changes.send_replace(());
         }
         x.settings.size_limit = saved.size_limit;
+        x.settings.peer_limit = saved.peer_limit;
         x.settings.pool_retention_weeks = saved.pool_retention_weeks;
         x.settings.autodownloadoptional = saved.autodownloadoptional && saved.download_optional;
         x.settings.autodownload_bigfile_size_limit = saved.autodownload_bigfile_size_limit;
@@ -9529,9 +9954,12 @@ impl AppState {
             match xites.get_mut(address) {
                 Some(x) => {
                     let before = x.peers.len();
-                    x.peers.add_many(filtered, now_secs());
+                    let admitted = x.peers.add_many(filtered, now_secs());
+                    if before == 0 && !x.peers.is_empty() {
+                        self.live_view_opened.notify_one();
+                    }
                     x.settings.peers = x.peers.len() as i64;
-                    x.peers.len() > before
+                    admitted > 0
                 }
                 None => false,
             }
@@ -9540,6 +9968,7 @@ impl AppState {
         // dashboard row live, like EpixNet's peers_added.
         if grew {
             self.wake_clone_retry(address);
+            self.wake_publish_retry(address);
             self.request_xite_update(address).await;
             self.push_xite_info(address).await;
         }
@@ -9587,6 +10016,7 @@ impl AppState {
         };
         if grew {
             self.wake_clone_retry(address);
+            self.wake_publish_retry(address);
             self.request_xite_update(address).await;
             self.push_xite_info(address).await;
         }
@@ -9681,7 +10111,7 @@ impl AppState {
         self.add_peers(xite, got).await;
 
         let mut reply = self.pex_peers(xite, need, &exclude).await;
-        if self.selective_user_sync(xite).await {
+        if !self.advertise_user_store(xite).await {
             return reply;
         }
 
@@ -9947,7 +10377,62 @@ impl AppState {
             .collect()
     }
 
-    /// Read one accepted signed manifest or merge file while retaining its
+    /// Read only a manifest already admitted by signature verification.
+    /// Match every ancestor on disk against that accepted chain under the
+    /// mutation lock. Unlike EDX serving, a local lookup never resolves xIDs
+    /// on the network. Only an absent, unregistered child returns None.
+    pub(crate) async fn local_verified_manifest(
+        &self,
+        address: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<String>, ()> {
+        const ROOT: &str = "content.json";
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        let (storage, canonical) = {
+            let xites = self.xites.read().await;
+            let entry = xites.get(address).ok_or(())?;
+            (entry.storage.clone(), canonical_address(entry.content.as_ref(), address))
+        };
+        let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
+        let chain = {
+            let chains = self.verified_manifest_chains.read().map_err(|_| ())?;
+            let paths = chains.get(&canonical).ok_or(())?;
+            if !paths.get(ROOT).ok_or(())?.is_empty() {
+                return Err(());
+            }
+            paths.get(path).cloned()
+        };
+        let missing = chain.is_none();
+        let chain = chain.unwrap_or_default();
+        if !missing && chain.last().map_or(ROOT, String::as_str) != path {
+            return Err(());
+        }
+        let accepted = self.verified_chain_contents(&canonical, &chain).ok_or(())?;
+        let current = self.xites.read().await;
+        let entry = current.get(address).ok_or(())?;
+        if entry.storage.root() != storage.root() || entry.content.as_ref() != accepted.get(ROOT) {
+            return Err(());
+        }
+        drop(current);
+        for name in std::iter::once(ROOT).chain(chain.iter().map(String::as_str)) {
+            let limit = if name == path { max_bytes } else { epix_edx::fetch::MAX_SIGNED_BYTES as u64 };
+            let bytes = read_regular_xite_file_bounded(&storage, name, limit).map_err(|_| ())?;
+            let parsed = serde_json::from_slice::<Value>(&bytes).map_err(|_| ())?;
+            if accepted.get(name) != Some(&parsed) {
+                return Err(());
+            }
+            if name == path {
+                return String::from_utf8(bytes).map(Some).map_err(|_| ());
+            }
+        }
+        match storage.regular_file_size(path) {
+            Ok(None) if missing => Ok(None),
+            _ => Err(()),
+        }
+    }
+
+    /// Read one accepted signed manifest, tree page or merge file while retaining its
     /// activation, exact governing-manifest, tree, and merge authority through
     /// the bounded regular-file read.
     pub async fn edx_read_verified_signed(
@@ -9956,7 +10441,7 @@ impl AppState {
         inner_path: &str,
         max_bytes: u64,
     ) -> Option<Vec<u8>> {
-        if !self.accepts_user_manifest(address, inner_path).await {
+        if !self.serves_user_manifest(address, inner_path).await {
             return None;
         }
         let is_manifest = inner_path == "content.json"
@@ -9965,44 +10450,49 @@ impl AppState {
             return None;
         }
         if !is_manifest {
+            if let Some(tree) = self.optional_tree_request(address, inner_path).await {
+                return tree.serve(self, max_bytes).await;
+            }
             return self
                 .read_verified_merge_file_bounded(address, inner_path, max_bytes)
                 .await
-                .map(|(bytes, _)| bytes);
+                .map(|(bytes, _, _)| bytes);
         }
         let authority = self
             .verified_signed_manifest_authority(address, inner_path)
             .await
             .ok()?;
+        self.with_live_signed_manifest(address, &authority, |content, _| {
+            let bytes = read_regular_xite_file_bounded(
+                &authority.storage, inner_path, max_bytes,
+            ).ok()?;
+            (serde_json::from_slice::<Value>(&bytes).ok()? == *content).then_some(bytes)
+        }).await
+    }
+
+    /// Hold the exact accepted authority through the last read or cache write.
+    /// In particular, a network fetch never retains these locks across a dial.
+    async fn with_live_signed_manifest<T>(
+        &self,
+        address: &str,
+        authority: &VerifiedSignedManifestAuthority,
+        access: impl FnOnce(&Value, &ManagedXite) -> Option<T>,
+    ) -> Option<T> {
         let _activation = self.xite_activation_gate.clone().read_owned().await;
         let _manifest = self
             .acquire_manifest_mutex(&authority.canonical, &authority.governing)
             .await
             .ok()?;
-        let current_matches = {
-            let xites = self.xites.read().await;
-            xites.get(address).is_some_and(|xite| {
-                canonical_address(xite.content.as_ref(), address) == authority.canonical
-                    && xite.storage.root() == authority.storage.root()
-            })
-        };
-        if !current_matches {
+        let _tree = self.tree_mutation_lock(&authority.canonical).lock_owned().await;
+        let content = self.verify_signed_manifest_authority_locked(authority).ok()?;
+        let xites = self.xites.read().await;
+        let entry = xites.get(address)?;
+        if canonical_address(entry.content.as_ref(), address) != authority.canonical
+            || entry.storage.root() != authority.storage.root()
+        {
             return None;
         }
-        let _tree = self
-            .tree_mutation_lock(&authority.canonical)
-            .lock_owned()
-            .await;
-        let content = self
-            .verify_signed_manifest_authority_locked(&authority)
-            .ok()?;
-        let bytes = read_regular_xite_file_bounded(
-            &authority.storage,
-            inner_path,
-            max_bytes,
-        )
-        .ok()?;
-        (serde_json::from_slice::<Value>(&bytes).ok()? == content).then_some(bytes)
+        access(&content, entry)
     }
 
     /// Our optional-file hashfield bytes for a xite (`getHashfield` reply).
@@ -10480,7 +10970,7 @@ impl AppState {
         let nets = self.dialable_networks().await;
         let (tor_on, tor_status) = self.tor_status().await;
         let listener = *self.clearnet_listener.read().await;
-        let direct = !(tor_on && tor_status == "Always");
+        let direct = !epix_core::route_all_via_overlay() && !(tor_on && tor_status == "Always");
         epix_xite::SelfAdvert {
             port: self.fileserver_port().await,
             advertise_ipv4: direct && listener.is_some_and(|a| a.is_ipv4()),
@@ -10535,7 +11025,7 @@ impl AppState {
             }
         };
         let mut advert = self.self_advert().await;
-        if !can_advertise || self.selective_user_sync(&key).await {
+        if !can_advertise || !self.advertise_user_store(&key).await {
             // Empty clones still discover peers, but cannot serve even the
             // signed root. Advertising them would crowd actual holders out of
             // the tracker reply. A verified partial copy remains useful: it
@@ -10635,20 +11125,20 @@ impl AppState {
             self.record_tracker_backoff(&tracker, xite_key, result.is_ok()).await;
             match result {
                 Ok(peers) => {
-                    // Use a healthy tracker's answer immediately. A stalled
-                    // tracker must not hold these peers until its timeout.
                     if let Some((address, generation)) = registration {
-                        let _activation = self.xite_activation_gate.clone().read_owned().await;
-                        if self.xite_membership_generation(address).await == Some(generation) {
-                            self.add_peers(address, peers.iter().cloned()).await;
-                        }
+                        self.register_announced_peers(address, generation, &tracker, &peers).await;
                     }
                     // AnnounceShare: remember a tracker that answered - even
                     // with zero peers; small peer-trackers usually know nobody
                     // for a given xite - so it is reused (and shared) across
                     // restarts, while the plugin is on.
                     if self.plugin_enabled("AnnounceShare").await {
-                        self.add_shared_tracker(&tracker.to_string()).await;
+                        let added = self.add_shared_tracker(&tracker.to_string()).await;
+                        if added && registration.is_none() && matches!(tracker, epix_xite::Tracker::Epix(_)) {
+                            // A tracker can itself be the only seed. Its peer
+                            // list may have been empty at the first announce.
+                            self.request_unchecked_updates().await;
+                        }
                     }
                     for p in peers {
                         if !all.contains(&p) {
@@ -10660,6 +11150,24 @@ impl AppState {
             }
         }
         all
+    }
+
+    /// Register peers as each tracker answers, while the same Xite is still active.
+    async fn register_announced_peers(
+        &self,
+        address: &str,
+        generation: u64,
+        tracker: &epix_xite::Tracker,
+        peers: &[PeerAddr],
+    ) {
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        if self.xite_membership_generation(address).await != Some(generation) {
+            return;
+        }
+        self.add_peers(address, peers.iter().cloned()).await;
+        if let epix_xite::Tracker::Epix(peer) = tracker {
+            self.announce_seed_ready(address, generation, peer).await;
+        }
     }
 
     /// Record a completed announce to `tracker`. Reachability, not peer count,
@@ -10862,8 +11370,15 @@ impl AppState {
 
     /// Mark a peer connected/disconnected for a xite.
     pub async fn set_peer_connected(&self, address: &str, addr: &PeerAddr, connected: bool) {
-        if let Some(x) = self.xites.write().await.get_mut(address) {
-            x.peers.set_connected(addr, connected, now_secs());
+        let mut xites = self.xites.write().await;
+        let Some(x) = xites.get_mut(address) else { return };
+        let newly_live = connected && x.peers.get(addr).is_some_and(|p| !p.connected);
+        x.peers.set_connected(addr, connected, now_secs());
+        if newly_live && x.settings.serving {
+            self.wake_publish_retry(address);
+        }
+        if newly_live && x.settings.serving && x.sync.needs_check() {
+            self.queue_registered_update(address, x.membership_generation);
         }
     }
 
@@ -11023,8 +11538,8 @@ impl AppState {
     /// moves only at materialize) and the session's actual connected-peer
     /// count; the peer readout is the busiest file's count, since parallel
     /// files usually share the same seeders. When NO active file has a row
-    /// yet (dial phase, msgpack fallback, bigfile pieces) the old fallback
-    /// applies: the optional-bytes delta and the connectable count.
+    /// yet (dial phase, msgpack fallback, bigfile pieces), only the
+    /// optional-bytes delta is available.
     /// `done_bytes` is the running completed-bytes total, advanced by the
     /// round loop as files land. `round`/`rounds` tag the status with the
     /// retry round ("… (retry 2/3)") so retries are visible in the panel
@@ -11069,8 +11584,8 @@ impl AppState {
     /// landed and the widest connected-peer count, from each file's live
     /// transfer row. When NO active file has a row yet (dial phase,
     /// msgpack fallback, bigfile pieces) the fallback applies: the
-    /// optional-bytes delta since `base`, capped to the queued sizes, and
-    /// the connectable count.
+    /// optional-bytes delta since `base`, capped to the queued sizes.
+    /// A dial candidate is not evidence of a live transfer.
     async fn optional_pool_sample(
         &self,
         address: &str,
@@ -11090,7 +11605,6 @@ impl AppState {
         if !rows {
             let size_sum: u64 = files.iter().map(|(_, s)| *s).sum();
             got = self.optional_downloaded_now(address).await.saturating_sub(base).min(size_sum);
-            peers = self.connectable_peers(address, 20).await.len();
         }
         (got, peers)
     }
@@ -11151,16 +11665,32 @@ impl AppState {
         self.port_reachability.read().await.clone()
     }
 
+    /// Arti's estimate is for bootstrap only. A ready route is a separate event.
+    pub fn set_tor_bootstrap_percent(&self, percent: u8) {
+        // The synchronous observer must never block a Tor state transition.
+        let Ok(tor) = self.tor_state.try_read() else { return };
+        let percent = percent.min(99);
+        if tor.1 == "Bootstrapping"
+            && self.tor_bootstrap_percent.swap(percent, Ordering::Relaxed) != percent
+        {
+            self.push_event("setTorProgress", json!(percent), Some("serverChanged"), None);
+        }
+    }
+
     /// Record the in-process Tor client's state, for `serverInfo`. `status` is
     /// the human string EpixNet shows (`OK`/`Always`/`Disabled`).
     pub async fn set_tor_status(&self, enabled: bool, status: &str) {
         let changed = {
             let mut cur = self.tor_state.write().await;
             let was = std::mem::replace(&mut *cur, (enabled, status.to_string()));
-            was.1 != status
+            if was.1 != status {
+                self.tor_bootstrap_percent.store(0, Ordering::Relaxed);
+            }
+            was.1 != status || was.0 != enabled
         };
         // The dashboard shows the Tor state live (serverChanged).
         if changed {
+            self.peer_routes_changed.notify_waiters();
             self.push_server_info().await;
             // A Tor state move changes which trackers are dialable. Wake the
             // announce loop so onion trackers gated during boot get tried
@@ -11411,6 +11941,15 @@ impl AppState {
                 "inner_path",
             ] {
                 map.remove(key);
+            }
+            // A new directory starts moderated even if its source paused voting.
+            // Keep thresholds and existing blocks. An upgrade keeps the owner's choice.
+            if let Some(policy) = map.get_mut("settings")
+                .and_then(|settings| settings.get_mut("communityIndex"))
+                .and_then(Value::as_object_mut)
+                .filter(|policy| policy.get("version").and_then(Value::as_u64) == Some(1))
+            {
+                policy.remove("moderation");
             }
             // A `template-*` clone root is a blank starter, so it gets a generic
             // title rather than "My <source title>" (EpixNet's `Site.clone`).
@@ -11926,126 +12465,6 @@ impl AppState {
             }
         }
         rows
-    }
-
-    /// Files whose on-disk bytes differ from what the signed content.json
-    /// declares - possibly-unsigned local changes (`siteListModifiedFiles`).
-    /// Paths under an `includes` entry are separately-signed units and are
-    /// skipped, like EpixNet.
-    pub async fn list_modified_files(&self, address: &str) -> Vec<String> {
-        let (storage, content) = {
-            let xites = self.xites.read().await;
-            match self.resolve_xite(&xites, address) {
-                Some(x) => (x.storage.clone(), x.content.clone()),
-                None => return Vec::new(),
-            }
-        };
-        let Some(content) = content else { return Vec::new();
-        };
-        // The scan reads (worst case) every declared file. The wrapper asks on
-        // EVERY page open, and on a cold file cache those opens are real disk
-        // round-trips: a thousand-file xite is ~10s of blocking syscalls. Run
-        // it on the blocking pool - a runtime worker pinned that long stalls
-        // every session's commands, which shows up as the whole page (films,
-        // likes, comments) arriving in one late burst.
-        let cached = self.modified_scan_cache.lock().unwrap().get(address).cloned();
-        let addr = address.to_string();
-        let scanned = tokio::task::spawn_blocking(move || {
-            Self::scan_modified_files(&storage, &content, cached.unwrap_or_default())
-        })
-        .await
-        .unwrap_or_default();
-        let (out, cache) = scanned;
-        self.modified_scan_cache.lock().unwrap().insert(addr, cache);
-        out
-    }
-
-    /// The blocking half of [`Self::list_modified_files`]: compare every
-    /// declared file against its signed size + hash, reusing `cache` verdicts
-    /// for files whose (size, mtime) has not moved since they were last
-    /// hashed. First scan reads everything once; after that a scan is one
-    /// stat per file, so the wrapper's per-open call stays cheap even cold.
-    #[allow(clippy::type_complexity)]
-    fn scan_modified_files(
-        storage: &XiteStorage,
-        content: &Value,
-        cache: std::collections::HashMap<String, ((u64, i64), String, bool)>,
-    ) -> (Vec<String>, std::collections::HashMap<String, ((u64, i64), String, bool)>,
-    ) {
-        let include_dirs: Vec<String> = content
-            .get("includes")
-            .and_then(|v| v.as_object())
-            .map(|m| {
-                m.keys()
-                    .filter_map(|k| k.rsplit_once('/').map(|(d, _)| format!("{d}/")))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        let mut fresh = std::collections::HashMap::new();
-        let files = content.get("files").and_then(|v| v.as_object());
-        for (rel, info) in files.into_iter().flatten() {
-            if include_dirs.iter().any(|d| rel.starts_with(d.as_str())) {
-                continue;
-            }
-            match Self::judge_file(storage, rel, info, &cache) {
-                // Missing on disk = modified, and nothing worth caching.
-                None => out.push(rel.clone()),
-                Some(entry) => {
-                    if entry.2 {
-                        out.push(rel.clone());
-                    }
-                    fresh.insert(rel.clone(), entry);
-                }
-            }
-        }
-        (out, fresh)
-    }
-
-    /// One file's modified verdict for [`Self::scan_modified_files`], plus
-    /// the (size, mtime, declared hash) it was judged against so the next
-    /// scan can reuse it. `None` when the file is missing on disk. A size
-    /// that disagrees with the manifest is modified with no read; a cached
-    /// verdict for the same metadata and declared hash is reused; only
-    /// genuinely new or touched files get read and hashed.
-    fn judge_file(
-        storage: &XiteStorage,
-        rel: &str,
-        info: &Value,
-        cache: &std::collections::HashMap<String, ((u64, i64), String, bool)>,
-    ) -> Option<((u64, i64), String, bool)> {
-        let declared_size = info
-            .get("size")
-            .and_then(epix_content::verify::exact_nonnegative_size);
-        let declared_hash = info.get("sha512").and_then(|v| v.as_str()).unwrap_or("");
-        let meta = Self::file_size_mtime(storage, rel)?;
-        let cached = cache
-            .get(rel)
-            .filter(|(m, h, _)| *m == meta && h == declared_hash)
-            .map(|(_, _, v)| *v);
-        let modified = if declared_size.is_none_or(|size| meta.0 != size as u64) {
-            true
-        } else if let Some(verdict) = cached {
-            verdict
-        } else {
-            storage
-                .read(rel)
-                .map(|bytes| XiteStorage::hash_bytes(&bytes) != declared_hash)
-                .unwrap_or(true)
-        };
-        Some((meta, declared_hash.to_string(), modified))
-    }
-
-    /// A stored file's (size, mtime-in-nanos), or `None` if it is absent.
-    fn file_size_mtime(storage: &XiteStorage, rel: &str) -> Option<(u64, i64)> {
-        let meta = storage.path(rel).ok().and_then(|p| std::fs::metadata(p).ok())?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        Some((meta.len(), mtime))
     }
 
     /// Set the one per-xite settings key EpixNet lets a page change
@@ -12686,11 +13105,16 @@ impl AppState {
             })
         };
         let (_, tor_status) = self.tor_status().await;
-        let lc = epix_chain::lc_status::snapshot();
+        let lc = epix_chain::lc_status::get();
         let (state, reason, detail, address, verified, attempts, since) = match status {
             Some(s) => (s.state, s.reason, s.detail, s.address, s.verified, s.attempts, s.since),
             None => ("idle".to_string(), None, None, None, false, 0u32, now_secs().max(0) as u64),
         };
+        // A pin is in force and this name's proof was refused: the one case
+        // in which a measured clock offset explains the wait on its own.
+        let proofs_rejected =
+            state == "establishing_trust" && reason.as_deref() == Some("trust_unavailable");
+        let clock = epix_chain::lc_status::clock_verdict(&lc, proofs_rejected);
         json!({
             "host": host,
             "state": state,
@@ -12702,8 +13126,17 @@ impl AppState {
             "since": since,
             "tor_status": tor_status,
             "trust": self.xid_trust_label(),
-            "sources_reachable": lc.get("sources_reachable").cloned().unwrap_or(Value::Null),
-            "sources_total": lc.get("sources_total").cloned().unwrap_or(Value::Null),
+            // Why the name registry cannot be verified yet, so the loading
+            // screen can say it: the kind of the light client's last failure,
+            // and the clock when that is what stands in the way.
+            "trust_cause": lc.cause,
+            "clock": clock,
+            "clock_offset_secs": lc.clock_offset_secs,
+            // A slow offset that is only a lower bound: the screen says "at
+            // least" and reads no time zone into its size.
+            "clock_offset_floor": lc.clock_offset_floor,
+            "sources_reachable": lc.sources_reachable,
+            "sources_total": lc.sources_total,
         })
     }
 
@@ -12721,6 +13154,14 @@ impl AppState {
         self.listener_wake.send_replace(());
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
+        self.live_network_wake.notify_one();
+        // Dials that failed on the old network say nothing about this one,
+        // and neither will those still in flight when they end.
+        {
+            let mut unreachable = self.unreachable_peers.lock().unwrap();
+            unreachable.network += 1;
+            unreachable.failed.clear();
+        }
         self.wake_requested_downloads().await;
         self.request_all_xite_updates().await;
         if let Some(hook) = self.on_demand.read().await.clone() {
@@ -12979,6 +13420,7 @@ impl AppState {
             )
             .await
         } else {
+            self.remember_deferred_revision(update.canonical, update.transaction.lease.modified).await;
             self.defer_root_update(
                 update.keys,
                 update.canonical,
@@ -12988,6 +13430,18 @@ impl AppState {
             ).await;
             false
         }
+    }
+
+    /// Pulls and deferred downloads have no live sender to forward their
+    /// update. Announce the committed bytes just as for a received push.
+    async fn finalize_synced_root(self: &Arc<Self>, update: RootFinalize<'_>) -> bool {
+        let key = update.keys.first().map(String::as_str).unwrap_or(update.canonical);
+        let lease = &update.transaction.lease;
+        if !self.finalize_root_update(update).await {
+            return false;
+        }
+        self.announce_manifest(key, lease, &UpdatePayload::default(), &self.live_announcements).await;
+        true
     }
 
     /// The commit half of [`Self::finalize_root_update`]: atomic-rename the
@@ -13054,7 +13508,7 @@ impl AppState {
             transitions.push(self.pool_rule_transaction(key).await);
         }
         let modified = content.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
-        let merged_source = content.get("merged_type").and_then(Value::as_str).is_some();
+        let root = RootCommit { keys, canonical, storage, transaction };
         let digest = epix_blob::ObjId::of(bytes);
         if transaction.lease.canonical != canonical
             || transaction.lease.storage_root != storage.root()
@@ -13154,11 +13608,7 @@ impl AppState {
             let xites = self.xites.read().await;
             xites
                 .iter()
-                .filter(|(key, xite)| {
-                    xite.storage.root() == storage.root()
-                        && (keys.contains(key)
-                            || canonical_address(xite.content.as_ref(), key) == canonical)
-                })
+                .filter(|(key, xite)| root.includes(key, xite))
                 .map(|(key, xite)| {
                     (
                         key.clone(),
@@ -13187,6 +13637,7 @@ impl AppState {
         let worker_transaction = ManifestTransaction { lease: transaction.lease.clone() };
         let worker_content = content.clone();
         let worker_bytes = bytes.to_vec();
+        let retirement_store = store.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             let result = (|| -> Result<_, String> {
                 let prepared = commit_xite
@@ -13214,10 +13665,19 @@ impl AppState {
                             &accepted_db_snapshot.paths,
                             Some(&accepted_db_snapshot.values),
                         );
-                        (key, (generation, canonical, built))
+                        (key, RootAliasDatabase { generation, canonical, built })
                     })
                     .collect::<HashMap<_, _>>();
-                Ok((commit_xite, prepared, archive_targets, archive_prune_dirs, databases))
+                let withdrawals = retirement::root_changes(
+                    &commit_xite.storage, retirement_store.as_deref(), &previous_archive_contents, &protected_archive_contents,
+                );
+                let archive = RootArchive {
+                    prepared,
+                    targets: archive_targets,
+                    prune_dirs: archive_prune_dirs,
+                    withdrawals,
+                };
+                Ok((commit_xite, archive, databases))
             })();
             (tree, result)
         })
@@ -13230,165 +13690,35 @@ impl AppState {
                 return false;
             }
         };
-        let (mut commit_xite, prepared, archive_targets, archive_prune_dirs, mut databases) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    drop(tree);
-                    self.log("ERROR", format!("Root preflight failed for {canonical}: {error}"))
-                        .await;
-                    return false;
-                }
-            };
+        let (mut commit_xite, archive, mut databases) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(tree);
+                self.log("ERROR", format!("Root preflight failed for {canonical}: {error}"))
+                    .await;
+                return false;
+            }
+        };
         // Every await that can cancel the caller is complete before the first
         // governing-manifest write. From here through the disk commit, index
         // swap, pending-version update, and in-memory root adoption is one
         // synchronous critical section under the tree and registry guards.
         let mut xites = self.xites.write().await;
         let previous_declarations = self.verified_object_declarations_for(canonical);
-        let commit_result = {
-            (|| -> Result<
-                (
-                    Vec<String>,
-                    Vec<String>,
-                    Vec<epix_blob::ObjId>,
-                    Vec<ObjectDeclarationCandidate>,
-                ),
-                String,
-            > {
-                if self.pending_root_blocks(canonical, modified, digest) {
-                    return Err(format!("root candidate was superseded: {canonical}@{modified}"));
-                }
-                let matching_rows = xites
-                    .iter()
-                    .filter(|(key, xite)| {
-                        xite.storage.root() == storage.root()
-                            && (keys.contains(key)
-                                || canonical_address(xite.content.as_ref(), key) == canonical)
-                    })
-                    .count();
-                if matching_rows != databases.len()
-                    || databases.iter().any(|(key, (generation, bound_canonical, _))| {
-                        xites.get(key).is_none_or(|xite| {
-                            xite.storage.root() != storage.root()
-                                || xite.membership_generation != *generation
-                                || canonical_address(xite.content.as_ref(), key) != *bound_canonical
-                        })
-                    })
-                {
-                    return Err("root candidate membership changed during preflight".into());
-                }
-                if transaction.lease.stages_files() {
-                    let governing_path = storage
-                        .path("content.json")
-                        .map_err(|error| error.to_string())?;
-                    let mut promotion = Self::begin_staged_promotion(
-                        storage,
-                        transaction,
-                        &archive_targets,
-                        &archive_prune_dirs,
-                        store.clone(),
-                    )?;
-                    if let Err(error) = promotion.apply() {
-                        let rollback = promotion.rollback(storage, "content.json");
-                        return Err(match rollback {
-                            Ok(()) => error,
-                            Err(rollback) => {
-                                format!("{error}; promotion rollback also failed: {rollback}")
-                            }
-                        });
-                    }
-                    if let Err(error) = commit_xite.commit_prepared_archive_update(prepared) {
-                        let rollback = promotion.rollback(storage, "content.json");
-                        return Err(match rollback {
-                            Ok(()) => error.to_string(),
-                            Err(rollback) => format!(
-                                "{error}; committed-root rollback also failed: {rollback}"
-                            ),
-                        });
-                    }
-                    if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
-                        let rollback = promotion.rollback(storage, "content.json");
-                        return Err(match rollback {
-                            Ok(()) => format!(
-                                "could not persist committed promotion phase: {error}"
-                            ),
-                            Err(rollback) => format!(
-                                "could not persist committed promotion phase: {error}; rollback also failed: {rollback}"
-                            ),
-                        });
-                    }
-                    let (promoted, warnings, retired) = promotion.finish(transaction);
-                    Ok((promoted, warnings, retired, previous_declarations))
-                } else {
-                    if !archive_targets.is_empty() {
-                        return Err("direct root commit unexpectedly planned archive targets".into());
-                    }
-                    commit_xite
-                        .commit_prepared_archive_update(prepared)
-                        .map_err(|error| error.to_string())?;
-                    Ok((
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        previous_declarations,
-                    ))
-                }
-            })()
-        };
-        let mut author_optout = false;
-        let mut is_merger = false;
-        let mut was_merged_source = false;
+        let commit_result = signing_io(|| self.promote_root_locked(
+            &root, &xites, &databases, &mut commit_xite, archive, store.as_ref(),
+        ));
+        let mut adoption = RootAdoption::default();
         if commit_result.is_ok() {
+            self.withhold_replaced_files(canonical, &previous_declarations, &verified_index.declarations);
             self.install_verified_xite_index(canonical, verified_index);
-            let db_verified_epoch = self.verified_index_epoch(canonical);
-            let db_source_epoch = self.db_source_epoch(canonical);
-            self.clear_pending_root_through(canonical, modified, digest);
-            for (key, xite) in xites.iter_mut() {
-                if xite.storage.root() != storage.root()
-                    || (!keys.contains(key)
-                        && canonical_address(xite.content.as_ref(), key) != canonical)
-                {
-                    continue;
-                }
-                was_merged_source |= xite
-                    .content
-                    .as_ref()
-                    .and_then(|root| root.get("merged_type"))
-                    .and_then(Value::as_str)
-                    .is_some();
-                xite.settings.cache.bad_files.clear();
-                xite.settings.apply_content_stats(&content_stats(&content));
-                if xite.content.is_none()
-                    && !xite.settings.own
-                    && xite.settings.autodownloadoptional
-                    && content
-                        .get("autodownloadoptional_default")
-                        .and_then(Value::as_bool)
-                        == Some(false)
-                {
-                    xite.settings.autodownloadoptional = false;
-                    author_optout = true;
-                }
-                xite.content = Some(content.clone());
-                let (_, _, built) = databases.remove(key).expect("preflight membership checked");
-                let (db, schema) = match built {
-                    Some((db, schema)) => (Some(db), Some(schema)),
-                    None => (None, None),
-                };
-                is_merger |= schema.as_ref().is_some_and(|schema| schema.version == 3);
-                xite.db = db;
-                xite.db_schema = schema;
-                xite.db_verified_epoch = db_verified_epoch;
-                xite.db_source_epoch = db_source_epoch;
-                xite.db_merger_epoch = self.db_merger_epoch();
-                xite.db_generation = self.next_db_generation();
-                xite.db_filter_epoch = db_filter_epoch;
-            }
+            adoption = self.adopt_root_aliases(
+                &root, &mut xites, &mut databases, &content, db_filter_epoch,
+            );
         }
         drop(xites);
         drop(tree);
-        let (promoted, cleanup_warnings, retired, previous_declarations) = match commit_result {
+        let (promoted, cleanup_warnings, retired) = match commit_result {
             Ok(result) => result,
             Err(error) => {
                 self.log(
@@ -13404,7 +13734,7 @@ impl AppState {
             self.log("WARN", format!("Promotion cleanup for {canonical} deferred: {warning}"))
                 .await;
         }
-        if author_optout {
+        if adoption.author_optout {
             self.log(
                 "INFO",
                 format!("{canonical}: content.json opts out of prefetch-by-default; Pre-download everything stays off"),
@@ -13412,7 +13742,7 @@ impl AppState {
             .await;
             self.persist_xites().await;
         }
-        if is_merger || merged_source || was_merged_source {
+        if adoption.rebuild_mergers {
             self.rebuild_merger_dbs().await;
         }
         if promoted.iter().any(|path| {
@@ -13457,6 +13787,158 @@ impl AppState {
         )
         .await;
         true
+    }
+
+    /// Complete all fallible disk operations under the tree and registry
+    /// guards, before changing the live verified index or any served alias.
+    fn promote_root_locked(
+        &self,
+        root: &RootCommit<'_>,
+        xites: &HashMap<String, ManagedXite>,
+        databases: &HashMap<String, RootAliasDatabase>,
+        commit_xite: &mut Xite,
+        archive: RootArchive,
+        store: Option<&Arc<epix_blob::store::Store>>,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<epix_blob::ObjId>), String> {
+        let canonical = root.canonical;
+        let storage = root.storage;
+        let transaction = root.transaction;
+        let modified = transaction.lease.modified;
+        if self.pending_root_blocks(canonical, modified, transaction.lease.digest) {
+            return Err(format!("root candidate was superseded: {canonical}@{modified}"));
+        }
+        let matching_rows = xites.iter().filter(|(key, xite)| root.includes(key, xite)).count();
+        if matching_rows != databases.len()
+            || databases.iter().any(|(key, db)| {
+                xites.get(key).is_none_or(|xite| {
+                    xite.storage.root() != storage.root()
+                        || xite.membership_generation != db.generation
+                        || canonical_address(xite.content.as_ref(), key) != db.canonical
+                })
+            })
+        {
+            return Err("root candidate membership changed during preflight".into());
+        }
+        self.queue_retirements(canonical, storage, archive.withdrawals)?;
+        if !transaction.lease.stages_files() {
+            if !archive.targets.is_empty() {
+                return Err("direct root commit unexpectedly planned archive targets".into());
+            }
+            commit_xite
+                .commit_prepared_archive_update(archive.prepared)
+                .map_err(|error| error.to_string())?;
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let governing_path = storage
+            .path("content.json")
+            .map_err(|error| error.to_string())?;
+        let mut promotion = Self::begin_staged_promotion(
+            storage,
+            transaction,
+            &archive.targets,
+            &archive.prune_dirs,
+            store.cloned(),
+        )?;
+        if let Err(error) = promotion.apply() {
+            let rollback = promotion.rollback(storage, "content.json");
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => {
+                    format!("{error}; promotion rollback also failed: {rollback}")
+                }
+            });
+        }
+        if let Err(error) = commit_xite.commit_prepared_archive_update(archive.prepared) {
+            let rollback = promotion.rollback(storage, "content.json");
+            return Err(match rollback {
+                Ok(()) => error.to_string(),
+                Err(rollback) => format!(
+                    "{error}; committed-root rollback also failed: {rollback}"
+                ),
+            });
+        }
+        if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
+            let rollback = promotion.rollback(storage, "content.json");
+            return Err(match rollback {
+                Ok(()) => format!(
+                    "could not persist committed promotion phase: {error}"
+                ),
+                Err(rollback) => format!(
+                    "could not persist committed promotion phase: {error}; rollback also failed: {rollback}"
+                ),
+            });
+        }
+        Ok(promotion.finish(transaction))
+    }
+
+    /// This step cannot suspend or fail after the root has committed.
+    fn adopt_root_aliases(
+        &self,
+        root: &RootCommit<'_>,
+        xites: &mut HashMap<String, ManagedXite>,
+        databases: &mut HashMap<String, RootAliasDatabase>,
+        content: &Value,
+        db_filter_epoch: u64,
+    ) -> RootAdoption {
+        let canonical = root.canonical;
+        let storage = root.storage;
+        let modified = root.transaction.lease.modified;
+        let digest = root.transaction.lease.digest;
+        let mut author_optout = false;
+        let mut rebuild_mergers = content.get("merged_type").and_then(Value::as_str).is_some();
+        let db_verified_epoch = self.verified_index_epoch(canonical);
+        let db_source_epoch = self.db_source_epoch(canonical);
+        self.clear_pending_root_through(canonical, modified, digest);
+        let mut still_pending = false;
+        for (key, xite) in xites.iter_mut() {
+            if !root.includes(key, xite) {
+                continue;
+            }
+            rebuild_mergers |= xite
+                .content
+                .as_ref()
+                .and_then(|root| root.get("merged_type"))
+                .and_then(Value::as_str)
+                .is_some();
+            xite.settings.cache.bad_files.clear();
+            let pending = &mut xite.settings.cache.pending_seed_revision;
+            if pending.is_some_and(|rev| rev > modified) {
+                still_pending = true;
+            } else {
+                *pending = None;
+            }
+            xite.settings.apply_content_stats(&content_stats(content));
+            if xite.content.is_none()
+                && !xite.settings.own
+                && xite.settings.autodownloadoptional
+                && content
+                    .get("autodownloadoptional_default")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            {
+                xite.settings.autodownloadoptional = false;
+                author_optout = true;
+            }
+            xite.content = Some(content.clone());
+            let db = databases.remove(key).expect("preflight membership checked");
+            let (db, schema) = match db.built {
+                Some((db, schema)) => (Some(db), Some(schema)),
+                None => (None, None),
+            };
+            rebuild_mergers |= schema.as_ref().is_some_and(|schema| schema.version == 3);
+            xite.db = db;
+            xite.db_schema = schema;
+            xite.db_verified_epoch = db_verified_epoch;
+            xite.db_source_epoch = db_source_epoch;
+            xite.db_merger_epoch = self.db_merger_epoch();
+            xite.db_generation = self.next_db_generation();
+            xite.db_filter_epoch = db_filter_epoch;
+        }
+        // The replacement index and pending retirements now govern every
+        // alias. Never release on staging, a disk rename, or a failed commit.
+        let owner = xites.values().any(|x| x.storage.root() == storage.root() && x.settings.own);
+        self.committed_seed_root(canonical, owner, still_pending);
+        RootAdoption { author_optout, rebuild_mergers }
     }
 
     /// A pending newer root is part of the version barrier even though it is
@@ -13538,6 +14020,48 @@ impl AppState {
             )
             .await;
         }
+    }
+
+    /// Retire old ownership only after every accepted manifest registered
+    /// successfully. A failed registration leaves shared objects intact.
+    fn reconcile_manifest_externs(
+        &self,
+        store: &epix_blob::store::Store,
+        storage_root: &Path,
+        current_exact_paths: &std::collections::HashSet<(epix_blob::ObjId, PathBuf)>,
+        shared_ids: &std::collections::HashSet<epix_blob::ObjId>,
+    ) -> Result<(Vec<epix_blob::ObjId>, Vec<String>), String> {
+        let mut retired = Vec::new();
+        let mut warnings = Vec::new();
+        for entry in store
+            .extern_entries()
+            .map_err(|error| error.to_string())?
+        {
+            let exact = (entry.id, entry.path.clone());
+            if !entry.path.starts_with(storage_root)
+                || current_exact_paths.contains(&exact)
+                || (!shared_ids.contains(&entry.id) && self.retirements.contains(&entry.id))
+            {
+                continue;
+            }
+            match store.internalize_extern_at(entry.id, &entry.path) {
+                Ok(epix_blob::store::ExternInternalization::Internalized) => {
+                    if shared_ids.contains(&entry.id) {
+                        retired.push(entry.id);
+                    }
+                }
+                Ok(epix_blob::store::ExternInternalization::CanonicalElsewhere) => {}
+                Err(error) => warnings.push(format!(
+                    "could not preserve revoked extern {} at {}: {error}",
+                    entry.id,
+                    entry.path.display(),
+                )),
+            }
+        }
+        warnings.extend(self.reconcile_manifest_object_owners(store));
+        retired.sort_by_key(|id| id.0);
+        retired.dedup();
+        Ok((retired, warnings))
     }
 
     async fn register_new_manifest_objects_owned(
@@ -13646,14 +14170,11 @@ impl AppState {
         let storage = storage.clone();
         let storage_root = storage.root().to_path_buf();
         let worker_store = store.clone();
-        let shared_ids = current_ids.clone();
         let worker_state = self.owned_state();
         let result = tokio::task::spawn_blocking(move || -> Result<
             (usize, usize, Vec<epix_blob::ObjId>, Vec<String>),
             String,
         > {
-            let mut retired = Vec::new();
-            let mut warnings = Vec::new();
             let xite = Xite::new(address, storage);
             let now = now_secs().max(0) as u64;
             let mut registered = 0usize;
@@ -13670,36 +14191,9 @@ impl AppState {
                 registered = registered.saturating_add(added);
                 skipped = skipped.saturating_add(missed);
             }
-            // Only after every accepted manifest registration call succeeds
-            // may this generation retire old ownership. A registration error
-            // therefore leaves existing shared objects intact for retry.
-            for entry in worker_store
-                .extern_entries()
-                .map_err(|error| error.to_string())?
-            {
-                let exact = (entry.id, entry.path.clone());
-                if !entry.path.starts_with(&storage_root)
-                    || current_exact_paths.contains(&exact)
-                {
-                    continue;
-                }
-                match worker_store.internalize_extern_at(entry.id, &entry.path) {
-                    Ok(epix_blob::store::ExternInternalization::Internalized) => {
-                        if shared_ids.contains(&entry.id) {
-                            retired.push(entry.id);
-                        }
-                    }
-                    Ok(epix_blob::store::ExternInternalization::CanonicalElsewhere) => {}
-                    Err(error) => warnings.push(format!(
-                        "could not preserve revoked extern {} at {}: {error}",
-                        entry.id,
-                        entry.path.display(),
-                    )),
-                }
-            }
-            warnings.extend(worker_state.reconcile_manifest_object_owners(&worker_store));
-            retired.sort_by_key(|id| id.0);
-            retired.dedup();
+            let (retired, warnings) = worker_state.reconcile_manifest_externs(
+                &worker_store, &storage_root, &current_exact_paths, &current_ids,
+            )?;
             Ok((registered, skipped, retired, warnings))
         })
         .await;
@@ -13897,7 +14391,7 @@ impl AppState {
             .iter()
             .map(|f| f.inner_path.clone())
             .collect();
-        self.finalize_root_update(RootFinalize {
+        self.finalize_synced_root(RootFinalize {
             keys,
             canonical,
             storage: &view.storage,
@@ -14239,14 +14733,10 @@ impl AppState {
 
     async fn commit_child_candidate(
         &self,
-        key: &str,
-        xite: &Xite,
-        inner_path: &str,
-        bytes: &[u8],
-        files: &[epix_xite::FileEntry],
-        transaction: &ManifestTransaction,
+        candidate: ChildCandidate<'_>,
         payload: &mut UpdatePayload,
     ) -> Result<Vec<String>, String> {
+        let ChildCandidate { key, xite, inner_path, bytes, files, transaction } = candidate;
         let state = self.owned_state();
         let key = key.to_string();
         let mut owned_xite = Xite::new(xite.address.clone(), xite.storage.clone());
@@ -14262,12 +14752,14 @@ impl AppState {
         match tokio::spawn(async move {
             let result = state
                 .commit_child_candidate_owned(
-                    &key,
-                    &owned_xite,
-                    &inner_path,
-                    &bytes,
-                    &files,
-                    &transaction,
+                    ChildCandidate {
+                        key: &key,
+                        xite: &owned_xite,
+                        inner_path: &inner_path,
+                        bytes: &bytes,
+                        files: &files,
+                        transaction: &transaction,
+                    },
                     &mut owned_payload,
                     None,
                 )
@@ -14289,15 +14781,11 @@ impl AppState {
 
     async fn commit_child_candidate_owned(
         &self,
-        key: &str,
-        xite: &Xite,
-        inner_path: &str,
-        bytes: &[u8],
-        files: &[epix_xite::FileEntry],
-        transaction: &ManifestTransaction,
+        candidate: ChildCandidate<'_>,
         payload: &mut UpdatePayload,
         before_promotion: Option<&(dyn Fn() -> Result<(), String> + Send + Sync)>,
     ) -> Result<Vec<String>, String> {
+        let ChildCandidate { key, xite, inner_path, bytes, files, transaction } = candidate;
         let lease = &transaction.lease;
         if lease.governing != inner_path || epix_blob::ObjId::of(bytes) != lease.digest {
             return Err("child commit transaction does not match the signed candidate".into());
@@ -14316,6 +14804,11 @@ impl AppState {
             )?;
             (parent_path, parent_chain, snapshot, parent_content)
         };
+        // A move can update a flat directory and a tree in either order.
+        // Until the new root pins both, retain the previous authority and
+        // Store claims. Replaced branches fail the previous digest check.
+        let file_draft = before_promotion.is_some()
+            && file_tree::pending_pin(&parent_content, inner_path, bytes);
         let mut xid_names = parent_snapshot
             .children
             .iter()
@@ -14391,6 +14884,12 @@ impl AppState {
                 &parent_chain,
                 &xid_map,
             )?;
+            // Local authoring signs the page before signing its new root pin.
+            // Incoming updates must match the currently locked root.
+            if before_promotion.is_none() {
+                let root = verified_contents.get("content.json").ok_or("missing verified root")?;
+                epix_xite::optional_page::verify_pin(root, inner_path, bytes)?;
+            }
             let verified_context = VerifiedAuthorityContext {
                 canonical: &lease.canonical,
                 contents: &verified_contents,
@@ -14423,6 +14922,8 @@ impl AppState {
             self.stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &lease.canonical,
+                    verified_contents: verified_context.contents,
+                    xid_map: verified_context.xid_map,
                     inner_path,
                     storage: &xite.storage,
                     content: &content,
@@ -14436,69 +14937,59 @@ impl AppState {
             if let Some(check) = before_promotion {
                 check()?;
             }
-            let mut promotion = Self::begin_staged_promotion(
-                &xite.storage,
-                transaction,
-                &archive_targets,
-                &archive_prune_dirs,
-                store.clone(),
-            )
-            .map_err(|error| format!("could not prepare child promotion: {error}"))?;
-            let governing_path = xite
-                .storage
-                .path(inner_path)
-                .map_err(|error| error.to_string())?;
-            if let Err(error) = promotion.apply() {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!("could not apply child promotion: {error}"),
-                    Err(rollback) => {
-                        format!("{error}; child promotion rollback also failed: {rollback}")
+            signing_io(|| {
+                if !file_draft {
+                    let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
+                        retirement::changes(inner_path, old, Some(&lease.content))
+                    }).unwrap_or_default();
+                    self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
+                }
+                let mut promotion = Self::begin_staged_promotion(
+                    &xite.storage,
+                    transaction,
+                    &archive_targets,
+                    &archive_prune_dirs,
+                    store.clone(),
+                )
+                .map_err(|error| format!("could not prepare child promotion: {error}"))?;
+                let governing_path = xite
+                    .storage
+                    .path(inner_path)
+                    .map_err(|error| error.to_string())?;
+                // Roll back the same staged files and signed header on
+                // any failure, including an in-memory authority refresh.
+                let commit = || -> Result<(), String> {
+                    promotion.apply()
+                        .map_err(|error| format!("could not apply child promotion: {error}"))?;
+                    commit_xite.commit_prepared_archive_update(prepared)
+                        .map_err(|error| format!("could not commit child manifest: {error}"))?;
+                    promotion.mark_manifest_committed(&governing_path)
+                        .map_err(|error| format!("could not persist committed child promotion phase: {error}"))?;
+                    if !file_draft {
+                        self.refresh_verified_governing_paths(
+                            key,
+                            &lease.canonical,
+                            &xite.storage,
+                            inner_path,
+                            (&parent_path, &parent_chain),
+                            &lease.content,
+                        ).map_err(|error| format!("verified declaration refresh failed: {error}"))?;
                     }
-                });
-            }
-            if let Err(error) = commit_xite.commit_prepared_archive_update(prepared) {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!("could not commit child manifest: {error}"),
-                    Err(rollback) => {
-                        format!("{error}; child manifest rollback also failed: {rollback}")
-                    }
-                });
-            }
-            if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!(
-                        "could not persist committed child promotion phase: {error}"
-                    ),
-                    Err(rollback) => format!(
-                        "could not persist committed child promotion phase: {error}; rollback also failed: {rollback}"
-                    ),
-                });
-            }
-            if let Err(error) = self.refresh_verified_governing_paths(
-                key,
-                &lease.canonical,
-                &xite.storage,
-                inner_path,
-                &parent_path,
-                &parent_chain,
-                &lease.content,
-            ) {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!("verified declaration refresh failed: {error}"),
-                    Err(rollback) => format!(
-                        "verified declaration refresh failed: {error}; child rollback also failed: {rollback}"
-                    ),
-                });
-            }
-            let (promoted, warnings, retired) = promotion.finish(transaction);
-            Ok((promoted, warnings, retired, first_slot))
+                    Ok(())
+                };
+                if let Err(error) = commit() {
+                    return Err(match promotion.rollback(&xite.storage, inner_path) {
+                        Ok(()) => error,
+                        Err(rollback) => format!("{error}; child promotion rollback also failed: {rollback}"),
+                    });
+                }
+                let (promoted, warnings, retired) = promotion.finish(transaction);
+                Ok((promoted, warnings, retired, first_slot))
+            })
         }
         .await;
         let (promoted, warnings, retired, first_slot) = result?;
+        self.note_synced_child(&lease.canonical, &lease.storage_root);
         transaction.lease.release_manifest_mutex();
         for warning in warnings {
             self.log(
@@ -14522,7 +15013,7 @@ impl AppState {
         }
         if first_slot {
             self.register_xid_slot(lease, &xite.storage).await;
-        } else {
+        } else if !file_draft {
             self.register_new_manifest_objects(
                 &lease.canonical, &xite.storage, transaction, Vec::new(),
             ).await;
@@ -14581,12 +15072,14 @@ impl AppState {
         let xite = self.xite_view(&pending.keys[0]).await.ok()?;
         if let Err(error) = self
             .commit_child_candidate(
-                &pending.keys[0],
-                &xite,
-                &pending.inner_path,
-                bytes,
-                &pending.files,
-                transaction,
+                ChildCandidate {
+                    key: &pending.keys[0],
+                    xite: &xite,
+                    inner_path: &pending.inner_path,
+                    bytes,
+                    files: &pending.files,
+                    transaction,
+                },
                 &mut relay_payload,
             )
             .await
@@ -14636,37 +15129,74 @@ impl AppState {
         }
     }
 
+    /// The Update receipt covers this node's verified, durable commit.
+    /// Waiting for another hop's receipt here can chain every downstream
+    /// timeout back to the author. Leave a hint even when all relay slots
+    /// are busy, without queuing unbounded payloads on mobile.
+    async fn announce_manifest(
+        self: &Arc<Self>,
+        key: &str,
+        lease: &ManifestLease,
+        relay: &UpdatePayload,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) {
+        if !self.accepts_user_manifest(&lease.canonical, &lease.governing).await {
+            return;
+        }
+        let modified = lease.modified;
+        self.record_update_hint(&lease.canonical, modified as i64).await;
+        if self.transport.read().await.is_none() {
+            return;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else { return };
+        // Use the exact signed manifest from this commit. Reading the path
+        // later can pick up the next post and silently drop this one's delta.
+        let generation = {
+            let xites = self.xites.read().await;
+            let Some(xite) = xites.get(key) else { return };
+            if !xite.settings.serving || xite.storage.root() != lease.storage_root
+                || canonical_address(xite.content.as_ref(), key) != lease.canonical
+            {
+                return;
+            }
+            if lease.governing == "content.json" {
+                if xite.content.as_ref() != Some(&lease.content) {
+                    return;
+                }
+            } else if let Some(root) = &xite.content {
+                if directory_delegates::verify_publication(root, &lease.governing, &lease.signed).is_err() {
+                    return;
+                }
+            }
+            xite.membership_generation
+        };
+        let state = self.clone();
+        let key = key.to_owned();
+        let path = lease.governing.clone();
+        let signed = lease.signed.clone();
+        let payload = relay.relay_form();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if !state.xite_update_is_current(&key, generation).await {
+                return;
+            }
+            let _ = state.publish_body_to(&key, &path, Arc::unwrap_or_clone(signed), payload, PublishOptions {
+                confirm: false,
+                limit: 3,
+                exhaustive: false,
+                expected_modified: Some(modified),
+                progress: None,
+            }).await;
+        });
+    }
+
     async fn announce_promoted_child(
         self: &Arc<Self>,
-        canonical: &str,
+        lease: &ManifestLease,
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        // A local commit must reach readers even if every outbound link
-        // stalls. Always advertise the hint, including when the best-effort
-        // push budget is busy. Never queue unbounded payloads on mobile.
-        let relay_slot = self.accepts_user_manifest(canonical, &pending.inner_path).await;
-        if relay_slot {
-            self.record_update_hint(canonical, pending.modified as i64).await;
-        }
-        if relay_slot && self.transport.read().await.is_some() {
-            if let Ok(slot) = self.child_announcements.clone().try_acquire_owned() {
-                let state = self.clone();
-                let key = pending.keys[0].clone();
-                let path = pending.inner_path.clone();
-                let modified = pending.modified;
-                let payload = relay.relay_form();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = state.publish_to(&key, &path, payload, PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    }).await;
-                });
-            }
-        }
+        self.announce_manifest(&pending.keys[0], lease, &relay, &self.child_announcements).await;
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
         for key in &pending.keys {
@@ -14767,7 +15297,7 @@ impl AppState {
             return false;
         };
         self.clear_pending_child_state(pending_key, &pending).await;
-        self.announce_promoted_child(&canonical, &pending, relay_payload).await;
+        self.announce_promoted_child(&transaction.lease, &pending, relay_payload).await;
         true
     }
 
@@ -14968,11 +15498,15 @@ impl AppState {
         // spent its whole candidate list on nodes that answered "no such
         // content.json" and never reached the actual seeder, so an updated
         // xite kept serving the stale copy while reporting "Updated".
-        let peers = self.fetch_candidate_peers(address, 10).await;
+        let (_, peer_limit) = self.xite_peer_limit(address).await;
+        let peers = self.root_update_candidate_peers(address, peer_limit.max(10)).await;
         if peers.is_empty() {
+            self.finish_cached_seed_check(address, generation).await;
             return Err("no known peers to ask".into());
         }
         let view = self.xite_view(address).await?;
+        let canonical = canonical_address(view.content.as_ref(), address);
+        let verification_key = if address.ends_with(".epix") { &canonical } else { address };
         // Never resync a local working copy: a stored content.json that does
         // not verify for the address it is served under (authored here,
         // edited, or signed for a different address and not re-signed yet) is
@@ -14982,16 +15516,26 @@ impl AppState {
         // minute" symptom. No stored content.json at all is fine: that's a
         // registered xite whose sync never committed, and resync is exactly
         // what heals it.
-        if view.storage.exists("content.json") {
+        let local = if view.storage.exists("content.json") {
             let mut probe = Xite::new(
-                Address::parse(address.to_string()).map_err(|e| e.to_string())?,
+                Address::parse(verification_key.to_string()).map_err(|e| e.to_string())?,
                 view.storage.clone(),
             );
-            if !probe.load_content().unwrap_or(false) {
+            // Verify the very bytes used in the conditional request. A
+            // second read could race a publisher swapping the root on disk.
+            let bytes = view.storage.read("content.json").map_err(|e| e.to_string())?;
+            if probe.stage_content(&bytes).is_err() {
                 return Err("local content.json does not verify for this address".into());
             }
-        }
-        // Did any peer serve us a parseable content.json this pass? A resync
+            probe.content.as_ref()
+                .filter(|root| Some(*root) == view.content.as_ref()
+                    && root.get("address").and_then(Value::as_str) == Some(verification_key))
+                .and_then(LivePeerCounts::fingerprint)
+                .map(|fingerprint| Arc::new(VerifiedRoot { bytes: Arc::new(bytes), fingerprint }))
+        } else {
+            None
+        };
+        // Did any peer answer with a matching proof or manifest? A resync
         // that reached NOBODY is a failure to report, not a quiet "you are up
         // to date" - the dashboard's Update button showed success while every
         // peer was unreachable (a seeder whose onion descriptor is still
@@ -15003,33 +15547,86 @@ impl AppState {
             .and_then(|c| c.get("modified"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        // Peers key files by the signed content address, so fetch/verify under
-        // that even when serving under a `.epix` alias.
-        let canonical = canonical_address(view.content.as_ref(), address);
 
-        // The check is a sequential walk over the candidates, each probe
-        // bounded by that peer's dial timeout - which is the whole reason it
-        // can sit there for a minute. Report position in the list so the row
-        // can show how far through it is instead of an opaque wait.
+        // A single unreachable candidate should not block a healthy one.
+        // Keep the per-peer deadlines and limit simultaneous dials per site.
         self.set_check_progress(address, 0, peers.len()).await;
-        for (probed, peer) in peers.iter().enumerate() {
-            let result = self.resync_probe_peer(address, &canonical, peer).await;
-            self.set_check_progress(address, probed + 1, peers.len()).await;
-            let Some((new, bytes)) = result else {
-                continue;
-            };
-            answered = true;
-            let new_modified = new.get("modified").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if new_modified <= local_modified {
-                // This peer has nothing newer - try the NEXT one. Returning
-                // here abandoned the whole pass on the first stale answer, so
-                // a peer lagging behind (or one still serving the previous
-                // version) hid an update that a later peer was ready to give.
-                continue;
+        let startup = self.awaiting_seed_check(&canonical);
+        let mut newest = None;
+        let mut newest_modified = local_modified;
+        let mut remaining = update_sync::ProbeQueue::new(&peers, peer_limit);
+        // Progress updates also take the Xite lock. A probe queued ahead of
+        // us on that lock must keep running while we report progress.
+        // Dropping the set cancels outstanding probes if the pass is stopped.
+        let mut probes = tokio::task::JoinSet::new();
+        let mut probed = 0;
+        loop {
+            while probes.len() < 4 {
+                let Some((network, peer)) = remaining.start() else { break };
+                let state = self.clone();
+                let address = address.to_owned();
+                let key = canonical.clone();
+                let peer = peer.clone();
+                let local = local.clone();
+                probes.spawn(async move {
+                    let result = state.resync_probe_peer(
+                        &address, &key, &peer, local.as_deref(), local_modified,
+                    ).await;
+                    (network, result)
+                });
             }
-            return self
-                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers.clone())
-                .await;
+            let Some(joined) = probes.join_next().await else { break };
+            let (network, result) = joined.map_err(|err| format!("root probe failed: {err}"))?;
+            remaining.finish(network);
+            probed += 1;
+            self.set_check_progress(address, probed, peers.len()).await;
+            let Some(reply) = result else { continue };
+            answered = true;
+            match reply {
+                RootProbe::NoUpdate => {}
+                RootProbe::Newer(bytes, source, modified) if modified > newest_modified => {
+                    // An invalid high timestamp must never cancel a slower
+                    // peer's signed update. Repeat verification against the
+                    // current root under the transaction guard before use.
+                    let mut candidate = Xite::new(
+                        Address::parse(canonical.clone()).map_err(|e| e.to_string())?,
+                        view.storage.clone(),
+                    );
+                    if candidate.stage_content(&bytes).is_err() {
+                        continue;
+                    }
+                    newest = Some((bytes, source));
+                    newest_modified = modified;
+                    if !startup {
+                        probes.shutdown().await;
+                        break;
+                    }
+                }
+                RootProbe::Newer(..) => {}
+            }
+        }
+        if let Some((bytes, source)) = newest {
+            // The only peer with the new files may have been an exploratory
+            // contact outside the first download batch. Keep it in that batch.
+            let mut peers = peers;
+            if let Some(index) = peers.iter().position(|p| *p == source) {
+                peers[..=index].rotate_right(1);
+            }
+            let more_sources = probed < peers.len();
+            let changed = self
+                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
+                .await?;
+            // A live update should not wait for stalled peers. An earlier
+            // reply can still be one version behind another source.
+            if changed && more_sources {
+                self.queue_registered_update(address, generation);
+            }
+            return Ok(changed);
+        }
+        // No newer signed candidate. Serving the verified local version
+        // does not turn an unsuccessful network check into a successful one.
+        if startup && local.is_some() {
+            self.finish_cached_seed_check(address, generation).await;
         }
         if !answered {
             return Err("no peer could serve content.json (none reachable)".into());
@@ -15037,68 +15634,44 @@ impl AppState {
         Ok(false)
     }
 
-    /// One resync candidate: bounded dial, fetch content.json over EDX, score
-    /// the peer registry with the outcome. Returns the parsed content.json
-    /// with its raw bytes only when the peer served a valid one; every other
-    /// outcome returns None after scoring and the caller moves on.
+    /// Query one source and score it. A match or an older version only
+    /// answers for this peer. A newer root still needs full verification.
     ///
     /// Bound each peer attempt so a slow/unresponsive peer doesn't stall the
     /// whole update; overlay peers get the longer dial deadline (a flat
     /// clearnet bound meant resync could never fetch content.json from an
-    /// onion/i2p peer). The nested Option separates "dial/handshake failed"
-    /// (outer None) from "connected but the fetch failed" (inner None), and
-    /// `progressed` marks a handshake that succeeded before the deadline
-    /// expired - so each case feeds the registry its own outcome. Without
-    /// this, probe failures taught selection nothing and dead candidates were
-    /// redialed every pass. A reachable-but-unserving peer gets a FileFail
-    /// ONLY (reputation dock): ConnectOk would reset its error count and
-    /// freshen its response time, promoting a useless peer above never-tried
-    /// candidates in the selection tiebreak.
+    /// onion/i2p peer). A local deferral means no attempt was made. A
+    /// reachable peer without the manifest gets only a file failure.
     async fn resync_probe_peer(
         self: &Arc<Self>,
         address: &str,
         canonical: &str,
         peer: &PeerAddr,
-    ) -> Option<(Value, Vec<u8>)> {
+        local: Option<&VerifiedRoot>,
+        local_modified: f64,
+    ) -> Option<RootProbe> {
         let score = |outcome| self.apply_peer_outcomes(address, vec![(peer.clone(), outcome)]);
-        let progressed = AtomicBool::new(false);
+        let network = self.dial_network();
         let fetched = tokio::time::timeout(peer.connect_timeout(), async {
-            // EDX manifest channel: GetSigned over an EDX link works for any
-            // xite. A live link marks `progressed` so a post-handshake
-            // failure scores the peer as alive-but-unserving, not dead.
-            match self.edx_fetch_signed(peer.clone(), canonical, "content.json").await {
-                // Dialed and served the bytes.
-                Some(Ok(Some(bytes))) => {
-                    progressed.store(true, Ordering::Relaxed);
-                    Some(Some(bytes))
-                }
-                // Dialed but no content (alive, unserving).
-                Some(Ok(None)) => {
-                    progressed.store(true, Ordering::Relaxed);
-                    Some(None)
-                }
-                // Dial/link failed, or no fetcher: unreachable.
-                Some(Err(_)) | None => None,
-            }
-        })
-        .await;
+            let fetcher = self.edx_fetcher.read().await.clone()?;
+            Some(fetcher.check_root_attempt(peer.clone(), canonical, local).await)
+        }).await;
         let bytes = match fetched {
-            Ok(Some(Some(bytes))) => bytes,
-            // Alive but couldn't serve the file (or stalled mid-fetch):
-            // dialable, deprioritized.
-            Ok(Some(None)) => {
-                self.log("DEBUG", format!("resync {address}: {peer} had no content.json"),
-                ).await;
+            Ok(Some(Ok(Some(SignedReply::Unchanged)))) if local.is_some() => {
+                score(epix_worker::PeerOutcome::ConnectOk).await;
+                return Some(RootProbe::NoUpdate);
+            }
+            Ok(Some(Ok(Some(SignedReply::Bytes(bytes))))) => bytes,
+            Ok(Some(Err(AttemptError::Deferred(_)))) => return None,
+            Ok(Some(Ok(None | Some(SignedReply::Unchanged)))) => {
+                self.log("DEBUG", format!("resync {address}: {peer} had no content.json")).await;
                 score(epix_worker::PeerOutcome::FileFail).await;
                 return None;
             }
-            Err(_) if progressed.load(Ordering::Relaxed) => {
-                score(epix_worker::PeerOutcome::FileFail).await;
-                return None;
-            }
-            Ok(None) | Err(_) => {
+            Ok(Some(Err(AttemptError::Failed(_)))) | Ok(None) | Err(_) => {
                 self.log("DEBUG", format!("resync {address}: {peer} unreachable")).await;
                 score(epix_worker::PeerOutcome::ConnectFail).await;
+                self.note_failed_dials(network, vec![peer]).await;
                 return None;
             }
         };
@@ -15107,9 +15680,13 @@ impl AppState {
             score(epix_worker::PeerOutcome::FileFail).await;
             return None;
         };
-        // Served a valid content.json: the genuine positive signal.
         score(epix_worker::PeerOutcome::ConnectOk).await;
-        Some((new, bytes))
+        let modified = new.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
+        if modified > local_modified {
+            Some(RootProbe::Newer(bytes, peer.clone(), modified))
+        } else {
+            Some(RootProbe::NoUpdate)
+        }
     }
 
     /// A peer served a NEWER content.json: verify it (full signer/rules
@@ -15164,7 +15741,7 @@ impl AppState {
             candidate_modified,
             epix_blob::ObjId::of(&bytes),
         ) {
-            return Ok(false);
+            return Err("Newer content is pending verification".into());
         }
         // The check phase is over: this xite really is out of date. Move the
         // pass to `updating` so the dashboard's quiet "Checking..." becomes the
@@ -15180,8 +15757,13 @@ impl AppState {
         );
         let limit = self.size_limit_bytes(address).await;
         xite.stage_content_limited(&bytes, limit).map_err(|e| e.to_string())?;
-        self.check_root_download_size(address, xite.content.as_ref(), bytes.len())
-            .await?;
+        // A local download quota can delay the replacement, but must
+        // never extend permission to serve the superseded version.
+        self.suspend_optional_seeding(canonical);
+        if let Err(error) = self.check_root_download_size(address, xite.content.as_ref(), bytes.len()).await {
+            self.remember_deferred_revision(canonical, candidate_modified).await;
+            return Err(error);
+        }
         let transaction = Self::bind_manifest_transaction(
             storage,
             canonical,
@@ -15230,7 +15812,7 @@ impl AppState {
         let Some(content) = xite.content else { return Ok(false);
         };
         let committed = self
-            .finalize_root_update(RootFinalize {
+            .finalize_synced_root(RootFinalize {
                 keys: &keys,
                 canonical,
                 storage,
@@ -15247,11 +15829,13 @@ impl AppState {
             // update instead of flashing "Updated!" and picking the count back
             // up half a minute later.
             self.refresh_optional_owed(address).await;
+        } else {
+            return Err("Newer content is still missing required files".into());
         }
-        Ok(committed)
+        Ok(true)
     }
 
-    /// Peer counts (connected/connectable/onion/local/total) for the sidebar.
+    /// Registry counts for the node's statistics page.
     pub async fn peer_counts(&self, address: &str) -> PeerCounts {
         self.xites.read().await.get(address).map(|x| x.peers.counts()).unwrap_or_default()
     }
@@ -15327,7 +15911,16 @@ impl AppState {
         // them, and every fetch then ground through its full timeout: a clone
         // that should take seconds stalled for many minutes and then failed as
         // "incomplete", leaving nothing on disk to serve.
-        let mut out = self.connectable_peers(address, limit).await;
+        let out = self.connectable_peers(address, limit).await;
+        self.append_fetch_seeds(address, out, false).await
+    }
+
+    /// `hold_failed` leaves out every seed whose last dial failed. Only the
+    /// root check asks for that, and it asks again without it when nobody
+    /// else is left to dial. A clone or a file fetch gets every seed.
+    async fn append_fetch_seeds(
+        &self, address: &str, mut out: Vec<PeerAddr>, hold_failed: bool,
+    ) -> Vec<PeerAddr> {
         let mut seen: std::collections::HashSet<String> =
             out.iter().map(|p| p.to_string()).collect();
         // A tracker seed is rebuilt fresh from the tracker list every pass, so
@@ -15352,11 +15945,17 @@ impl AppState {
                 })
                 .unwrap_or_default()
         };
+        // The registry only benches an address it holds. A check or sweep
+        // scores a seed it never registered, and that score is dropped, so a
+        // dead tracker address was dialed again by every check of every xite.
+        // The node-wide record of failed dials covers those.
         for p in self.native_mesh_candidates(address).await.into_iter().chain(self.tracker_seed_peers().await) {
             let key = p.to_string();
-            if !benched.contains(&key) && seen.insert(key) {
-                out.push(p);
+            let held = hold_failed && self.recently_unreachable(&p);
+            if held || benched.contains(&key) || !seen.insert(key) {
+                continue;
             }
+            out.push(p);
         }
         out
     }
@@ -15477,6 +16076,11 @@ impl AppState {
     pub async fn note_probe_outcome(&self, addr: &PeerAddr, ok: bool) {
         let now = now_secs();
         let mut revived = Vec::new();
+        if ok {
+            // Whether or not a registry holds the peer: an early probe goes
+            // to the seeds that none does.
+            self.forget_dial_failures([addr]);
+        }
         let mut xites = self.xites.write().await;
         for (address, x) in xites.iter_mut() {
             let Some(p) = x.peers.get_mut(addr) else { continue;
@@ -15495,6 +16099,7 @@ impl AppState {
         }
         drop(xites);
         for address in revived {
+            self.wake_publish_retry(&address);
             self.request_xite_update(&address).await;
         }
     }
@@ -15504,19 +16109,60 @@ impl AppState {
     /// log is global (not per-xite), so one poll per peer covers every xite we
     /// host - we just need a spread of reachable peers to ask. Capped at `limit`.
     pub async fn propagation_peers(&self, limit: usize) -> Vec<PeerAddr> {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut out: Vec<PeerAddr> = Vec::new();
-        for address in self.xite_addresses().await {
-            for p in self.connectable_peers(&address, 8).await {
-                if seen.insert(p.to_string()) {
-                    out.push(p);
-                    if out.len() >= limit {
+        self.propagation_peers_for_round(limit, 0).await
+    }
+
+    pub async fn propagation_peers_for_round(&self, limit: usize, round: usize) -> Vec<PeerAddr> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let nets = self.dialable_networks().await;
+        let now = now_secs();
+        let xites = self.xites.read().await;
+        let mut candidates: Vec<_> = xites.values()
+            .filter(|x| x.settings.serving && x.settings.downloaded.is_some())
+            .map(|x| x.peers.outbound(limit, nets, now).into_iter())
+            .collect();
+        // Reserve half the poll for open pages and their hubs. Rotate
+        // through the rest so a large registry cannot starve later sites.
+        if candidates.len() > limit / 2 {
+            let offset = round.wrapping_mul(limit - limit / 2) % candidates.len();
+            candidates.rotate_left(offset);
+        }
+        drop(xites);
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<_> = self.live_view_peers(limit / 2, round).await.into_iter()
+            .map(|(_, peer)| peer)
+            .filter(|peer| seen.insert(peer.clone()))
+            .collect();
+        // Take one per Xite before a second from any one registry.
+        for _ in 0..limit {
+            for peers in &mut candidates {
+                if let Some(peer) = peers.find(|p| nets.can_dial(p) && seen.insert(p.clone())) {
+                    out.push(peer);
+                    if out.len() == limit {
                         return out;
                     }
                 }
             }
         }
         out
+    }
+
+    /// Register the wait before sampling the current routes. Each startup
+    /// worker must wake independently when either private transport is ready.
+    pub fn peer_routes_changed(&self) -> &tokio::sync::Notify {
+        &self.peer_routes_changed
+    }
+
+    /// Private mode routes public IP destinations through Tor exits. I2P
+    /// has its own transport and works during a Tor outage or cold start.
+    pub async fn private_peer_routes(&self) -> DialableNets {
+        let (up, phase) = self.tor_status().await;
+        let tor = up && phase == "Always";
+        let i2p = self.i2p_transport.read().await.is_some()
+            && self.i2p_status.read().await["phase"] == "Ready";
+        DialableNets { clearnet: tor, onion: tor, i2p, rns: false }
     }
 
     /// Which peer networks this node can DIAL right now. Clearnet uses the
@@ -15527,21 +16173,16 @@ impl AppState {
     /// transport is composed in and the session reports Ready; rns when the
     /// mesh transport is up.
     pub async fn dialable_networks(&self) -> DialableNets {
+        if epix_core::route_all_via_overlay() {
+            return self.private_peer_routes().await;
+        }
         let (tor_enabled, tor_status) = self.tor_status().await;
         let onion = tor_enabled && matches!(tor_status.as_str(), "OK" | "Always");
-        let i2p_ready = self
-            .i2p_status()
-            .await
-            .get("phase")
-            .and_then(|v| v.as_str())
-            .map(|p| p == "Ready")
-            .unwrap_or(false);
         let has_i2p = self.i2p_transport.read().await.is_some();
-        let i2p = i2p_ready && has_i2p;
+        let i2p = has_i2p && self.i2p_status.read().await["phase"] == "Ready";
         let rns = self.rns_transport.read().await.is_some();
         let clearnet = self.base_transport.read().await.is_some() || !(has_i2p || rns);
-        DialableNets { clearnet, onion, i2p, rns,
-        }
+        DialableNets { clearnet, onion, i2p, rns }
     }
 
     /// Apply per-peer fetch outcomes to a xite's peer registry: a
@@ -15557,6 +16198,15 @@ impl AppState {
         if outcomes.is_empty() {
             return;
         }
+        // Any answer, even a refusal, shows the peer can be reached. A failed
+        // dial is recorded only where it was a real one: see
+        // `note_dial_failures`.
+        self.forget_dial_failures(
+            outcomes
+                .iter()
+                .filter(|(_, outcome)| *outcome != epix_worker::PeerOutcome::ConnectFail)
+                .map(|(peer, _)| peer),
+        );
         let now = now_secs();
         if let Some(x) = self.xites.write().await.get_mut(address) {
             for (addr, outcome) in outcomes {
@@ -15570,6 +16220,66 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// The network a dial is about to start on, for the report of how it
+    /// ended.
+    fn dial_network(&self) -> u64 {
+        self.unreachable_peers.lock().unwrap().network
+    }
+
+    /// Remember that a dial to each of these peers just failed. Unlike the
+    /// registry's backoff this is not per xite, and it covers addresses no
+    /// registry holds. `network` is [`Self::dial_network`] from before the
+    /// dial: one that began on another network is not counted.
+    fn note_dial_failures<'a>(
+        &self, network: u64, peers: impl IntoIterator<Item = &'a PeerAddr>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let mut unreachable = self.unreachable_peers.lock().unwrap();
+        if unreachable.network != network {
+            return;
+        }
+        unreachable.failed.retain(|_, failed| now.duration_since(*failed) < UNREACHABLE_PEER_TTL);
+        for peer in peers {
+            unreachable.failed.insert(peer.clone(), now);
+        }
+    }
+
+    /// These peers were just seen alive: an answer, an open link, a probe,
+    /// an announce.
+    fn forget_dial_failures<'a>(&self, peers: impl IntoIterator<Item = &'a PeerAddr>) {
+        let mut unreachable = self.unreachable_peers.lock().unwrap();
+        for peer in peers {
+            unreachable.failed.remove(peer);
+        }
+    }
+
+    /// A root check or a merge fetch got nothing from these peers. That is
+    /// a failed dial, with three exceptions. Nothing can dial yet. A link
+    /// to the peer is open after all: the request has one time limit for
+    /// the dial and the answer, so a slow answer ends the same way. Or the
+    /// dial was cut off before it had a fair try: the wait for a dial slot
+    /// counts against the same time limit.
+    async fn note_failed_dials(&self, network: u64, peers: Vec<&PeerAddr>) {
+        if !self.edx_fetcher_ready().await {
+            return;
+        }
+        let opener = self.link_opener().await;
+        let failed = |peer: &&PeerAddr| {
+            opener.as_ref().is_none_or(|o| !o.control_link_reusable(peer) && o.dial_was_tried(peer))
+        };
+        self.note_dial_failures(network, peers.into_iter().filter(failed));
+    }
+
+    /// Whether the last dial to `peer` failed, and recently enough to count.
+    fn recently_unreachable(&self, peer: &PeerAddr) -> bool {
+        self.unreachable_peers
+            .lock()
+            .unwrap()
+            .failed
+            .get(peer)
+            .is_some_and(|failed| failed.elapsed() < UNREACHABLE_PEER_TTL)
     }
 
     async fn apply_peer_cooldowns(
@@ -15647,9 +16357,12 @@ impl AppState {
             && left.merger == right.merger
     }
 
-    /// Bounded wait for an in-progress clone or db rebuild on `address` to
-    /// finish before querying (see `db_query`).
-    async fn await_db_quiet(&self, address: &str) {
+    /// Wait only until a current database is available. A clone can keep
+    /// fetching unrelated files long after it installed a usable database.
+    async fn await_db_ready(&self, address: &str) -> Option<DbQueryReceipt> {
+        if let Some(receipt) = self.current_receipt_for(address).await {
+            return Some(receipt);
+        }
         let canonical = self.canonical_key(address).await;
         let waited = std::time::Instant::now();
         while waited.elapsed() < std::time::Duration::from_secs(45) {
@@ -15660,7 +16373,11 @@ impl AppState {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(receipt) = self.current_receipt_for(address).await {
+                return Some(receipt);
+            }
         }
+        None
     }
 
     /// A xite that has a database can still be between receipts: right after
@@ -15817,7 +16534,7 @@ impl AppState {
     }
 
     /// A clone or db rebuild is redoing `address`'s schema right now (the
-    /// same busy signal `await_db_quiet` polls).
+    /// same busy signal `await_db_ready` polls).
     async fn db_rebuild_or_clone_in_flight(&self, address: &str) -> bool {
         let canonical = self.canonical_key(address).await;
         self.is_cloning(&canonical)
@@ -15910,12 +16627,9 @@ impl AppState {
 
     pub async fn db_query(&self, address: &str, query: &str, params: &Value,
     ) -> Result<Vec<Value>, String> {
-        // A query racing a clone or db rebuild answered with transient errors
-        // ("database is locked", missing tables), and app boot chains that
-        // expected rows died on them - the frozen loading overlay. Wait out
-        // an in-progress rebuild/clone (bounded) before running.
-        self.await_db_quiet(address).await;
-        let mut receipt = self.current_receipt_for(address).await;
+        // The query still rechecks its receipt under the tree lock before
+        // returning any rows, even when the database is ready mid-clone.
+        let mut receipt = self.await_db_ready(address).await;
         if receipt.is_none() {
             receipt = self.lazy_build_db_receipt(address).await;
         }
@@ -17341,6 +18055,9 @@ impl AppState {
             "deferred_xites": self.xid_deferred_count(),
             "phase": field("phase"),
             "last_error": field("last_error"),
+            "cause": field("cause"),
+            "clock_offset_secs": field("clock_offset_secs"),
+            "clock_offset_floor": field("clock_offset_floor"),
             "sources_reachable": field("sources_reachable"),
             "sources_total": field("sources_total"),
             "next_retry_unix": field("next_retry_unix"),
@@ -17792,7 +18509,7 @@ impl AppState {
     /// root-only lookup misses). Returns `(entry, dir, optional)` where `dir`
     /// is the declaring content.json's directory (`""` for the root) - paths
     /// inside the entry (e.g. a bigfile's `piecemap`) are relative to it.
-    async fn declared_entry(&self, address: &str, inner_path: &str,
+    pub(crate) async fn declared_entry(&self, address: &str, inner_path: &str,
     ) -> Option<(Value, String, bool)> {
         let canonical = {
             let xites = self.xites.read().await;
@@ -17850,6 +18567,10 @@ impl AppState {
     /// so the fetch runs at the tight deadline. Background work uses
     /// [`Self::file_need_background`].
     pub async fn file_need(&self, address: &str, inner_path: &str) -> Result<bool, String> {
+        if let Some(tree) = self.optional_tree_request(address, inner_path).await {
+            return tree.fetch(self, None).await;
+        }
+        self.need_file_proof(address, inner_path).await?;
         self.file_need_at(address, inner_path, false, None, None).await
     }
 
@@ -18090,12 +18811,8 @@ impl AppState {
                 // Presence by stat, never by hash: one Files-tab render over
                 // a media xite must not re-read gigabytes. A corrupt file at
                 // the right size is the verify command's job to flag.
-                let is_downloaded = optional_file_present(
-                    &xite.storage,
-                    &stats,
-                    &f.inner_path,
-                    f.size,
-                    f.bigfile);
+                let stat = stats.get(&f.inner_path);
+                let is_downloaded = f.present(&xite.storage, stat);
                 if optional_row_excluded(
                     &f,
                     is_downloaded,
@@ -18105,32 +18822,17 @@ impl AppState {
                 ) {
                     return None;
                 }
-                let stat = stats.get(&f.inner_path);
-                // Seeders: peers whose hashfield advertises the file, plus us.
-                let peer = peer_fields.iter().filter(|hf| hf.has_hash(&f.sha512)).count()
-                    + is_downloaded as usize;
-                let mut row = json!({
-                    "inner_path": f.inner_path,
-                    "size": f.size,
-                    "sha512": f.sha512,
-                    "is_downloaded": is_downloaded,
-                    "is_pinned": pinned.contains(&f.inner_path),
-                    "uploaded": stat.map(|s| s.uploaded).unwrap_or(0),
-                    "peer": peer,
-                    "time_downloaded": optional_time_downloaded(
-                        &xite.storage,
-                        stat.map(|s| s.time_downloaded),
-                        is_downloaded,
-                        &f.inner_path,
-                    ),
-                });
+                let peers = peer_fields.iter().filter(|hf| hf.has_hash(&f.sha512)).count();
+                let mut row = f.row(
+                    &xite.storage, stat, is_downloaded, pinned.contains(&f.inner_path), peers,
+                );
                 // A partial bigfile reports the piece size it wants live
                 // progress for, filled in after the sort+trim below so a
                 // Files-tab render never walks transfer rows for files it
                 // won't show.
-                if let Some(piece_size) =
-                    add_bigfile_row_fields(&mut row, &f, is_downloaded, &downloading)
-                {
+                if let Some(piece_size) = add_bigfile_row_fields(
+                    &mut row, &f, is_downloaded, downloading.contains(&f.inner_path),
+                ) {
                     bigfile_piece_sizes.insert(f.inner_path.clone(), piece_size);
                 }
                 Some(row)
@@ -18166,57 +18868,52 @@ impl AppState {
         }
     }
 
-    /// Info for one optional file, or null. `optionalFileInfo`. For a big file
-    /// (>1MB with a `piecemap`) it also carries the piece layout (Bigfile).
-    pub async fn optional_file_info(&self, address: &str, inner_path: &str,
+    /// Resolve one verified root or child declaration. Media players call
+    /// this once per chunk, so never list or stat the rest of the Xite here.
+    pub async fn optional_file_info(
+        &self,
+        address: &str,
+        inner_path: &str,
     ) -> Result<Value, String> {
-        let mut info = self
-            .optional_file_list(address, "all", "", 0)
-            .await?
-            .into_iter()
-            .find(|f| f["inner_path"] == inner_path)
-            .unwrap_or(Value::Null);
-        if info.is_null() {
-            info = self.child_optional_info(address, inner_path).await?;
+        let Some((entry, dir, true)) = self.declared_entry(address, inner_path).await else {
+            if !self.has_any_alias(address).await {
+                return Err("unknown xite".into());
+            }
+            return Ok(Value::Null);
+        };
+        let f = DeclaredOptional::from_entry(inner_path.to_string(), &entry);
+        let (storage, stat, pinned, downloading) = {
+            let xites = self.xites.read().await;
+            let x = self.resolve_xite(&xites, address).ok_or("unknown xite")?;
+            let downloading = f.bigfile
+                && x.optional_progress.as_ref().is_some_and(|p| {
+                    p.files.iter().any(|f| f.path == inner_path && f.state == OptFileState::Active)
+                });
+            (
+                x.storage.clone(),
+                x.settings.cache.optional_stats.get(inner_path).cloned(),
+                x.pinned.contains(inner_path),
+                downloading,
+            )
+        };
+        let downloaded = f.present(&storage, stat.as_ref());
+        // The single-file API counts just this node, unlike the dashboard list.
+        let mut info = f.row(&storage, stat.as_ref(), downloaded, pinned, 0);
+        if let Some(piece_size) = add_bigfile_row_fields(&mut info, &f, downloaded, downloading) {
+            let sizes = HashMap::from([(f.inner_path, piece_size)]);
+            self.fill_bigfile_piece_progress(address, std::slice::from_mut(&mut info), &sizes).await;
         }
         if let Value::Object(map) = &mut info {
-            // Cosmetic parity with EpixNet's file_optional db row: count
-            // ourselves as the one known peer once the file is downloaded.
-            let downloaded = map.get("is_downloaded").and_then(|v| v.as_bool()).unwrap_or(false);
-            map.insert("peer".into(), json!(u8::from(downloaded)));
-            self.add_bigfile_fields(address, inner_path, map).await;
+            Self::add_bigfile_fields(&entry, &dir, map);
         }
         Ok(info)
     }
 
-    /// Optional-file info from the governing child content.json, for the files
-    /// the root scan misses: user content declares its optional files in
-    /// `data/users/<auth>/content.json`. Null when undeclared or not optional.
-    async fn child_optional_info(&self, address: &str, inner_path: &str) -> Result<Value, String> {
-        let Some((f, true)) = self.file_info_any(address, inner_path).await else {
-            return Ok(Value::Null);
-        };
-        let (storage, is_pinned) = {
-            let xites = self.xites.read().await;
-            let x = xites.get(address).ok_or("unknown xite")?;
-            (x.storage.clone(), x.pinned.contains(inner_path))
-        };
-        Ok(json!({
-            "inner_path": f.inner_path,
-            "size": f.size,
-            "sha512": f.sha512,
-            // Stat, not hash: display info, same reasoning as the list.
-            "is_downloaded": f.size >= 0 && storage.present_at_size(inner_path, f.size as u64),
-            "is_pinned": is_pinned,
-        }))
-    }
-
     /// Add the Bigfile piece layout to an optional-file info object when the
     /// entry is >1MB and declared with a `piecemap`.
-    async fn add_bigfile_fields(
-        &self,
-        address: &str,
-        inner_path: &str,
+    fn add_bigfile_fields(
+        entry: &Value,
+        dir: &str,
         map: &mut serde_json::Map<String, Value>,
     ) {
         let size = map
@@ -18226,9 +18923,6 @@ impl AppState {
         if size <= 1024 * 1024 {
             return;
         }
-        let Some((entry, dir, _)) = self.declared_entry(address, inner_path).await else {
-            return;
-        };
         let piece_size = entry
             .get("piece_size")
             .and_then(epix_content::verify::exact_nonnegative_size)
@@ -18249,8 +18943,7 @@ impl AppState {
     /// On-disk size of a xite file (for HTTP Range / Content-Range).
     pub async fn file_size(&self, address: &str, inner_path: &str) -> Option<u64> {
         let storage = self.xites.read().await.get(address)?.storage.clone();
-        let path = storage.path(inner_path).ok()?;
-        std::fs::metadata(path).ok().map(|m| m.len())
+        storage.complete_metadata(inner_path).map(|m| m.len())
     }
 
     /// The declared size of a big file (an entry carrying a `piecemap`), or
@@ -18405,6 +19098,30 @@ impl AppState {
         tokio::spawn(async move { state.bigfile_upload_finish_owned(upload, &body).await })
             .await
             .map_err(|error| format!("Bigfile upload completion failed: {error}"))?
+    }
+
+    /// Restore verified paths and Store ownership only after the old files are
+    /// back on disk. The caller retains both write guards through rollback.
+    async fn rollback_bigfile_upload(
+        &self,
+        promotion: &mut StagedPromotion,
+        storage: &XiteStorage,
+        canonical: &str,
+        store: Option<&epix_blob::store::Store>,
+        detached: Vec<ObjectDeclarationCandidate>,
+        error: String,
+    ) -> String {
+        if let Err(rollback) = promotion.rollback(storage, "content.json") {
+            return format!("{error}; bigfile promotion rollback also failed: {rollback}");
+        }
+        self.insert_verified_object_paths(detached);
+        if let Some(store) = store {
+            for warning in self.reconcile_manifest_object_owners(store) {
+                self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
+                    .await;
+            }
+        }
+        error
     }
 
     async fn bigfile_upload_finish_owned(
@@ -18564,22 +19281,9 @@ impl AppState {
             Ok(())
         })();
         if let Err(error) = commit_result {
-            let rollback = promotion.rollback(&storage, "content.json");
-            if rollback.is_ok() {
-                self.insert_verified_object_paths(detached);
-                if let Some(store) = store.as_ref() {
-                    for warning in self.reconcile_manifest_object_owners(store) {
-                        self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
-                            .await;
-                    }
-                }
-            }
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => {
-                    format!("{error}; bigfile promotion rollback also failed: {rollback}")
-                }
-            });
+            return Err(self.rollback_bigfile_upload(
+                &mut promotion, &storage, &canonical, store.as_deref(), detached, error,
+            ).await);
         }
 
         #[cfg(test)]
@@ -18605,22 +19309,9 @@ impl AppState {
             )),
         };
         if let Some(error) = recheck_error {
-            let rollback = promotion.rollback(&storage, "content.json");
-            if rollback.is_ok() {
-                self.insert_verified_object_paths(detached);
-                if let Some(store) = store.as_ref() {
-                    for warning in self.reconcile_manifest_object_owners(store) {
-                        self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
-                            .await;
-                    }
-                }
-            }
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => {
-                    format!("{error}; bigfile promotion rollback also failed: {rollback}")
-                }
-            });
+            return Err(self.rollback_bigfile_upload(
+                &mut promotion, &storage, &canonical, store.as_deref(), detached, error,
+            ).await);
         }
         self.bump_db_source_epoch(&canonical);
         let Some(effects) = self
@@ -18628,22 +19319,9 @@ impl AppState {
             .await
         else {
             let error = "Bigfile xite changed before Managed adoption".to_string();
-            let rollback = promotion.rollback(&storage, "content.json");
-            if rollback.is_ok() {
-                self.insert_verified_object_paths(detached);
-                if let Some(store) = store.as_ref() {
-                    for warning in self.reconcile_manifest_object_owners(store) {
-                        self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
-                            .await;
-                    }
-                }
-            }
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => {
-                    format!("{error}; bigfile promotion rollback also failed: {rollback}")
-                }
-            });
+            return Err(self.rollback_bigfile_upload(
+                &mut promotion, &storage, &canonical, store.as_deref(), detached, error,
+            ).await);
         };
         let (_, cleanup_warnings, retired) = promotion.finish(&transaction);
         transaction.lease.release_manifest_mutex();
@@ -18745,6 +19423,47 @@ impl AppState {
         storage.read_range(inner_path, offset, length).ok()
     }
 
+    /// The caller holds the manifest and tree locks and settles every prepared
+    /// Store mutation after releasing both locks, including after a failed unlink.
+    fn delete_optional_locked(
+        &self,
+        store: Option<Arc<epix_blob::store::Store>>,
+        canonical: &str,
+        storage: &XiteStorage,
+        governing: &str,
+        inner_path: &str,
+        settlements: &mut Vec<(LocalStoreMutation, bool, String)>,
+    ) -> Result<(), String> {
+        let mutation = self.prepare_local_store_mutation(
+            store,
+            canonical,
+            storage,
+            governing,
+            inner_path,
+        )?;
+        let remove_result = match storage.delete_durable(inner_path) {
+            Ok(()) => Ok(()),
+            Err(epix_core::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        if remove_result.is_ok() {
+            self.bump_db_source_epoch(canonical);
+        }
+        settlements.push((
+            mutation,
+            remove_result.is_ok(),
+            format!("Store transition for optional {canonical}/{inner_path}"),
+        ));
+        remove_result
+    }
+
+    fn forget_optional_download(xite: &mut ManagedXite, path: &str, size: i64) {
+        xite.settings.optional_downloaded = (xite.settings.optional_downloaded - size).max(0);
+        // A fresh download gets a new completion timestamp and upload counter.
+        xite.settings.cache.optional_stats.remove(path);
+    }
+
     /// Delete a downloaded optional file. `optionalFileDelete`.
     pub async fn optional_file_delete(&self, address: &str, inner_path: &str,
     ) -> Result<Value, String> {
@@ -18776,43 +19495,27 @@ impl AppState {
                 "the manifest governing {inner_path} changed while waiting to delete"
             ));
         }
-        let mutation = self.prepare_local_store_mutation(
+        let mut settlements = Vec::new();
+        let remove_result = self.delete_optional_locked(
             self.edx_store().await,
             &canonical,
             &storage,
             &governing,
             inner_path,
-        )?;
-        let remove_result = match storage.delete_durable(inner_path) {
-            Ok(()) => Ok(()),
-            Err(epix_core::Error::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.to_string()),
-        };
-        if remove_result.is_ok() {
-            self.bump_db_source_epoch(&canonical);
-        }
+            &mut settlements,
+        );
         drop(tree);
         drop(manifest_guard);
         let _activation = self
             .settle_local_store_mutations(
-                vec![(
-                    mutation,
-                    remove_result.is_ok(),
-                    format!("Store transition for optional {canonical}/{inner_path}"),
-                )],
+                settlements,
                 StoreActivationGuard::Read(_activation),
             )
             .await?;
         remove_result?;
         let mut changed_pin = false;
         if let Some(x) = self.xites.write().await.get_mut(address) {
-            if optional {
-                x.settings.optional_downloaded = (x.settings.optional_downloaded - info.size).max(0);
-                // Drop the per-file counters so a re-download restamps
-                // "Finished" (uploaded restarts too, like EpixNet).
-                x.settings.cache.optional_stats.remove(inner_path);
-            }
+            Self::forget_optional_download(x, inner_path, info.size);
             changed_pin = x.pinned.remove(inner_path);
         }
         if changed_pin {
@@ -18894,7 +19597,7 @@ impl AppState {
         let size = metadata
             .get("size")
             .and_then(epix_content::verify::exact_nonnegative_size)?;
-        let disk = std::fs::metadata(xite.storage.path(inner_path).ok()?).ok()?;
+        let disk = xite.storage.complete_metadata(inner_path)?;
         if disk.len() != size as u64 || policy.wants_complete(inner_path) {
             return None;
         }
@@ -19089,6 +19792,7 @@ impl AppState {
             self.request_xite_update(address).await;
         }
         if permission.starts_with("Merger:") {
+            self.live_view_opened.notify_one();
             self.rebuild_merger_dbs().await;
         }
         Ok(())
@@ -19276,13 +19980,13 @@ impl AppState {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut candidates: Vec<PeerAddr> = Vec::new();
         for address in &addresses {
-            for p in self.fetch_candidate_peers(address, 30).await {
+            for p in self.update_candidate_peers(address, 30).await {
                 if seen.insert(p.to_string()) {
                     candidates.push(p);
                 }
             }
         }
-        self.conn_pool.ensure(opener, &candidates).await;
+        self.conn_pool.ensure_with(opener, &candidates, |peer| self.pooled_peer_ready(peer)).await;
         self.conn_pool.ping_all().await;
 
         // Reconcile the registries' `connected` flags with the pool BOTH
@@ -19323,13 +20027,13 @@ impl AppState {
             canonical_address(x.content.as_ref(), address)
         };
         // The peers we offer them, and the set we already know.
-        let ours = self.connectable_peers(address, 10).await;
+        let ours = self.outbound_peers(address, 10).await;
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
-        let selective = self.selective_user_sync(address).await;
+        let advertise = self.advertise_user_store(address).await;
         for peer in ours.iter().take(max_peers) {
-            let have = if selective {
+            let have = if !advertise {
                 ours.iter().filter(|p| !p.is_private()).cloned().collect()
             } else {
                 self.pex_have_addrs(&ours, peer).await
@@ -19501,7 +20205,15 @@ impl AppState {
         // operator disabled - the confusion in EpixNet#239. Only a truly
         // "Disabled" status reads as off.
         let (_tor_enabled, tor_status) = self.tor_status().await;
-        let tor_display = if tor_status == "Disabled" { "off" } else { tor_status.as_str() };
+        let tor_display = match tor_status.as_str() {
+            "Disabled" => "off",
+            // A cached consensus can finish bootstrap before any peer
+            // responds. The live connection table reports actual sessions.
+            "Always" | "OK" => "Ready",
+            phase => phase,
+        };
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let ip_type = if private { "IP via Tor" } else { "clearnet" };
         let (port_opened, ip_ext) = self.port_status().await;
         let stats = self.connection_stats().await;
         let mut h = String::new();
@@ -19524,7 +20236,7 @@ impl AppState {
         let totals = epix_protocol::registry::totals();
         let _ = write!(
             h,
-            "<h2>Connections ({} live, in: {}, out: {}, total made: {} -             clearnet: {}, tor: {}, i2p: {}, mesh: {})</h2>             <table><tr><th>id</th><th>dir</th><th>peer</th><th>type</th>             <th>client</th><th>ping</th><th>open</th><th>idle</th><th>out</th>             <th>in</th><th>last sent</th><th>last recv</th><th>xites</th></tr>",
+            "<h2>Connections ({} live, in: {}, out: {}, total made: {} -             {ip_type}: {}, tor: {}, i2p: {}, mesh: {})</h2>             <table><tr><th>id</th><th>dir</th><th>peer</th><th>type</th>             <th>client</th><th>ping</th><th>open</th><th>idle</th><th>out</th>             <th>in</th><th>last sent</th><th>last recv</th><th>xites</th></tr>",
             stats.total,
             stats.incoming,
             stats.total - stats.incoming,
@@ -19553,6 +20265,7 @@ impl AppState {
                 PeerAddr::Onion { .. } => "onion",
                 PeerAddr::I2p { .. } => "i2p",
                 PeerAddr::Rns(_) => "mesh",
+                PeerAddr::Ip(_) if private => "IP via Tor",
                 PeerAddr::Ip(_) => "ip",
                 PeerAddr::Session { .. } => "session",
             };
@@ -19641,7 +20354,7 @@ impl AppState {
         let _ = write!(
             h,
             "<div class='stat-row'>status: <b>{}</b></div>",
-            if tor_status == "Disabled" { "disabled".into() } else { esc(&tor_status) }
+            if tor_status == "Disabled" { "disabled".into() } else { esc(tor_display) }
         );
         if let Some(onion) = self.onion_address().await {
             let _ = write!(h, "<div class='stat-row'>onion: {}.onion</div>", esc(&onion));
@@ -19680,13 +20393,24 @@ impl AppState {
             }
         }
 
-        // Xites.
-        h.push_str("<h2>Xites</h2><table><tr><th>address</th><th>peers (conn/able/total)</th><th>onion</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
+        // Xites. `hosts` is the dashboard's number: connected nodes that
+        // returned this xite's current root. `conn` counts saved addresses
+        // with an open link, which proves nothing about what they hold and
+        // counts one node once per address. Showing both keeps the two pages
+        // comparable.
+        h.push_str("<h2>Xites</h2><div class='stat-row muted'>hosts: connected nodes confirmed to hold the current version, as on the dashboard. peers: saved addresses that are connected / dialable / known.</div>");
+        h.push_str("<table><tr><th>address</th><th>hosts</th><th>peers (conn/able/total)</th><th>onion</th><th>I2P</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
         for address in self.xite_addresses().await {
             // One row per xite (skip the display-name alias key, if any).
             if address.contains('.') {
                 continue;
             }
+            let hosts = {
+                let xites = self.xites.read().await;
+                xites.get(&address).map_or(0, |x| {
+                    self.hosts_for(&address, x.content.as_ref(), x.settings.serving).total
+                })
+            };
             let pc = self.peer_counts(&address).await;
             let (recv, sent) = self.transfer(&address).await;
             let serving = self.is_serving(&address).await;
@@ -19697,12 +20421,13 @@ impl AppState {
             };
             let _ = write!(
                 h,
-                "<tr class='{cls}'><td>{label}</td><td>{c}/{able}/{total}</td><td>{onion}</td>                 <td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
+                "<tr class='{cls}'><td>{label}</td><td>{hosts}</td><td>{c}/{able}/{total}</td><td>{onion}</td><td>{i2p}</td><td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
                 cls = if serving { "" } else { "muted" },
                 c = pc.connected,
                 able = pc.connectable,
                 total = pc.total,
                 onion = pc.onion,
+                i2p = pc.i2p,
                 local = pc.local,
                 out = sent as f64 / 1024.0,
                 in_ = recv as f64 / 1024.0,
@@ -20031,20 +20756,32 @@ impl AppState {
         exclude: Option<u64>,
         only: Option<u64>,
     ) {
+        self.send_event(self.routed_event(cmd, params, channel, target, exclude, only));
+    }
+
+    fn routed_event(
+        &self,
+        cmd: &str,
+        params: Value,
+        channel: Option<&str>,
+        target: Option<String>,
+        exclude: Option<u64>,
+        only: Option<u64>,
+    ) -> UiEvent {
         // Every pushed command carries a unique id, like EpixNet's
         // UiWebsocket.cmd - the wrapper keys notification toasts on it
         // (`notification-ws-<id>`), so without one every toast shares a key
         // and replaces the previous.
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let payload = json!({ "cmd": cmd, "params": params, "id": id }).to_string();
-        self.send_event(UiEvent {
+        UiEvent {
             channel: channel.map(str::to_string),
             target,
             target_only: cmd == "channelEvent",
             payload,
             exclude,
             only,
-        });
+        }
     }
 
     /// Send a pushed event. One for a single connection (`only`) goes where
@@ -20117,17 +20854,22 @@ impl AppState {
         inner_path: &str,
         exclude: Option<u64>,
     ) {
-        let mut info = self.xite_info(address).await;
-        if let Value::Object(m) = &mut info {
-            m.insert("event".to_string(), json!(["file_done", inner_path]));
-            self.push_event_routed(
-                "setSiteInfo",
-                info,
-                Some("siteChanged"),
-                Some(address.to_string()),
-                exclude,
-                None,
-            );
+        let mut targets = vec![address.to_owned()];
+        if inner_path.ends_with(".json") {
+            targets.extend(self.open_aliases(address).await);
+        }
+        for key in targets {
+            let mut info = self.xite_info(&key).await;
+            if let Value::Object(m) = &mut info {
+                m.insert("event".to_string(), json!(["file_done", inner_path]));
+                let alias = key != address;
+                let mut event = self.routed_event(
+                    "setSiteInfo", info, Some("siteChanged"), Some(key), exclude, None,
+                );
+                // Merger and all-site sockets already saw the original.
+                event.target_only = alias;
+                self.send_event(event);
+            }
         }
     }
 
@@ -20182,11 +20924,16 @@ impl AppState {
     /// xite, in its opening phase: asking peers whether a newer content.json
     /// even exists. Pair with [`Self::end_xite_update`] before pushing the
     /// outcome.
+    ///
+    /// A row that is being deleted keeps that phase: a pass can still be
+    /// dispatched while the delete waits for its locks, and the phase is
+    /// what keeps the xite from being cloned again meanwhile.
     pub fn begin_xite_update(&self, address: &str) {
-        self.xite_updates_in_flight
-            .lock()
-            .unwrap()
-            .insert(address.to_string(), UPDATE_PHASE_CHECKING);
+        let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
+        if in_flight.get(address).is_some_and(|a| a.phase == UPDATE_PHASE_DELETING) {
+            return;
+        }
+        in_flight.insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_CHECKING));
     }
 
     /// A peer answered with a NEWER content.json: the pass moves from checking
@@ -20197,24 +20944,61 @@ impl AppState {
     pub fn mark_xite_update_applying(&self, address: &str) -> bool {
         let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
         match in_flight.get_mut(address) {
-            Some(phase) => {
-                *phase = UPDATE_PHASE_UPDATING;
+            // A delete took the row over. Its phase is not the pass's to change.
+            Some(phase) if phase.phase != UPDATE_PHASE_DELETING => {
+                phase.phase = UPDATE_PHASE_UPDATING;
                 true
             }
-            None => false,
+            _ => false,
+        }
+    }
+
+    /// The root stage of an update pass is over: the root manifest was
+    /// checked and, if a peer had a newer one, applied together with its
+    /// files. The rest of the pass only looks for new records, which can take
+    /// minutes on a slow network, so it runs as `checking` again. Without this
+    /// the row kept "Updating..." long after the last file had landed. The
+    /// peer walk is finished too, so its count is cleared here: a `checking`
+    /// phase would otherwise show it as a ring stuck part-way. A row that a
+    /// delete took over in the meantime is left as it is.
+    pub async fn end_xite_root_stage(&self, address: &str) {
+        let lowered = {
+            let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
+            let Some(activity) = in_flight.get_mut(address) else { return };
+            let Some(lowered) = activity.end_root_stage() else { return };
+            lowered
+        };
+        let walked = {
+            let mut xites = self.xites.write().await;
+            let Some(entry) = xites.get_mut(address) else { return };
+            std::mem::take(&mut entry.check_peers).1 > 0
+        };
+        if lowered {
+            self.push_xite_info_event(address, UPDATE_PHASE_CHECKING).await;
+        } else if walked {
+            self.push_xite_info(address).await;
         }
     }
 
     /// The update pass for a xite finished (its outcome event is about to be
-    /// pushed).
+    /// pushed). The phase of a delete that took the row over is not the
+    /// pass's to clear: [`Self::end_xite_delete`] does that.
     pub fn end_xite_update(&self, address: &str) {
+        let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
+        if in_flight.get(address).is_some_and(|a| a.phase != UPDATE_PHASE_DELETING) {
+            in_flight.remove(address);
+        }
+    }
+
+    /// The delete of a xite finished, whichever way.
+    fn end_xite_delete(&self, address: &str) {
         self.xite_updates_in_flight.lock().unwrap().remove(address);
     }
 
     /// The phase of the update pass running for this xite, if any - what
     /// `xite_info` reports as `update_phase`.
     pub fn xite_update_phase(&self, address: &str) -> Option<&'static str> {
-        self.xite_updates_in_flight.lock().unwrap().get(address).copied()
+        self.xite_updates_in_flight.lock().unwrap().get(address).map(|a| a.phase)
     }
 
     /// Mark an on-demand clone as downloading a xite's files. Pair with
@@ -20443,6 +21227,7 @@ impl AppState {
             let mut info = self.xite_info(&address).await;
             if let Value::Object(m) = &mut info {
                 m.insert("event".to_string(), json!(["updated", true]));
+                m.insert("update_recovered".into(), json!(true));
                 // Recovery, not a result: retire whatever pill the dropped
                 // window stranded without claiming an update landed.
                 m.insert("update_applied".to_string(), json!(false));
@@ -20473,7 +21258,7 @@ impl AppState {
 
     /// Push a synthetic `setSiteInfo` event for a xite that is still being
     /// cloned (not yet registered), driving the wrapper's loading screen:
-    /// `peers_added` ("Peers found: N"), `file_added` ("N files needs to be
+    /// `peers_added` ("Peers found"), `file_added` ("N files need to be
     /// downloaded"), `file_done` (hides the screen when index.html lands), and
     /// `file_failed` ("download failed" / "No peers found"). `fields` merges
     /// extra keys (e.g. `peers`, `bad_files`) over the minimal shape the
@@ -20574,6 +21359,7 @@ impl AppState {
         let mut params = json!({
             "address": address,
             "clone_status": self.clone_status(address),
+            "publish_pending": self.publish_pending(address),
             "peers": 0,
             "tasks": 0,
             "started_task_num": 0,
@@ -20914,7 +21700,12 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|x| !x.is_empty());
-        let ip_external = if let Some(ip) = configured_ip {
+        let (tor_enabled, tor_status) = self.tor_status().await;
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let port_opened = port_opened && !private;
+        let ip_external = if private {
+            json!(false)
+        } else if let Some(ip) = configured_ip {
             json!(ip)
         } else if let (true, Some(ip)) = (port_opened, detected_ip) {
             json!(ip)
@@ -20922,7 +21713,6 @@ impl AppState {
             json!(false)
         };
         let fileserver_port = self.fileserver_port().await;
-        let (tor_enabled, tor_status) = self.tor_status().await;
         // Whether the BitTorrent swarm (mainline DHT peer discovery + peer wire)
         // can run. It needs UDP, which Tor can't carry, so it is off in
         // Tor-always mode. A xite uses this to explain to the reader that a
@@ -20932,11 +21722,9 @@ impl AppState {
         let bt_swarm = epix_bt::http::swarm_allowed();
         #[cfg(not(feature = "bittorrent"))]
         let bt_swarm = false;
-        // The dashboard reads `fileserver_ip == "127.0.0.1"` as "route all via
-        // Tor" (the fileserver is loopback-only). Only report that in Tor-always
-        // mode; otherwise "*" (all interfaces), matching EpixNet's default - so
-        // the dashboard doesn't wrongly warn "your browser is not safe".
-        let fileserver_ip = if tor_status == "Always" { "127.0.0.1" } else { "*" };
+        // The dashboard uses the loopback bind to flag browser routing that
+        // differs from the node's private route, including during recovery.
+        let fileserver_ip = if private { "127.0.0.1" } else { "*" };
         let rev = self.rev().await;
         let ui_port = self.ui_port().await;
         let (epix_browser, browser_tor_clearnet) = self.browser_settings().await;
@@ -20959,9 +21747,8 @@ impl AppState {
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_CHAIN_EXPLORER_URL.to_string());
-        json!({
+        let mut info = json!({
             "version": self.version,
-            "hybrid_record_signing": true,
             "rev": rev,
             "platform": std::env::consts::OS,
             "dist_type": "standalone",
@@ -20971,6 +21758,8 @@ impl AppState {
             "fileserver_port": fileserver_port,
             "tor_enabled": tor_enabled,
             "tor_status": tor_status,
+            "tor_bootstrap_percent": (tor_status == "Bootstrapping")
+                .then(|| self.tor_bootstrap_percent.load(Ordering::Relaxed)),
             "tor_has_meek_bridges": false,
             "tor_use_bridges": tor_use_bridges,
             "network_status": self.network_status().await,
@@ -20986,7 +21775,7 @@ impl AppState {
             "bt_swarm": bt_swarm,
             "epix_browser": epix_browser,
             "xites_lite": self.xites_lite().await,
-            "browser_tor_clearnet": browser_tor_clearnet,
+            "browser_tor_clearnet": browser_tor_clearnet && tor_status != "Disabled",
             // Read-only gateway mode: the dashboard hides node-lifecycle
             // controls (shut down, restart) since the backend refuses them here.
             "ui_restrict": ui_restrict,
@@ -21024,7 +21813,13 @@ impl AppState {
             "plugins_rev": {},
             "user_settings": user_settings,
             "language": language,
-        })
+        });
+        info["file_upload"] = json!(self.data_root.is_some() && !ui_restrict);
+        info["file_import"] = json!(cfg!(any(unix, windows)) && self.data_root.is_some() && !ui_restrict);
+        info["xid_record_edits"] = Value::Bool(true);
+        info["hybrid_record_signing"] = Value::Bool(true);
+        info["connected_peers"] = json!(self.live_peer_counts().await.total);
+        info
     }
 
     /// Per-network inbound reachability for the dashboard's Network pill. Each
@@ -21040,12 +21835,13 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|x| !x.is_empty());
-        // Seeding disabled (port 0) means no clearnet inbound at all.
-        let clearnet_enabled = fileserver_port != 0;
-        let clearnet_reachable = clearnet_enabled && port_opened;
-        let clearnet_ip = configured_ip.or(detected_ip);
-
+        // A private listener is loopback only, even while Tor is starting.
         let (tor_up, tor_status) = self.tor_status().await;
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let clearnet_enabled = fileserver_port != 0 && !private;
+        let clearnet_reachable = clearnet_enabled && port_opened;
+        let clearnet_ip = if private { None } else { configured_ip.or(detected_ip) };
+
         let onion = self.onion_address().await;
         let tor_ok = matches!(tor_status.as_str(), "OK" | "Always");
         // `enabled` means configured on, not connected: while Arti bootstraps
@@ -21071,6 +21867,7 @@ impl AppState {
         let reachable = clearnet_reachable || tor_reachable || i2p_reachable;
 
         json!({
+            "private_mode": private,
             "reachable": reachable,
             "clearnet": {
                 "enabled": clearnet_enabled,
@@ -21082,7 +21879,7 @@ impl AppState {
                 "enabled": tor_enabled,
                 "reachable": tor_reachable,
                 "status": tor_status,
-                "always": tor_ok && tor_status == "Always",
+                "always": private,
                 "address": onion.map(|o| format!("{o}.onion")),
             },
             "i2p": {
@@ -21098,25 +21895,34 @@ impl AppState {
         })
     }
 
-    /// Whether the node runs under the Epix Browser (its native host writes
-    /// `browser-settings.json` next to the node data) and whether that browser
-    /// routes clearnet (non-`.epix`) traffic through Tor. Returns
-    /// `(epix_browser, tor_clearnet)`. `tor_clearnet` defaults on (opt-out),
-    /// matching epix-nmh's `Settings::tor_clearnet`. The dashboard uses this to
-    /// drop the "your browser is not safe" warning in Tor-always mode when the
-    /// browser already tunnels clearnet through Tor.
+    pub fn set_browser_host(&self, host: BrowserHost) {
+        let _ = self.browser_host.set(host);
+    }
+
+    pub(crate) fn desktop_browser(&self) -> bool {
+        matches!(self.browser_host.get(), Some(BrowserHost::Desktop { .. }))
+    }
+
+    /// Desktop writes its opt-out preference only when the user saves it.
+    /// Mobile explicitly mirrors the current switch on startup. Never infer
+    /// routing from the node's private mode, or from unreadable settings.
     pub async fn browser_settings(&self) -> (bool, bool) {
-        let Some(root) = &self.data_root else { return (false, true);
+        let default_on = match self.browser_host.get() {
+            None => return (false, false),
+            Some(BrowserHost::Desktop { tor_on: false }) => return (true, false),
+            Some(BrowserHost::Desktop { tor_on: true }) => true,
+            Some(BrowserHost::Mobile) => false,
         };
-        match tokio::fs::read(root.join("browser-settings.json")).await {
-            Ok(bytes) => {
-                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let tor_clearnet =
-                    v.get("tor_clearnet").and_then(|b| b.as_bool()).unwrap_or(true);
-                (true, tor_clearnet)
-            }
-            Err(_) => (false, true),
-        }
+        let Some(root) = &self.data_root else { return (true, false) };
+        let routed = match tokio::fs::read(root.join("browser-settings.json")).await {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(prefs)) => prefs.get("tor_clearnet")
+                    .map_or(default_on, |v| v.as_bool() == Some(true)),
+                _ => false,
+            },
+            Err(e) => default_on && e.kind() == std::io::ErrorKind::NotFound,
+        };
+        (true, routed)
     }
 
     /// Whether the native host asks for "xites lite": a homepage that leaves
@@ -21423,6 +22229,9 @@ impl AppState {
             let viewers = bound.entry(address.to_string()).or_default();
             viewers.insert(conn_id) && viewers.len() == 1
         };
+        if first_viewer {
+            self.live_view_opened.notify_one();
+        }
         // A viewer just arrived: let the retry loop re-examine this xite on
         // its next tick instead of waiting out the backoff. The retention
         // prompt only fires with a viewer bound, so without this a xite
@@ -21435,8 +22244,8 @@ impl AppState {
             let state = self.owned_state();
             let address = address.to_string();
             runtime.spawn(async move {
-                if first_viewer && !state.nearby_profile_candidates(&address).await.is_empty() {
-                    state.request_xite_update(&address).await;
+                if first_viewer {
+                    state.request_open_updates().await;
                 }
                 if state.has_on_demand().await {
                     state.request_xite_domain(&address).await;
@@ -21747,14 +22556,18 @@ impl AppState {
     /// Set the base peer transport (TCP, or Tor's MixedTransport). Recomposes
     /// with I2P dispatch if I2P is up, so neither overwrites the other.
     pub async fn set_transport(&self, transport: Arc<dyn Transport>) {
-        *self.base_transport.write().await = Some(transport);
+        let first = self.base_transport.write().await.replace(transport).is_none();
         self.recompose_transport().await;
+        if first && self.edx_fetcher_ready().await {
+            self.request_unchecked_updates().await;
+        }
     }
 
     /// Set the I2P transport (dials `.b32.i2p` peers). Layered onto the base.
     pub async fn set_i2p_transport(&self, transport: Arc<dyn Transport>) {
         *self.i2p_transport.write().await = Some(transport);
         self.recompose_transport().await;
+        self.peer_routes_changed.notify_waiters();
     }
 
     /// Set the Reticulum mesh transport (dials `rns:` dest hashes). Layered
@@ -21767,6 +22580,9 @@ impl AppState {
 
     /// Rebuild the composed transport from the base + the overlay layers.
     async fn recompose_transport(&self) {
+        // Serialize the snapshot with its publication. Concurrent Tor and
+        // I2P startups must not overwrite a newer composition with an old one.
+        let mut current = self.transport.write().await;
         let base = self.base_transport.read().await.clone();
         let i2p = self.i2p_transport.read().await.clone();
         let rns = self.rns_transport.read().await.clone();
@@ -21775,7 +22591,7 @@ impl AppState {
             (None, None, None) => None,
             (base, i2p, rns) => Some(Arc::new(OverlayTransport { base, i2p, rns })),
         };
-        *self.transport.write().await = composed;
+        *current = composed;
     }
 
     /// The (composed) transport set by the node, once available.
@@ -21802,6 +22618,7 @@ impl AppState {
             was != reachability(&cur)
         };
         if changed {
+            self.peer_routes_changed.notify_waiters();
             self.push_server_info().await;
             // Same rule as set_tor_status: an I2P reachability move regates
             // i2p trackers, so the announce loop should run early.
@@ -22090,16 +22907,15 @@ impl AppState {
         .map_err(|error| format!("Store activation completion failed: {error}"))?
     }
 
-    async fn set_edx_store_activated(
+    async fn prepare_store_recovery(
         &self,
-        store: Arc<epix_blob::store::Store>,
-    ) -> Result<RegisterTally, String> {
-        let previous_store = self.edx_store.read().await.clone();
+        previous_store: Option<&Arc<epix_blob::store::Store>>,
+    ) -> Result<Vec<(StoreXiteCandidate, bool)>, String> {
         // A removal receipt is bound to the Store whose Extern rows still
         // reference the retained roots. Settle it against the outgoing Store
         // before considering a different incoming Store. An empty replacement
         // cannot falsely prove another Store's cleanup complete.
-        if let Some(previous) = previous_store.as_ref() {
+        if let Some(previous) = previous_store {
             self.finish_store_xite_removals(previous.clone()).await?;
         }
         let recovery_candidates = self.store_xite_candidates().await?;
@@ -22107,7 +22923,7 @@ impl AppState {
             .iter()
             .map(|candidate| candidate.storage.root().to_path_buf())
             .collect::<Vec<_>>();
-        if let Some(previous) = previous_store.as_ref() {
+        if let Some(previous) = previous_store {
             let previous = previous.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let entries = previous
@@ -22140,17 +22956,15 @@ impl AppState {
             .is_empty();
             recovery_candidates_with_state.push((candidate, pending));
         }
-        // No xite path may mutate against either Store while activation is in
-        // progress. A store-wide error keeps mutation blocked until a later
-        // activation completes; a single xite that fails verification is
-        // quarantined (skipped with a warning) so it cannot take the rest of
-        // the node down with it.
-        self.store_mutation_blocked.store(true, Ordering::Release);
-        *self.edx_store.write().await = None;
-        self.clear_all_feed_caches().await;
-        let mut tally = RegisterTally::default();
+        Ok(recovery_candidates_with_state)
+    }
+
+    async fn recover_store_promotions(
+        &self,
+        candidates: Vec<(StoreXiteCandidate, bool)>,
+    ) -> Vec<PromotionRecoveryBatch> {
         let mut recovery_batches = Vec::new();
-        for (candidate, pending) in recovery_candidates_with_state {
+        for (candidate, pending) in candidates {
             if pending {
                 self.clear_verified_xite_generation(&candidate.canonical)
                     .await;
@@ -22224,6 +23038,51 @@ impl AppState {
                 recovery_batches.push(batch);
             }
         }
+        recovery_batches
+    }
+
+    async fn pending_store_removal_roots(
+        &self,
+        store: &epix_blob::store::Store,
+    ) -> Result<Vec<PathBuf>, String> {
+        // Retained removal roots are deliberately absent from the serving
+        // registry. Their authenticated Extern rows may still be the only
+        // backing for another owner. Preserve them through reconciliation;
+        // removal will release obsolete owners before copying survivors.
+        let mut removal_roots = Vec::new();
+        for (canonical, intent) in self.read_xite_removal_intents()? {
+            if !intent.store_cleanup_required
+                || !self.removal_intent_matches_store(&intent, store)
+                || self.has_any_alias(&canonical).await
+            {
+                continue;
+            }
+            let roots = self.validated_removal_roots(&canonical, &intent)?;
+            if self.removal_root_is_reused(&canonical, &roots).await {
+                return Err(format!("pending removal {canonical} shares a storage root with a served xite"));
+            }
+            removal_roots.extend(roots);
+        }
+        Ok(removal_roots)
+    }
+
+    async fn set_edx_store_activated(
+        &self,
+        store: Arc<epix_blob::store::Store>,
+    ) -> Result<RegisterTally, String> {
+        let previous_store = self.edx_store.read().await.clone();
+        let recovery = self.prepare_store_recovery(previous_store.as_ref()).await?;
+
+        // No xite path may mutate against either Store while activation is in
+        // progress. A store-wide error keeps mutation blocked until a later
+        // activation completes; a single xite that fails verification is
+        // quarantined (skipped with a warning) so it cannot take the rest of
+        // the node down with it.
+        self.store_mutation_blocked.store(true, Ordering::Release);
+        *self.edx_store.write().await = None;
+        self.clear_all_feed_caches().await;
+        let mut tally = RegisterTally::default();
+        let recovery_batches = self.recover_store_promotions(recovery).await;
         let candidates = self.store_xite_candidates().await?;
         // Derived feeds are process-local. Drain the currently exposed
         // cache's typed Store references, then clear any persisted feed owner
@@ -22246,11 +23105,14 @@ impl AppState {
         // The activation write guard waits for every in-flight manifest/tree
         // mutation and prevents new membership or filesystem changes until
         // the verified indexes and Store are exposed together.
-        let mut verified = Vec::with_capacity(active.len());
         let mut registrations = Vec::with_capacity(active.len());
         let mut authorized = std::collections::HashSet::new();
         let mut desired_manifest_ids = std::collections::HashSet::new();
         for candidate in &active {
+            // Workers wait behind the activation writer until the new indexes
+            // and Store are exposed together.
+            self.restore_retirements(&candidate.canonical, &candidate.storage)?;
+            self.protect_pending_externs(&candidate.canonical, &candidate.storage, &mut authorized);
             let index = match self
                 .verified_xite_index(
                     &candidate.accounting_key,
@@ -22302,30 +23164,12 @@ impl AppState {
                 Address::parse(candidate.canonical.clone())
                     .map_err(|error| error.to_string())?,
                 candidate.storage.clone(),
-                index.manifests.clone(),
+                index,
             ));
             tally.xites = tally.xites.saturating_add(1);
-            verified.push((candidate.canonical.clone(), index));
         }
-        // Retained removal roots are deliberately absent from the serving
-        // registry. Their authenticated Extern rows may still be the only
-        // backing for another owner. Preserve them through reconciliation;
-        // removal will release obsolete owners before copying survivors.
-        let mut removal_roots = Vec::new();
-        for (canonical, intent) in self.read_xite_removal_intents()? {
-            if !intent.store_cleanup_required
-                || !self.removal_intent_matches_store(&intent, &store)
-                || self.has_any_alias(&canonical).await
-            {
-                continue;
-            }
-            let roots = self.validated_removal_roots(&canonical, &intent)?;
-            if self.removal_root_is_reused(&canonical, &roots).await {
-                return Err(format!("pending removal {canonical} shares a storage root with a served xite"));
-            }
-            removal_roots.extend(roots);
-        }
-        let (registered, skipped) = Self::reconcile_and_register_verified_store(
+        let removal_roots = self.pending_store_removal_roots(&store).await?;
+        let (registered, skipped, verified) = Self::reconcile_and_register_verified_store(
             store.clone(),
             authorized,
             registrations,
@@ -22499,9 +23343,9 @@ impl AppState {
         peer: PeerAddr,
         address: &str,
         inner_path: &str,
-    ) -> Option<Result<Option<Vec<u8>>, String>> {
+    ) -> Option<Result<Option<Vec<u8>>, AttemptError<String>>> {
         let fetcher = self.edx_fetcher.read().await.clone()?;
-        Some(fetcher.fetch_signed(peer, address, inner_path).await)
+        Some(fetcher.fetch_signed_attempt(peer, address, inner_path).await)
     }
 
     /// Batch EDX signed-content fetch via the installed fetcher (dial `peers`
@@ -22549,6 +23393,25 @@ impl AppState {
     ) -> Option<Result<Option<Vec<u8>>, String>> {
         let fetcher = self.edx_fetcher.read().await.clone()?;
         Some(fetcher.fetch_range(address, inner_path, start, len).await)
+    }
+
+    pub(crate) async fn edx_fetch_exact_range(
+        &self,
+        address: &str,
+        inner_path: &str,
+        object: EdxObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        let fetcher = self.edx_fetcher.read().await.clone().ok_or("EDX unavailable")?;
+        fetcher.fetch_exact_range(address, inner_path, object, range).await
+    }
+
+    pub(crate) async fn edx_note_cached_range(
+        &self, address: &str, path: &str, object: EdxObjectRef, range: std::ops::Range<u64>,
+    ) {
+        if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+            fetcher.note_cached_range(address, path, object, range);
+        }
     }
 
     /// Live EDX transfer telemetry for one file (the player's stats panel).
@@ -22722,8 +23585,9 @@ impl AppState {
             id,
             authority,
             VerifiedDeclarationSection::File,
-            |content, governing| {
-            if Self::declared_object_id_at(content, governing, inner_path) != Some(id) {
+            |content, governing, storage| {
+            if Self::declared_object_id_at(content, governing, inner_path)
+                .or_else(|| file_tree::object_id(storage, content, governing, inner_path)) != Some(id) {
                 return Err(format!(
                     "stale EDX object {id} is no longer declared for {inner_path}"
                 ));
@@ -22746,7 +23610,7 @@ impl AppState {
         authority_id: epix_blob::ObjId,
         authority: Option<&EdxMaterializeAuthority>,
         section: VerifiedDeclarationSection,
-        recheck_declaration: impl Fn(&Value, &str) -> Result<(), String>,
+        recheck_declaration: impl Fn(&Value, &str, &XiteStorage) -> Result<(), String>,
     ) -> Result<(String, XiteStorage, MaterializePermit), String> {
         if let Some(what) = epix_content::verify::vcs_control_refusal(inner_path) {
             return Err(format!("refused {what}: {inner_path}"));
@@ -22796,7 +23660,7 @@ impl AppState {
                     &storage,
                     &declaration.authority_chain,
                 )?;
-                recheck_declaration(&snapshot_content, &declaration.governing)?;
+                recheck_declaration(&snapshot_content, &declaration.governing, &storage)?;
                 let xid_map = Self::resolve_rehome_xids(&snapshot).await;
                 Some((declaration, xid_map))
             } else {
@@ -22842,7 +23706,7 @@ impl AppState {
                         &current.authority_chain,
                         xid_map,
                     )?;
-                    recheck_declaration(&content, &current.governing)?;
+                    recheck_declaration(&content, &current.governing, &storage)?;
                 }
                 ManifestTransactionMode::FreshClone => {
                     if storage.exists(&authority.lease.governing) {
@@ -22874,7 +23738,7 @@ impl AppState {
             &storage,
             &declaration.authority_chain,
         )?;
-        recheck_declaration(&snapshot_content, &declaration.governing)?;
+        recheck_declaration(&snapshot_content, &declaration.governing, &storage)?;
         let xid_map = Self::resolve_rehome_xids(&snapshot).await;
         let activation = self.xite_activation_gate.clone().read_owned().await;
         let (current_storage, current_canonical) = {
@@ -22911,7 +23775,7 @@ impl AppState {
             &current.authority_chain,
             &xid_map,
         )?;
-        recheck_declaration(&content, &current.governing)?;
+        recheck_declaration(&content, &current.governing, &storage)?;
         Ok((
             canonical,
             storage,
@@ -22939,9 +23803,19 @@ impl AppState {
         if epix_blob::ObjId::of(bytes) != id {
             return Err(format!("EDX bytes for {address}/{inner_path} do not match {id}"));
         }
-        let (canonical, storage, manifest_permit) = self
+        let permit = self
             .edx_materialize_permit(address, inner_path, id, authority)
             .await?;
+        self.install_permitted_bytes(address, inner_path, bytes, permit).await
+    }
+
+    async fn install_permitted_bytes(
+        &self,
+        address: &str,
+        inner_path: &str,
+        bytes: &[u8],
+        (canonical, storage, manifest_permit): (String, XiteStorage, MaterializePermit),
+    ) -> Result<(), String> {
         let staged = manifest_permit.is_staged();
         let (destination, destination_inner) =
             manifest_permit.destination(&storage, inner_path);
@@ -22971,9 +23845,19 @@ impl AppState {
         id: epix_blob::ObjId,
         authority: Option<&EdxMaterializeAuthority>,
     ) -> Result<(), String> {
-        let (canonical, storage, mut manifest_permit) = self
+        let permit = self
             .edx_materialize_permit(address, inner_path, id, authority)
             .await?;
+        self.install_permitted_object(address, inner_path, id, permit).await
+    }
+
+    async fn install_permitted_object(
+        &self,
+        address: &str,
+        inner_path: &str,
+        id: epix_blob::ObjId,
+        (canonical, storage, mut manifest_permit): (String, XiteStorage, MaterializePermit),
+    ) -> Result<(), String> {
         let store = self.edx_store().await.ok_or("no EDX store")?;
         if let MaterializePermit::Staged { lease, staged_inner } = &mut manifest_permit {
             *staged_inner = lease.register_staged(
@@ -23037,7 +23921,7 @@ impl AppState {
                 descriptor_id,
                 authority,
                 VerifiedDeclarationSection::Shard,
-                |content, governing| {
+                |content, governing, _| {
                     let current =
                         Self::declared_shard_entry_at(content, governing, inner_path)
                             .ok_or_else(|| {
@@ -23135,10 +24019,10 @@ impl AppState {
     async fn reconcile_and_register_verified_store(
         store: Arc<epix_blob::store::Store>,
         authorized: std::collections::HashSet<(epix_blob::ObjId, PathBuf)>,
-        registrations: Vec<(Address, XiteStorage, Vec<VerifiedManifestUnit>)>,
+        registrations: Vec<(Address, XiteStorage, VerifiedXiteIndex)>,
         removal_roots: Vec<PathBuf>,
-    ) -> Result<(usize, usize), String> {
-        tokio::task::spawn_blocking(move || -> Result<(usize, usize), String> {
+    ) -> Result<(usize, usize, VerifiedStoreIndexes), String> {
+        tokio::task::spawn_blocking(move || {
             let entries = store.extern_entries().map_err(|error| error.to_string())?;
             for entry in entries {
                 store
@@ -23163,9 +24047,14 @@ impl AppState {
             let now = now_secs().max(0) as u64;
             let mut registered = 0usize;
             let mut skipped = 0usize;
-            for (address, storage, manifests) in registrations {
+            // Pass ownership of the verified indexes through this worker.
+            // Avoid a second deep copy of every signed declaration
+            // while the activation gate is held.
+            let mut verified = Vec::with_capacity(registrations.len());
+            for (address, storage, index) in registrations {
+                let canonical = address.to_string();
                 let xite = Xite::new(address, storage);
-                for manifest in manifests {
+                for manifest in &index.manifests {
                     // A single manifest that cannot register (a malformed
                     // declared path, an unregisterable entry) skips with a
                     // warning: its files stay on the xite tree and simply
@@ -23192,8 +24081,9 @@ impl AppState {
                         }
                     }
                 }
+                verified.push((canonical, index));
             }
-            Ok((registered, skipped))
+            Ok((registered, skipped, verified))
         })
         .await
         .map_err(|error| format!("Store reconciliation task failed: {error}"))?
@@ -23263,6 +24153,8 @@ impl AppState {
                 .map_err(|error| error.to_string())?;
             authorized.insert((declaration.id, path));
         }
+        self.restore_retirements(&candidate.canonical, &candidate.storage)?;
+        self.protect_pending_externs(&candidate.canonical, &candidate.storage, &mut authorized);
         let address = Address::parse(candidate.canonical.clone())
             .map_err(|error| error.to_string())?;
         let storage = candidate.storage.clone();
@@ -23339,7 +24231,7 @@ impl AppState {
 
     fn install_verified_store_indexes(
         &self,
-        indexes: Vec<(String, VerifiedXiteIndex)>,
+        indexes: VerifiedStoreIndexes,
     ) {
         let mut paths: HashMap<epix_blob::ObjId, Vec<ObjectDeclarationCandidate>> =
             HashMap::new();
@@ -23360,8 +24252,8 @@ impl AppState {
                 canonical.clone(),
                 index
                     .manifests
-                    .iter()
-                    .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
+                    .into_iter()
+                    .map(|manifest| (manifest.inner_path, manifest.content))
                     .collect(),
             );
             chains.insert(canonical, index.manifest_chains.into_iter().collect());
@@ -23399,10 +24291,10 @@ impl AppState {
             .verified_manifest_chains
             .write()
             .expect("verified_manifest_chains") = chains;
-        *self
-            .verified_manifest_contents
-            .write()
-            .expect("verified_manifest_contents") = contents;
+        let mut installed = self.verified_manifest_contents.write().expect("verified_manifest_contents");
+        *installed = contents;
+        self.remember_sharing_bundles(installed.values().flat_map(HashMap::values));
+        drop(installed);
         for canonical in changed {
             self.bump_verified_index_epoch(&canonical);
         }
@@ -23666,6 +24558,7 @@ impl AppState {
                     .collect(),
             );
         }
+        self.remember_sharing_bundles(manifests.iter().map(|manifest| &manifest.content));
         drop(map);
         self.bump_verified_index_epoch(canonical);
     }
@@ -23676,10 +24569,10 @@ impl AppState {
         canonical: &str,
         storage: &XiteStorage,
         governing: &str,
-        parent_path: &str,
-        parent_chain: &[String],
+        parent: (&str, &[String]),
         content: &Value,
     ) -> Result<Vec<ObjectDeclarationCandidate>, String> {
+        let (parent_path, parent_chain) = parent;
         if parent_path == "content.json" {
             if !parent_chain.is_empty() {
                 return Err("root parent carried a child authority chain".into());
@@ -23699,8 +24592,16 @@ impl AppState {
             content,
             &mut declarations,
         )?;
+        if content["file_tree"] == 1 {
+            self.with_verified_manifest(canonical, "content.json", |root| {
+                file_tree::append_local(&mut declarations, root, governing, content);
+            });
+        }
         if self.new_xid_slot(canonical, governing) {
             self.insert_xid_slot(canonical, governing, authority_chain, content, &declarations);
+            if content.get("bundles").is_some() {
+                self.remember_sharing_bundles(std::iter::once(content));
+            }
             return Ok(declarations);
         }
         let revoked = {
@@ -23729,6 +24630,7 @@ impl AppState {
             let canonical_contents = contents.entry(canonical.to_string()).or_default();
             canonical_contents.retain(|path, _| !revoked.contains(path));
             canonical_contents.insert(governing.to_string(), content.clone());
+            self.remember_sharing_bundles(std::iter::once(content));
         }
         if !revoked.is_empty() {
             // The dropped descendants were verified under the old `governing`;
@@ -23779,17 +24681,21 @@ impl AppState {
     /// registration. Already-admitted child writes retain their own signed
     /// manifest authority; this boundary check does not cancel those writes.
     pub async fn sync_user_content_for_registration(&self, address: &str, generation: u64) -> u64 {
+        self.pull_user_content(address, generation).await.bytes
+    }
+
+    async fn pull_user_content(&self, address: &str, generation: u64) -> user_content_sync::Pull {
         let hook = self.content_syncer.read().await.clone();
-        let Some(hook) = hook else { return 0 };
+        let Some(hook) = hook else { return Default::default() };
         let pass = match self.join_user_content_sync(address, generation).await {
-            user_content_sync::Pass::Finished(bytes) => return bytes,
+            user_content_sync::Pass::Finished(pull) => return pull,
             user_content_sync::Pass::Run(pass) => pass,
         };
         let caller = address;
         let address = pass.address.as_str();
         let (bytes, files) = hook.sync_user_content(address).await;
         if !self.xite_update_is_current(address, pass.generation).await {
-            return 0;
+            return Default::default();
         }
         if bytes > 0 {
             self.rebuild_xite_db(address).await;
@@ -23809,9 +24715,8 @@ impl AppState {
         // dir's content.json verifies, so records land mid-pull instead of
         // after it. Nothing left to do here; the periodic
         // [`Self::resync_merge_files`] sweep remains the safety net.
-        let _ = files;
-        pass.finish(bytes);
-        if self.xite_update_is_current(caller, generation).await { bytes } else { 0 }
+        let pull = pass.finish(user_content_sync::Pull { bytes, changed: bytes > 0 || !files.is_empty() });
+        if self.xite_update_is_current(caller, generation).await { pull } else { Default::default() }
     }
 
     /// Ingest ONE just-arrived file into the xite's database (and, when the
@@ -24596,6 +25501,7 @@ impl AppState {
         {
             return Err(format!("too many verified object declarations in {governing}"));
         }
+        let mut optional_bundles = std::collections::HashSet::new();
         for section in ["files", "files_optional"] {
             let Some(entries) = content.get(section).and_then(Value::as_object) else { continue };
             for (relative, entry) in entries {
@@ -24606,11 +25512,19 @@ impl AppState {
                 else {
                     continue;
                 };
+                if section == "files_optional" {
+                    if let Some(bundle) = entry.get("bundle").and_then(Value::as_str)
+                        .and_then(epix_blob::ObjId::from_hex)
+                    {
+                        optional_bundles.insert(bundle);
+                    }
+                }
                 let inner_path = format!("{directory}{relative}");
                 if storage.path(&inner_path).is_ok() {
                     declarations.push(ObjectDeclarationCandidate {
                         id,
                         kind: ObjectDeclarationKind::File,
+                        optional: section == "files_optional",
                         accounting_key: accounting_key.to_string(),
                         canonical: canonical.to_string(),
                         storage: storage.clone(),
@@ -24625,6 +25539,7 @@ impl AppState {
             declarations.push(ObjectDeclarationCandidate {
                 id: *id,
                 kind: ObjectDeclarationKind::Bundle,
+                optional: optional_bundles.contains(id),
                 accounting_key: accounting_key.to_string(),
                 canonical: canonical.to_string(),
                 storage: storage.clone(),
@@ -24646,6 +25561,7 @@ impl AppState {
                     declarations.push(ObjectDeclarationCandidate {
                         id: chunk.cipher_addr,
                         kind: ObjectDeclarationKind::Shard,
+                        optional: false,
                         accounting_key: accounting_key.to_string(),
                         canonical: canonical.to_string(),
                         storage: storage.clone(),
@@ -24660,14 +25576,7 @@ impl AppState {
     }
 
     fn stored_manifest_paths_bounded(storage: &XiteStorage) -> Result<Vec<String>, String> {
-        let mut manifests = storage
-            .list_files_checked(MAX_VERIFIED_WALK_ENTRIES_PER_XITE)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|inner_path| {
-                inner_path != "content.json" && inner_path.ends_with("/content.json")
-            })
-            .collect::<Vec<_>>();
+        let mut manifests = storage.list_child_manifests().map_err(|error| error.to_string())?;
         if manifests.len().saturating_add(1) > MAX_VERIFIED_MANIFESTS_PER_XITE {
             return Err(format!(
                 "stored manifest walk exceeds {} manifests",
@@ -24771,6 +25680,7 @@ impl AppState {
             &root,
             &mut declarations,
         )?;
+        let mut paged = Vec::new();
         while let Some(child) = walk.next_path().map(str::to_string) {
             let governing = xite
                 .next_stored_manifest_governing_path(&walk, &child)
@@ -24832,11 +25742,17 @@ impl AppState {
                 verified.content(),
                 &mut declarations,
             )?;
+            // Apply the ordinary remote manifest budgets to direct
+            // declarations only. Descendants require local verified pages.
+            let direct = declarations.len();
+            file_tree::append_local(&mut declarations, &root, &child, verified.content());
+            paged.extend(declarations.drain(direct..));
             manifests.push(VerifiedManifestUnit {
                 inner_path: verified.inner_path().to_string(),
                 content: verified.content().clone(),
             });
         }
+        declarations.extend(paged);
         declarations.sort_by(|left, right| {
             left.id
                 .0
@@ -25013,6 +25929,7 @@ impl AppState {
             .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
             .collect::<HashMap<_, _>>();
         let mut inputs = Self::collect_db_inputs(authority)?;
+        let full_snapshot = selected.is_none();
         if let Some(selected) = selected {
             inputs.retain(|path, _| path == selected);
         }
@@ -25027,7 +25944,7 @@ impl AppState {
                 return Err(format!("injected checked xID resolution failure for {name}"));
             }
         }
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, edit_devices) = Self::resolve_xid_names_checked(names).await?;
         let now = epix_core::now_ms();
         let staged_sources = inputs.keys().filter_map(|full| {
             Self::staged_db_input_source(staged, full).map(|source| (full.clone(), source))
@@ -25047,9 +25964,17 @@ impl AppState {
                 let source = DbInputSource { storage: read_storage, path: read_path, full: &full };
                 let value = match input {
                     AcceptedDbInput::Merged(declaration) => Self::merged_db_value(
-                        &canonical, &declaration, &contents, &xid_map, &source, now,
+                        &canonical, &declaration, &contents, &xid_map, &edit_devices, &source, now,
                     )?,
-                    AcceptedDbInput::Immutable(entry) => Self::immutable_db_value(&entry, &source)?,
+                    AcceptedDbInput::Immutable { entry, optional } => {
+                        // Optional files are fetched on demand. A cached copy may
+                        // belong to the previous manifest while the new root commits.
+                        let cached = optional && full_snapshot && staged_source.is_none();
+                        let Some(value) = Self::immutable_db_value(&entry, &source, cached)? else {
+                            continue;
+                        };
+                        value
+                    }
                 };
                 values.insert(full, value);
             }
@@ -25103,7 +26028,11 @@ impl AppState {
             for (relative, entry) in entries {
                 let full = format!("{directory}{relative}");
                 if full.ends_with(".json") && !manifest_paths.contains(full.as_str()) {
-                    inputs.insert(full, AcceptedDbInput::Immutable(entry.clone()));
+                    let input = AcceptedDbInput::Immutable {
+                        entry: entry.clone(),
+                        optional: section == "files_optional",
+                    };
+                    inputs.insert(full, input);
                 }
             }
         }
@@ -25185,6 +26114,7 @@ impl AppState {
         declaration: &VerifiedFileDeclaration,
         contents: &HashMap<String, Value>,
         xid_map: &epix_content::XidMap,
+        edit_devices: &epix_content::XidMap,
         source: &DbInputSource<'_>,
         now: i64,
     ) -> Result<Value, String> {
@@ -25202,10 +26132,20 @@ impl AppState {
         let empty = epix_content::make_container(Vec::new());
         let context = epix_content::RecordContext::of(canonical, full, contents.get("content.json"))
             .with_user_manifest(exact_contents.get(&declaration.governing));
-        Ok(epix_content::merge_orset(&empty, &raw, &signers, now, &context))
+        let verified = epix_content::merge_orset(&empty, &raw, &signers, now, &context);
+        Ok(xid_edits::project(verified, &context, edit_devices, || {
+            xid_edit_rules::resolve(
+                canonical, full, &declaration.governing, exact_contents.get(&declaration.governing)?,
+                &exact_contents, xid_map,
+            )
+        }))
     }
 
-    fn immutable_db_value(entry: &Value, source: &DbInputSource<'_>) -> Result<Value, String> {
+    fn immutable_db_value(
+        entry: &Value,
+        source: &DbInputSource<'_>,
+        cached_optional: bool,
+    ) -> Result<Option<Value>, String> {
         let full = source.full;
         let expected_size = entry
             .get("size")
@@ -25220,9 +26160,6 @@ impl AppState {
             .map_err(|error| {
                 format!("could not read verified database input {full}: {error}")
             })?;
-        if bytes.len() as i64 != expected_size {
-            return Err(format!("database input size mismatch: {full}"));
-        }
         let expected_sha = entry.get("sha512").and_then(Value::as_str);
         let expected_b3 = entry
             .get("b3")
@@ -25231,12 +26168,23 @@ impl AppState {
         if expected_sha.is_none() && expected_b3.is_none() {
             return Err(format!("database input has no verified digest: {full}"));
         }
-        if expected_sha.is_some_and(|expected| XiteStorage::hash_bytes(&bytes) != expected)
+        let mismatch = if bytes.len() as i64 != expected_size {
+            Some("size")
+        } else if expected_sha.is_some_and(|expected| XiteStorage::hash_bytes(&bytes) != expected)
             || expected_b3.is_some_and(|expected| epix_blob::ObjId::of(&bytes) != expected)
         {
-            return Err(format!("database input digest mismatch: {full}"));
+            Some("digest")
+        } else {
+            None
+        };
+        if let Some(reason) = mismatch {
+            if cached_optional {
+                return Ok(None);
+            }
+            return Err(format!("database input {reason} mismatch: {full}"));
         }
         serde_json::from_slice::<Value>(&bytes)
+            .map(Some)
             .map_err(|error| format!("database input is not JSON ({full}): {error}"))
     }
 
@@ -25433,6 +26381,13 @@ impl AppState {
                     .and_then(|files| files.get(relative))
                     .map(|entry| (entry, false)),
             };
+            let indirect;
+            let entry = if entry.is_none() && matches!(section, VerifiedDeclarationSection::File) {
+                indirect = self.tree_entry(canonical, &contents["content.json"], governing, content, relative);
+                indirect.as_ref().map(|row| (row, true))
+            } else {
+                entry
+            };
             if let Some((entry, optional)) = entry {
                 return Some(VerifiedFileDeclaration {
                     governing: governing.clone(),
@@ -25452,6 +26407,15 @@ impl AppState {
         canonical: &str,
         inner_path: &str,
     ) -> Option<Value> {
+        self.with_verified_manifest(canonical, inner_path, Value::clone)
+    }
+
+    fn with_verified_manifest<T>(
+        &self,
+        canonical: &str,
+        inner_path: &str,
+        select: impl FnOnce(&Value) -> T,
+    ) -> Option<T> {
         let chains = self
             .verified_manifest_chains
             .read()
@@ -25472,7 +26436,7 @@ impl AppState {
         if chain.iter().any(|path| !contents.contains_key(path)) {
             return None;
         }
-        contents.get(inner_path).cloned()
+        contents.get(inner_path).map(select)
     }
 
     fn verified_authority_contents(
@@ -25578,9 +26542,11 @@ impl AppState {
         Ok((signers, max_size))
     }
 
+    // Keep historical signature verification and current device permissions
+    // separate without looking up each name twice.
     async fn resolve_xid_names_checked(
         mut names: Vec<String>,
-    ) -> Result<epix_content::XidMap, String> {
+    ) -> Result<(epix_content::XidMap, epix_content::XidMap), String> {
         use futures_util::StreamExt as _;
         names.sort();
         names.dedup();
@@ -25611,9 +26577,13 @@ impl AppState {
                 .collect()
                 .await;
         let mut xid_map = epix_content::XidMap::new();
+        let mut edit_devices = epix_content::XidMap::new();
         for (name, outcome) in resolved {
             match outcome {
-                Ok((identities, _from_cache)) => {
+                Ok((identities, from_cache)) => {
+                    if let Some(current) = xid_edits::current_devices(&identities, from_cache) {
+                        edit_devices.insert(name.clone(), current);
+                    }
                     let mut identities = chain_xid_identities(identities);
                     identities.sort_by(|a, b| a.address.cmp(&b.address));
                     identities.dedup_by(|a, b| a.address == b.address);
@@ -25626,7 +26596,7 @@ impl AppState {
                 Err(error) => return Err(format!("resolve {name}: {error}")),
             }
         }
-        Ok(xid_map)
+        Ok((xid_map, edit_devices))
     }
 
     fn merge_authority_xid_names(
@@ -25711,7 +26681,7 @@ impl AppState {
             .ok_or_else(|| format!("verified authority disappeared for {inner_path}"))?;
         let names = Self::merge_authority_xid_names(&declaration, &accepted_contents)?;
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, edit_devices) = Self::resolve_xid_names_checked(names).await?;
         let (signers, max_size) = Self::merge_authority_rules(
             &canonical,
             &declaration,
@@ -25726,6 +26696,7 @@ impl AppState {
             accepted_contents,
             declaration: declaration.entry,
             xid_map,
+            edit_devices,
             signers,
             max_size,
         })
@@ -25765,7 +26736,7 @@ impl AppState {
             .ok_or_else(|| format!("verified authority disappeared for {governing}"))?;
         let names = Self::authority_chain_xid_names(&authority_chain, &accepted_contents)?;
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, _) = Self::resolve_xid_names_checked(names).await?;
         Ok(VerifiedSignedManifestAuthority {
             canonical,
             storage,
@@ -25901,7 +26872,7 @@ impl AppState {
             names.extend(epix_content::verify::chain_cert_xid_name(parent, child_content));
         }
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, _) = Self::resolve_xid_names_checked(names).await?;
         Ok(VerifiedChildAuthority {
             canonical,
             storage,
@@ -26095,7 +27066,9 @@ impl AppState {
             &parent,
             &candidate.governing,
             &candidate.inner_path,
-        ) != Some(candidate.id)
+        ).or_else(|| file_tree::object_id(
+            &candidate.storage, &parent, &candidate.governing, &candidate.inner_path,
+        )) != Some(candidate.id)
         {
             return Err("candidate no longer declares the object".into());
         }
@@ -26275,7 +27248,9 @@ impl AppState {
             &content,
             &candidate.governing,
             &candidate.inner_path,
-        ) != Some(candidate.id)
+        ).or_else(|| file_tree::object_id(
+            &candidate.storage, &content, &candidate.governing, &candidate.inner_path,
+        )) != Some(candidate.id)
         {
             return Err("candidate no longer declares the object".into());
         }
@@ -26996,70 +27971,13 @@ impl AppState {
         }
         storage.path(&lease.governing).map_err(|error| error.to_string())?;
         let stage_storage = XiteStorage::new(lease.stage_root.clone());
-        let destination_prefix = lease
-            .governing
-            .strip_suffix("content.json")
-            .ok_or_else(|| format!("unsafe governing manifest: {}", lease.governing))?;
-        let mut candidate_lower = std::collections::HashMap::new();
-        let mut candidate_upper = std::collections::HashMap::new();
-        // files_shard destinations count too: a sharded file leaves `files`
-        // entirely, and an archive directive must not delete a path the new
-        // candidate still declares as a shard.
-        for section in ["files", "files_optional", "files_merged", "includes", "files_shard"] {
-            for relative in lease
-                .content
-                .get(section)
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|entries| entries.keys())
-            {
-                let full = format!("{destination_prefix}{relative}");
-                let (lower, upper) = epix_content::verify::portable_path_case_keys(&full);
-                let previous = candidate_lower
-                    .get(&lower)
-                    .or_else(|| candidate_upper.get(&upper));
-                if let Some(previous) = previous {
-                    return Err(format!(
-                        "case-insensitive candidate destination collision: {previous} and {full}"
-                    ));
-                }
-                candidate_lower.insert(lower, full.clone());
-                candidate_upper.insert(upper, full);
-            }
-        }
+        let mut paths = PromotionPaths::new(lease)?;
         let mut staged = lease.staged_files();
         staged.sort_by(|left, right| left.inner_path.cmp(&right.inner_path));
-        let mut claimed_lower = std::collections::HashMap::new();
-        let mut claimed_upper = std::collections::HashMap::new();
         let mut files = Vec::with_capacity(staged.len());
         for entry in staged {
             Self::verify_staged_materialization(transaction, &entry)?;
-            let (lower, upper) =
-                epix_content::verify::portable_path_case_keys(&entry.inner_path);
-            let (governing_lower, governing_upper) =
-                epix_content::verify::portable_path_case_keys(&lease.governing);
-            if lower == governing_lower || upper == governing_upper {
-                return Err(format!("staged path aliases governing manifest: {}", entry.inner_path));
-            }
-            if let Some(candidate) = candidate_lower.get(&lower).or_else(|| candidate_upper.get(&upper)) {
-                if candidate != &entry.inner_path {
-                    return Err(format!(
-                        "staged path case-aliases candidate destination: {} and {candidate}",
-                        entry.inner_path
-                    ));
-                }
-            }
-            let previous = claimed_lower
-                .get(&lower)
-                .or_else(|| claimed_upper.get(&upper));
-            if let Some(previous) = previous {
-                return Err(format!(
-                    "case-insensitive staged path collision: {previous} and {}",
-                    entry.inner_path
-                ));
-            }
-            claimed_lower.insert(lower, entry.inner_path.clone());
-            claimed_upper.insert(upper, entry.inner_path.clone());
+            paths.claim_staged(&entry.inner_path)?;
             let final_path = storage.path(&entry.inner_path).map_err(|error| error.to_string())?;
             if !final_path.starts_with(storage.root()) {
                 return Err(format!("promotion path escaped storage: {}", entry.inner_path));
@@ -27115,39 +28033,9 @@ impl AppState {
 
         let mut archives = Vec::with_capacity(archive_targets.len());
         for inner_path in archive_targets {
-            let (lower, upper) = epix_content::verify::portable_path_case_keys(inner_path);
-            let (governing_lower, governing_upper) =
-                epix_content::verify::portable_path_case_keys(&lease.governing);
-            if lower == governing_lower || upper == governing_upper {
-                return Err(format!("archive target aliases governing manifest: {inner_path}"));
-            }
-            if let Some(candidate) = candidate_lower
-                .get(&lower)
-                .or_else(|| candidate_upper.get(&upper))
-            {
-                if candidate != inner_path {
-                    return Err(format!(
-                        "archive target case-aliases candidate destination: {inner_path} and {candidate}"
-                    ));
-                }
-                // The new signed unit still declares this exact xite-relative
-                // path. Its candidate bytes win over an archive directive for
-                // the replaced child rather than being renamed twice.
+            if !paths.claim_archive(inner_path)? {
                 continue;
             }
-            if let Some(previous) = claimed_lower
-                .get(&lower)
-                .or_else(|| claimed_upper.get(&upper))
-            {
-                if previous == inner_path {
-                    continue;
-                }
-                return Err(format!(
-                    "case-insensitive promotion path collision: {previous} and {inner_path}"
-                ));
-            }
-            claimed_lower.insert(lower, inner_path.clone());
-            claimed_upper.insert(upper, inner_path.clone());
             let final_path = storage.path(inner_path).map_err(|error| error.to_string())?;
             let backup_inner = format!("backups/archived/{inner_path}");
             let backup_path = stage_storage.path(&backup_inner).map_err(|error| error.to_string())?;
@@ -27503,6 +28391,7 @@ impl AppState {
             changed
         };
         if changed {
+            self.live_view_opened.notify_one();
             self.persist_xites().await;
         }
         changed
@@ -27612,6 +28501,87 @@ impl AppState {
         Ok(())
     }
 
+    fn check_root_draft(bytes: &[u8], canonical: &str) -> Result<Option<Value>, String> {
+        let draft = serde_json::from_slice::<Value>(bytes).ok();
+        if let Some(root) = &draft {
+            Xite::require_single_signer(root)?;
+            if root.get("address").and_then(Value::as_str).is_some_and(|value| value != canonical) {
+                return Err(format!("content.json must keep the address {canonical}"));
+            }
+        }
+        Ok(draft)
+    }
+
+    fn write_with_publish_snapshot(
+        storage: &XiteStorage,
+        inner_path: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        // Keep the previous version as `<file>-old` (EpixNet's actionFileWrite):
+        // the next publish diffs old vs new so peers patch their copies instead
+        // of fetching the file back - which they often can't, when the
+        // publisher is unreachable from outside (NAT, port taken).
+        let snapshot =
+            Self::has_publish_snapshot(inner_path).then(|| format!("{inner_path}-old"));
+        let snapshot_taken = snapshot.as_ref().is_some_and(|old_path| {
+            storage.exists(inner_path)
+                && !storage.exists(old_path)
+                && storage
+                    .read(inner_path)
+                    .is_ok_and(|old| storage.write(old_path, &old).is_ok())
+        });
+        let result = if inner_path == "content.json" {
+            storage.write_atomic_durable(inner_path, bytes)
+        } else {
+            storage.write_atomic(inner_path, bytes)
+        }
+        .map_err(|e| e.to_string());
+        // The snapshot is the version peers were last sent. A write that
+        // failed, or one that put exactly that version back (a page
+        // rolling back a write the node refused to sign), leaves nothing
+        // to diff: drop it instead of leaving `<file>-old` behind.
+        if let Some(old_path) = &snapshot {
+            let back_to_snapshot =
+                result.is_ok() && storage.read(old_path).is_ok_and(|old| old == bytes);
+            if back_to_snapshot || (result.is_err() && snapshot_taken) {
+                let _ = storage.delete(old_path);
+            }
+        }
+        result
+    }
+
+    async fn adopt_written_root(
+        &self,
+        address: &str,
+        canonical: &str,
+        storage: &XiteStorage,
+        bytes: &[u8],
+        content: Value,
+    ) -> Result<(), String> {
+        // Store settlement can yield after the draft write. A signer
+        // may commit a newer root during that interval. Reacquire the
+        // root authorities and adopt this draft only if its exact
+        // bytes are still authoritative on disk.
+        let _manifest = self
+            .acquire_manifest_mutex(canonical, "content.json")
+            .await?;
+        let _tree = self.tree_mutation_lock(canonical).lock_owned().await;
+        let current = storage
+            .read("content.json")
+            .map_err(|error| format!("could not recheck written content.json: {error}"))?;
+        let effects = if current == bytes {
+            self.update_content_core(address, Some(content)).await
+        } else {
+            None
+        };
+        drop(_tree);
+        drop(_manifest);
+        if let Some(effects) = effects {
+            self.finish_content_update(address, effects).await;
+        }
+        Ok(())
+    }
+
     async fn write_file_owned(
         &self,
         address: &str,
@@ -27626,6 +28596,13 @@ impl AppState {
             self.require_identity_for(address, identity_xite, inner_path)
                 .await?;
         }
+        // Resolve before taking the write locks, then recheck under them.
+        // A removed declaration must never turn an edit into a replacement.
+        let linked = if xid_edits::has_edit(inner_path, bytes) {
+            Some(self.verified_merge_authority(address, inner_path).await?)
+        } else {
+            None
+        };
         let _activation = self.activation_read_fresh().await;
         let (storage, canonical) = {
             let xites = self.xites.read().await;
@@ -27635,20 +28612,12 @@ impl AppState {
                 canonical_address(xite.content.as_ref(), address),
             )
         };
-        // A root draft is adopted as the managed manifest below, and its
-        // `address` is what permission grants, the registry and the verified
-        // index are keyed by. A draft naming another xite would make this one
-        // inherit that xite's later grants, so it must keep its own address.
-        if inner_path == "content.json" {
-            let draft = serde_json::from_slice::<Value>(bytes).ok();
-            if let Some(root) = draft.as_ref() {
-                Xite::require_single_signer(root)?;
-            }
-            let claimed = draft.as_ref().and_then(|root| root.get("address")).and_then(Value::as_str);
-            if claimed.is_some_and(|claimed| claimed != canonical) {
-                return Err(format!("content.json must keep the address {canonical}"));
-            }
-        }
+        // Grants and the verified index are keyed by the root address.
+        let root_draft = if inner_path == "content.json" {
+            Self::check_root_draft(bytes, &canonical)?
+        } else {
+            None
+        };
         let governing = self.content_inner_path(address, inner_path).await;
         let manifest_guard = self.acquire_manifest_mutex(&canonical, &governing).await?;
         let tree = self.tree_mutation_lock(&canonical).lock_owned().await;
@@ -27666,16 +28635,24 @@ impl AppState {
             })
             .transpose()?;
         if let Some(draft) = &incoming {
+            if linked.is_none() && xid_edits::contains_edit(draft) {
+                return Err("Linked edits require a certified xID collection".into());
+            }
             let context = self.record_context(&canonical, inner_path).await;
             epix_content::record::hybrid::check_local_draft(draft, &context, epix_core::now_ms())?;
         }
-        let mutation = self.prepare_local_store_mutation(
-            self.edx_store().await,
-            &canonical,
-            &storage,
-            &governing,
-            inner_path,
-        )?;
+        if let Some(authority) = &linked {
+            if authority.canonical != canonical || authority.storage.root() != storage.root()
+                || authority.governing != governing || !merge_file
+            {
+                return Err("The merge file changed before saving the edit".into());
+            }
+            self.verify_merge_authority_locked(authority, inner_path)?;
+        }
+        let store = self.edx_store().await;
+        let prepare = || self.prepare_local_store_mutation(
+            store, &canonical, &storage, &governing, inner_path,
+        );
         // A declared merge file (posts.json) is a signed CRDT: UNION the write
         // with what is already on disk instead of replacing it, so a blank or
         // partial write from a stale page view can never wipe the on-disk set.
@@ -27684,13 +28661,18 @@ impl AppState {
         // pre-edit snapshot until a peer accepts the publish. The publisher
         // derives a compact record delta from it, so the new post can ride in
         // the update push without sending the whole ever-growing merge file.
-        let mut written_root = None;
+        let mutation;
         let result = if let Some(incoming) = incoming {
             let merge_lock = self.merge_path_lock(&canonical, inner_path);
             let _guard = merge_lock.lock().await;
             let (existing_bytes, existing) =
                 Self::read_existing_merge_file(&storage, inner_path)?;
             self.check_user_collection_write(&canonical, &governing, inner_path, existing_bytes.is_some())?;
+            if let Some(authority) = &linked {
+                let signer = self.user.read().await.auth_address(identity_xite.unwrap_or(address))?;
+                xid_edits::check_write(authority, inner_path, &signer, &existing, &incoming)?;
+            }
+            mutation = prepare()?;
             let old_path = format!("{inner_path}-old");
             if !storage.exists(&old_path) {
                 let snapshot = existing_bytes.unwrap_or_else(|| {
@@ -27706,40 +28688,8 @@ impl AppState {
                     Self::write_durable_merge_file(&storage, inner_path, &out)
                 })
         } else {
-            // Keep the previous version as `<file>-old` (EpixNet's actionFileWrite):
-            // the next publish diffs old vs new so peers patch their copies instead
-            // of fetching the file back - which they often can't, when the
-            // publisher is unreachable from outside (NAT, port taken).
-            let snapshot =
-                Self::has_publish_snapshot(inner_path).then(|| format!("{inner_path}-old"));
-            let snapshot_taken = snapshot.as_ref().is_some_and(|old_path| {
-                storage.exists(inner_path)
-                    && !storage.exists(old_path)
-                    && storage
-                        .read(inner_path)
-                        .is_ok_and(|old| storage.write(old_path, &old).is_ok())
-            });
-            let result = if inner_path == "content.json" {
-                storage.write_atomic_durable(inner_path, bytes)
-            } else {
-                storage.write_atomic(inner_path, bytes)
-            }
-            .map_err(|e| e.to_string());
-            if result.is_ok() && inner_path == "content.json" {
-                written_root = serde_json::from_slice::<Value>(bytes).ok();
-            }
-            // The snapshot is the version peers were last sent. A write that
-            // failed, or one that put exactly that version back (a page
-            // rolling back a write the node refused to sign), leaves nothing
-            // to diff: drop it instead of leaving `<file>-old` behind.
-            if let Some(old_path) = &snapshot {
-                let back_to_snapshot =
-                    result.is_ok() && storage.read(old_path).is_ok_and(|old| old == bytes);
-                if back_to_snapshot || (result.is_err() && snapshot_taken) {
-                    let _ = storage.delete(old_path);
-                }
-            }
-            result
+            mutation = prepare()?;
+            Self::write_with_publish_snapshot(&storage, inner_path, bytes)
         };
         if result.is_ok() {
             if merge_file {
@@ -27760,32 +28710,13 @@ impl AppState {
                 StoreActivationGuard::Read(_activation),
             )
             .await?;
-        if result.is_ok() {
-            if let Some(content) = written_root {
-                // Store settlement can yield after the draft write. A signer
-                // may commit a newer root during that interval. Reacquire the
-                // root authorities and adopt this draft only if its exact
-                // bytes are still authoritative on disk.
-                let _manifest = self
-                    .acquire_manifest_mutex(&canonical, "content.json")
-                    .await?;
-                let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
-                let current = storage
-                    .read("content.json")
-                    .map_err(|error| format!("could not recheck written content.json: {error}"))?;
-                let effects = if current == bytes {
-                    self.update_content_core(address, Some(content)).await
-                } else {
-                    None
-                };
-                drop(_tree);
-                drop(_manifest);
-                if let Some(effects) = effects {
-                    self.finish_content_update(address, effects).await;
-                }
+        result?;
+        if !merge_file {
+            if let Some(content) = root_draft {
+                self.adopt_written_root(address, &canonical, &storage, bytes, content).await?;
             }
         }
-        result
+        Ok(())
     }
 
     /// Delete a file from a xite's storage (`fileDelete`). If the file is an
@@ -27811,6 +28742,19 @@ impl AppState {
         inner_path: &str,
         origin: Option<u64>,
         identity_xite: &str,
+    ) -> Result<(), String> {
+        self.delete_optional_or_file(address, inner_path, origin, identity_xite, false).await
+    }
+
+    // When reconciling a deletion in a file manager, remove only the
+    // optional declaration. Never unlink a file recreated during review.
+    pub(crate) async fn delete_optional_or_file(
+        &self,
+        address: &str,
+        inner_path: &str,
+        origin: Option<u64>,
+        identity_xite: &str,
+        only_if_missing: bool,
     ) -> Result<(), String> {
         // Every check below and the delete itself use this one spelling.
         let inner_path = crate::page_path::canonical(inner_path)?;
@@ -27862,23 +28806,13 @@ impl AppState {
                 && declaration.relative_path == relative_path
                 && declaration.optional
         });
-        let local_optional = if verified_optional {
-            false
-        } else {
-            match storage.read(&governing) {
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|error| format!("Could not parse {governing}: {error}"))?
-                    .get("files_optional")
-                    .and_then(|files| files.get(&relative_path))
-                    .is_some(),
-                Err(epix_core::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    return Err(format!("Could not read {governing}: {error}"));
-                }
-            }
-        };
-        let is_optional = verified_optional || local_optional;
+        let draft = self.deletion_draft(
+            &storage, &canonical, &governing, &relative_path, verified_optional,
+        )?;
+        let is_optional = draft.is_some();
+        if only_if_missing && (!is_optional || storage.exists(inner_path)) {
+            return Err("Expected a missing optional file. Review the directory again.".into());
+        }
         self.check_local_root_edit(address, &storage, inner_path, None).await?;
         if governing == "content.json" && is_optional {
             if let Some(root) = self.content(address).await {
@@ -27893,25 +28827,13 @@ impl AppState {
             inner_path,
         )?;
         let result = (|| -> Result<(), String> {
-            if is_optional {
-                let bytes = storage
-                    .read(&governing)
-                    .map_err(|error| format!("Could not read {governing}: {error}"))?;
-                let mut json = serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|error| format!("Could not parse {governing}: {error}"))?;
-                let map = json
-                    .get_mut("files_optional")
-                    .and_then(Value::as_object_mut)
-                    .ok_or_else(|| format!("{governing} lost its optional declaration"))?;
-                if map.remove(&relative_path).is_none() {
-                    return Err(format!(
-                        "{governing} no longer declares optional file {relative_path}"
-                    ));
-                }
-                let out = epix_content::dumps_content(&json);
+            if let Some(out) = draft {
                 storage
                     .write_atomic_durable(&governing, out.as_bytes())
                     .map_err(|error| format!("Could not update {governing}: {error}"))?;
+            }
+            if only_if_missing {
+                return Ok(());
             }
             if storage.exists(inner_path) {
                 storage
@@ -28448,9 +29370,9 @@ impl AppState {
         stage: &ChildMergeStage<'_>,
         full: &str,
         signers: &[String],
-    ) -> Option<Vec<u8>> {
+    ) -> (Option<Vec<u8>>, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
         if self.transport.read().await.is_none() {
-            return None;
+            return (None, Vec::new());
         }
         let mut peers = Vec::new();
         if let Some(peer) = stage.sender {
@@ -28462,22 +29384,10 @@ impl AppState {
             }
         }
         let (fetched, served, outcomes) = self
-            .union_merge_copies(
-                stage.canonical,
-                full,
-                signers,
-                &peers,
-                1,
-                epix_content::make_container(Vec::new()),
-            )
+            .union_merge_copies(stage.canonical, full, signers, &peers, 1, None)
             .await;
-        if !outcomes.is_empty() {
-            self.apply_peer_outcomes(stage.address, outcomes).await;
-        }
-        if served == 0 {
-            return None;
-        }
-        serde_json::to_vec(&fetched).ok()
+        let bytes = if served == 0 { None } else { serde_json::to_vec(&fetched).ok() };
+        (bytes, outcomes)
     }
 
     async fn take_staged_merge_candidate(
@@ -28501,9 +29411,9 @@ impl AppState {
                 return Ok(Some(bytes));
             }
         }
-        Ok(self
-            .fetch_staged_merge_fallback(stage, full, signers)
-            .await)
+        let (bytes, outcomes) = self.fetch_staged_merge_fallback(stage, full, signers).await;
+        self.apply_peer_outcomes(stage.address, outcomes).await;
+        Ok(bytes)
     }
 
     /// Resolve all merge work named by a newly verified child while keeping it
@@ -28518,28 +29428,54 @@ impl AppState {
         stage: ChildMergeStage<'_>,
         payload: &mut UpdatePayload,
     ) -> Result<(), String> {
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+
         let merge_paths = epix_content::declared_merge_files(stage.content);
         payload.validate_against_declared(&merge_paths)?;
 
         let require_delivery = payload.require_merge_delivery;
+        // A local manifest pull has no inline records or live sender. Fetch
+        // two independent files (e.g. comments and topics) over the same
+        // session, retaining declaration order for accounting and staging.
+        let local_pull = payload.defer_required_fetch
+            && !require_delivery
+            && payload.merge_deltas.is_empty()
+            && payload.merge_objects.is_empty()
+            && stage.sender.is_none()
+            && stage.source.is_none();
+        let stage = &stage;
+        let mut paths = merge_paths.into_iter();
+        let mut reads = FuturesOrdered::new();
         let mut staged_deltas = HashMap::new();
-        for rel in merge_paths {
-            let explicit = payload.merge_deltas.contains_key(&rel)
-                || payload.merge_objects.contains_key(&rel);
-            if require_delivery && !explicit {
-                continue;
-            }
-            let full = Self::child_merge_full_path(stage.inner_path, &rel);
+        loop {
+            let (rel, full, candidate) = if local_pull {
+                while reads.len() < 2 {
+                    let Some(rel) = paths.next() else { break };
+                    reads.push_back(async move {
+                        let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                        let (bytes, outcomes) = self
+                            .fetch_staged_merge_fallback(stage, &full, stage.signers)
+                            .await;
+                        (rel, full, bytes, outcomes)
+                    });
+                }
+                let Some((rel, full, bytes, outcomes)) = reads.next().await else { break };
+                self.apply_peer_outcomes(stage.address, outcomes).await;
+                (rel, full, bytes)
+            } else {
+                let Some(rel) = paths.next() else { break };
+                let explicit = payload.merge_deltas.contains_key(&rel)
+                    || payload.merge_objects.contains_key(&rel);
+                if require_delivery && !explicit {
+                    continue;
+                }
+                let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                let candidate = self
+                    .take_staged_merge_candidate(stage, payload, &rel, &full, stage.signers)
+                    .await?;
+                (rel, full, candidate)
+            };
             let max_size = stage.merge_limits.get(&rel).copied().flatten();
-            let candidate = self
-                .take_staged_merge_candidate(
-                    &stage,
-                    payload,
-                    &rel,
-                    &full,
-                    stage.signers,
-                )
-                .await?;
             let verified = match candidate {
                 Some(bytes) => {
                     self
@@ -28620,27 +29556,19 @@ impl AppState {
                 commit.signers,
                 epix_core::now_ms(), &context,
             );
-            let existing_signatures: std::collections::HashSet<String> =
-                epix_content::records_of(&verified_existing)
-                    .into_iter()
-                    .filter_map(|record| {
-                        record.get("sign").and_then(Value::as_str).map(str::to_string)
-                    })
-                    .collect();
-            let novel = epix_content::records_of(&verified)
-                .into_iter()
-                .filter(|record| {
-                    record
-                        .get("sign")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sign| !existing_signatures.contains(sign))
-                })
-                .collect::<Vec<_>>();
             let merged = epix_content::merge_orset(
                 &verified_existing,
                 &verified,
                 commit.signers,
                 epix_core::now_ms(), &context,
+            );
+            let novel = xid_delta::additions(
+                &verified_existing, &merged, &context, || {
+                    xid_edit_rules::resolve(
+                        commit.canonical, &full, commit.inner_path, commit.content,
+                        commit.verified_contents, commit.xid_map,
+                    ).is_some()
+                },
             );
             let out = Self::encode_merge_with_limit(&full, &merged, max_size)?;
             if merged != existing {
@@ -28667,20 +29595,6 @@ impl AppState {
         Ok(())
     }
 
-    /// The fetch half of [`Self::fetch_and_merge_records`]: dial `peers` in
-    /// order, union each served copy into `merged`, and stop once `union_from`
-    /// copies landed or candidates ran out. Per-peer outcomes are returned so
-    /// the caller can feed the registry: a peer that can't be dialed backs off
-    /// (stops wasting a slot every pass), one that serves the file is rewarded
-    /// and rises in selection. Without this the merge fetch was outcome-blind,
-    /// so dead peers kept their slots and a good seed never gained the
-    /// reputation to be picked. `EPIX_MERGE_TRACE=1` logs every answer.
-    /// Parse and verify one serialized merge container against `signers`;
-    /// the returned container holds only authorized records. Err when nothing
-    /// verifies AND the container is not the canonical empty form (the valid
-    /// "nothing here yet" answer). THE single definition of the signed-CRDT
-    /// envelope rule: staging, inline apply, and the anti-entropy copies all
-    /// pass through here.
     /// The record context of merge file `inner_path` of hub `canonical`:
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
@@ -28700,6 +29614,8 @@ impl AppState {
         epix_content::RecordContext::of(canonical, inner_path, root)
     }
 
+    /// Keep only authorized records. A canonical empty container also
+    /// counts as a valid answer for staging, inline apply and merge sweeps.
     fn verify_merge_copy(
         bytes: &[u8],
         signers: &[String],
@@ -28727,15 +29643,44 @@ impl AppState {
         }
     }
 
+    /// The next peer to ask for one merge file. A live update asks its
+    /// candidates in order. A sweep leaves out the peers it gave up on, and
+    /// asks nobody once its time is spent. `passed_over` reports a stalled
+    /// peer that was left out: it could still have had this file.
+    fn next_merge_candidate<'p>(
+        candidates: &mut std::iter::Enumerate<std::slice::Iter<'p, PeerAddr>>,
+        sweep: Option<&MergeSweep>,
+        passed_over: &mut bool,
+    ) -> Option<(usize, &'p PeerAddr)> {
+        let Some(sweep) = sweep else { return candidates.next() };
+        let next = candidates.find(|(_, peer)| {
+            *passed_over |= sweep.stalled(peer);
+            !sweep.gave_up_on(peer)
+        })?;
+        if sweep.spent() {
+            sweep.mark_cut();
+            return None;
+        }
+        Some(next)
+    }
+
     async fn fetch_one_merge_copy(
         &self,
         peer: &PeerAddr,
         canonical: &str,
         inner_path: &str,
         signers: &[String],
-    ) -> (epix_worker::PeerOutcome, String, Option<Value>) {
+    ) -> Option<(epix_worker::PeerOutcome, String, Option<Value>)> {
         let context = self.record_context(canonical, inner_path).await;
-        match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
+        let network = self.dial_network();
+        let fetched = self.edx_fetch_signed(peer.clone(), canonical, inner_path).await;
+        if matches!(fetched, Some(Err(AttemptError::Failed(_)))) {
+            // Asked here, not once the whole file is done: what the link
+            // pool knows of a dial is about the latest one to that peer.
+            self.note_failed_dials(network, vec![peer]).await;
+        }
+        Some(match fetched {
+            Some(Err(AttemptError::Deferred(_))) => return None,
             Some(Ok(Some(bytes))) => match Self::verify_merge_copy(&bytes, signers, &context) {
                 Ok((verified, count)) => (
                     epix_worker::PeerOutcome::FileOk,
@@ -28754,9 +29699,18 @@ impl AppState {
                 "dial failed".to_string(),
                 None,
             ),
-        }
+        })
     }
 
+    /// Overlap the two copies a sweep already needs. Reserve a slot for each
+    /// outstanding request so a live update still tries its sender alone first.
+    /// A failed request frees its slot even if the other peer is slow.
+    ///
+    /// As one file of a `sweep`, it leaves out the peers that sweep gave up
+    /// on, and starts no request once the sweep's time is spent. Requests
+    /// already sent still land and are merged.
+    ///
+    /// [`Self::next_merge_candidate`] picks who is asked next.
     async fn union_merge_copies(
         &self,
         canonical: &str,
@@ -28764,19 +29718,47 @@ impl AppState {
         signers: &[String],
         peers: &[PeerAddr],
         union_from: usize,
-        mut merged: Value,
+        sweep: Option<&MergeSweep>,
     ) -> (Value, usize, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
         let context = self.record_context(canonical, inner_path).await;
         let union_from = union_from.max(1);
         let trace = std::env::var("EPIX_MERGE_TRACE").map_or(false, |v| !v.is_empty() && v != "0");
+        let mut merged = epix_content::make_container(Vec::new());
         let mut served = 0usize;
-        let mut outcomes: Vec<(PeerAddr, epix_worker::PeerOutcome)> = Vec::new();
-        for p in peers {
-            if served >= union_from {
-                break;
+        let mut candidates = peers.iter().enumerate();
+        let mut pending = FuturesUnordered::new();
+        let mut replies = Vec::new();
+        let mut passed_over = false;
+        loop {
+            while pending.len() < 2 && served + pending.len() < union_from {
+                let next = Self::next_merge_candidate(&mut candidates, sweep, &mut passed_over);
+                let Some((index, peer)) = next else { break };
+                let fetch = self.fetch_one_merge_copy(peer, canonical, inner_path, signers);
+                pending.push(async move {
+                    let asked = tokio::time::Instant::now();
+                    (index, fetch.await, asked.elapsed())
+                });
             }
-            let (outcome, answer, verified) =
-                self.fetch_one_merge_copy(p, canonical, inner_path, signers).await;
+            let Some((index, result, took)) = pending.next().await else { break };
+            let Some((outcome, answer, verified)) = result else { continue };
+            if let Some(sweep) = sweep {
+                let dial_failed = outcome == epix_worker::PeerOutcome::ConnectFail;
+                sweep.note_reply(&peers[index], dial_failed, verified.is_some(), took);
+            }
+            served += usize::from(verified.is_some());
+            replies.push((index, outcome, answer, verified));
+        }
+        if let Some(sweep) = sweep.filter(|_| passed_over && served < union_from) {
+            sweep.note_passed_over();
+        }
+
+        // Preserve the serial fold, peer accounting and trace order.
+        replies.sort_unstable_by_key(|reply| reply.0);
+        let mut outcomes = Vec::with_capacity(replies.len());
+        for (index, outcome, answer, verified) in replies {
+            let p = &peers[index];
             outcomes.push((p.clone(), outcome));
             if let Some(verified) = verified {
                 merged = epix_content::merge_orset(
@@ -28784,7 +29766,6 @@ impl AppState {
                     &verified,
                     signers,
                     epix_core::now_ms(), &context);
-                served += 1;
             }
             if trace {
                 self.log("INFO", format!("[merge-trace] {inner_path} <- {p}: {answer}"),
@@ -28854,33 +29835,17 @@ impl AppState {
             &signers,
             epix_core::now_ms(), &context,
         );
-        let existing_records = epix_content::records_of(&verified_existing);
-        let before = existing_records.len();
-        let existing_signatures: std::collections::HashSet<String> = existing_records
-            .into_iter()
-            .filter_map(|record| {
-                record
-                    .get("sign")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect();
-        let novel: Vec<Value> = epix_content::records_of(&verified)
-            .into_iter()
-            .filter(|record| {
-                record
-                    .get("sign")
-                    .and_then(Value::as_str)
-                    .is_some_and(|sign| !existing_signatures.contains(sign))
-            })
-            .collect();
+        let before = verified_existing["post"].as_array().map_or(0, Vec::len);
         let merged = epix_content::merge_orset(
-            &existing,
+            &verified_existing,
             &verified,
             &signers,
             epix_core::now_ms(), &context,
         );
-        let after = epix_content::records_of(&merged).len();
+        let novel = xid_delta::additions(
+            &verified_existing, &merged, &context, || authority.edit_rules(inner_path).is_some(),
+        );
+        let after = merged["post"].as_array().map_or(0, Vec::len);
         let changed = merged != existing;
         let out = Self::encode_merge_with_limit(inner_path, &merged, max_size)?;
         if changed {
@@ -28915,13 +29880,10 @@ impl AppState {
     /// or touching local state.
     async fn merge_object_records(
         &self,
-        address: &str,
+        context: &CurrentMergeContext<'_>,
         inner_path: &str,
-        signers: &[String],
         max_size: Option<u64>,
         object: EdxObjectRef,
-        source: Option<&Arc<dyn InboundEdxSource>>,
-        transaction: &ManifestTransaction,
     ) -> Result<MergeRecordsResult, String> {
         if object.size == 0 || object.size > MAX_MERGE_DELTA_OBJECT_BYTES {
             return Err(format!(
@@ -28929,7 +29891,7 @@ impl AppState {
                 object.size
             ));
         }
-        let source = source.ok_or_else(|| format!("Merge delta object for {inner_path} has no live source"))?;
+        let source = context.source.ok_or_else(|| format!("Merge delta object for {inner_path} has no live source"))?;
         let bytes = source
             .fetch_object(object.id, object.size)
             .await
@@ -28946,12 +29908,12 @@ impl AppState {
             ));
         }
         self.merge_inline_records(
-            address,
+            context.key,
             inner_path,
-            signers,
+            context.signers,
             &bytes,
             max_size,
-            transaction,
+            context.transaction,
         )
             .await?
             .ok_or_else(|| format!("Merge delta object for {inner_path} contains no valid records"))
@@ -29004,6 +29966,7 @@ impl AppState {
             sender_peers,
             union_from,
             transaction,
+            sweep,
         } = request;
         if self.transport.read().await.is_none() {
             return MergeFetchOutcome::default(); // offline
@@ -29027,7 +29990,6 @@ impl AppState {
                     && authority.storage.root() == storage.root() => authority,
             _ => return MergeFetchOutcome::default(),
         };
-        let context = authority.record_context(inner_path);
         // Try the sender first (it just announced this), then its self-declared
         // addresses. Callers that want a broader sweep (the resync anti-entropy
         // net) pass connectable peers in `sender_peers`.
@@ -29050,18 +30012,38 @@ impl AppState {
                 &authority.signers,
                 &peers,
                 union_from,
-                epix_content::make_container(vec![]),
+                sweep,
             )
             .await;
         let tried = outcomes.len();
         if !outcomes.is_empty() {
             self.apply_peer_outcomes(address, outcomes).await;
         }
-        let mut outcome = MergeFetchOutcome { tried, served, changed: false,
-        };
+        let outcome = MergeFetchOutcome { tried, served, changed: false };
         if served == 0 {
             return outcome;
         }
+        self.commit_fetched_records(
+            address, generation, inner_path, transaction, authority, fetched, outcome,
+        ).await
+    }
+
+    // Full sweeps and recovered-link reads must both recheck the registration,
+    // manifest chain, signatures and size limit under the same commit locks.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_fetched_records(
+        &self,
+        address: &str,
+        generation: u64,
+        inner_path: &str,
+        transaction: Option<&ManifestTransaction>,
+        authority: VerifiedMergeAuthority,
+        fetched: Value,
+        mut outcome: MergeFetchOutcome,
+    ) -> MergeFetchOutcome {
+        let canonical = authority.canonical.clone();
+        let storage = authority.storage.clone();
+        let context = authority.record_context(inner_path);
         let mut activation = None;
         let mut manifest = None;
         if let Some(transaction) = transaction {
@@ -29196,20 +30178,30 @@ impl AppState {
         let Some(generation) = self.xite_membership_generation(address).await else {
             return;
         };
-        self.resync_merge_files_for_registration(address, generation).await;
+        self.merge_sweep(address, generation, None).await;
+    }
+
+    /// Pull merge files for one registration as the last stage of an update
+    /// pass, for at most [`MERGE_SWEEP_BUDGET`]. The next pass goes on from
+    /// where this one stopped.
+    pub async fn resync_merge_files_for_registration(
+        self: &Arc<Self>, address: &str, generation: u64,
+    ) -> UpdateOutcome {
+        self.merge_sweep(address, generation, Some(MERGE_SWEEP_BUDGET)).await
     }
 
     /// Pull every merge file for one registration, retaining its identity
     /// across discovery and each network wait before guarded file commits.
-    pub async fn resync_merge_files_for_registration(
-        self: &Arc<Self>, address: &str, generation: u64,
-    ) {
+    /// With a `budget` it stops starting requests when that time is spent.
+    async fn merge_sweep(
+        self: &Arc<Self>, address: &str, generation: u64, budget: Option<std::time::Duration>,
+    ) -> UpdateOutcome {
         // Directory slots contain hash-declared bundles, never merge records.
         if self.is_xid_directory(address).await {
-            return;
+            return UpdateOutcome::NoChange;
         }
         if !self.xite_update_is_current(address, generation).await {
-            return;
+            return UpdateOutcome::NoChange;
         }
         // The pool is SHUFFLED every pass, and each file unions copies from
         // more than one serving peer (see `fetch_and_merge_records`). Both are
@@ -29221,64 +30213,213 @@ impl AppState {
         // 5-minute sweep and manual Update a silent no-op. Shuffling makes
         // every candidate reachable eventually; the union makes each pass try
         // more than one answer.
-        let mut peers = self.fetch_candidate_peers(address, MERGE_SWEEP_POOL).await;
+        let mut peers = self.update_candidate_peers(address, MERGE_SWEEP_POOL).await;
         if peers.is_empty() {
             self.log("DEBUG", format!("Merge resync {address}: no connectable peers"),
             ).await;
-            return;
+            return UpdateOutcome::NoChange;
         }
         shuffle_peers(&mut peers);
-        let Some((_, manifests, _)) = self.verified_manifest_snapshot(address).await else {
-            return;
+        let peers = self.merge_sweep_peers(peers, budget.is_some()).await;
+        // Directory records can change without a manifest bump. This stage
+        // also runs on nodes whose owner never opens a browser.
+        let index_changed = self.community_sweep(address, generation, &peers).await;
+        let network = self.dial_network();
+        let Some(paths) = self.merge_sweep_paths(address).await else {
+            return UpdateOutcome::NoChange;
         };
-        let mut files = 0usize;
-        let mut unserved = 0usize;
-        let mut manifests: Vec<_> = manifests.into_iter().collect();
-        manifests.sort_by(|left, right| left.0.cmp(&right.0));
-        for (content_path, content) in manifests {
+        let sweep = MergeSweep::new(budget);
+        let mut tally = MergeSweepTally {
+            declared: paths.len(), changed: index_changed, ..Default::default()
+        };
+        for mpath in &paths {
             if !self.xite_update_is_current(address, generation).await {
-                return;
+                return UpdateOutcome::NoChange;
             }
-            // Visiting a user's page once does not subscribe the reader
-            // to further automatic requests for that user's merge files.
-            if !self.accepts_user_manifest(address, &content_path).await {
-                continue;
+            if sweep.spent() {
+                sweep.stop_before(mpath);
+                break;
             }
-            let (f, u) = self
-                .resync_merge_dir_for_registration(address, generation, &content_path, &content, &peers)
+            let outcome = self
+                .fetch_and_merge_records_for_registration(
+                    MergeFetchRequest {
+                        address,
+                        inner_path: mpath,
+                        signers: &[],
+                        max_size: None,
+                        sender: None,
+                        sender_peers: &peers,
+                        union_from: MERGE_SWEEP_UNION,
+                        transaction: None,
+                        sweep: Some(&sweep),
+                    }, generation)
                 .await;
-            files += f;
-            unserved += u;
+            tally.files += 1;
+            tally.changed |= outcome.changed;
+            tally.unserved += usize::from(outcome.served == 0);
+            // Time can only have run out inside this file: the loop ends
+            // before the next one.
+            let in_full = outcome.tried > 0 && !sweep.cut();
+            tally.in_full.extend(in_full.then(|| mpath.clone()));
+            sweep.after_file(mpath, outcome.tried);
         }
-        // Every declared merge file failed on every tried peer: the xite's
-        // records CANNOT converge this pass. Say so once per sweep - each
-        // fetch exit is individually silent, and the resulting "Updated!"
-        // with stale posts is undebuggable without this line.
-        if files > 0 && unserved == files {
+        let went_round =
+            self.end_merge_sweep(address, generation, network, &sweep, &tally, &paths).await;
+        self.merge_sweep_outcome(address, sweep.cut(), went_round, tally, peers.len()).await
+    }
+
+    /// What a finished merge sweep amounts to, with the one log line that
+    /// says so. `cut`: time ran out. `went_round`: and with that the sweeps
+    /// since a peer last served a file have asked for every one.
+    async fn merge_sweep_outcome(
+        &self,
+        address: &str,
+        cut: bool,
+        went_round: bool,
+        tally: MergeSweepTally,
+        tried: usize,
+    ) -> UpdateOutcome {
+        let MergeSweepTally { declared, files, unserved, changed, .. } = tally;
+        let nobody_served = files > 0 && unserved == files;
+        if cut && !went_round {
+            // Time ran out before every file was asked for. That says
+            // nothing about whether peers can serve them, so it is not the
+            // failure below. It is still worth a line when nothing came back.
+            let level = if nobody_served { "INFO" } else { "DEBUG" };
+            let served = files - unserved;
             self.log(
-                "INFO",
+                level,
                 format!(
-                    "Merge resync {address}: no peer served any of {files} merge file(s) ({} tried)",
-                    peers.len()
+                    "Merge resync {address}: stopped short, {served} of the {files} merge file(s) asked for were served, {declared} declared"
                 ),
             )
             .await;
+        } else if nobody_served {
+            // Every declared merge file failed on every tried peer: the xite's
+            // records CANNOT converge this pass. Say so once per sweep - each
+            // fetch exit is individually silent, and the resulting "Updated!"
+            // with stale posts is undebuggable without this line. Sweeps
+            // that ran out of time get here too, once they have been all
+            // the way round the list between them with nothing served.
+            let asked = if went_round {
+                "over the last sweeps, which all ran out of time".to_owned()
+            } else {
+                format!("({tried} tried)")
+            };
+            self.log(
+                "INFO",
+                format!("Merge resync {address}: no peer served any of {declared} merge file(s) {asked}"),
+            )
+            .await;
+            return UpdateOutcome::Failed;
         }
+        if changed { UpdateOutcome::Applied } else { UpdateOutcome::NoChange }
+    }
+
+    /// The peers one merge sweep asks, out of its shuffled candidates, in
+    /// the order it asks them. Opening a link is the slow part of a request
+    /// and a dead address costs a whole dial timeout. So the peers with a
+    /// link already open go first, and those whose last dial failed go last.
+    ///
+    /// A sweep with a time limit (`bounded`) cannot afford the slow ones.
+    /// With enough open links it asks nobody else: the root check of every
+    /// pass is what dials candidates, and whoever answers it has a link by
+    /// the time the sweep runs. And it asks a peer whose last dial failed
+    /// only when there is nobody else. A backfill asks everyone.
+    async fn merge_sweep_peers(&self, peers: Vec<PeerAddr>, bounded: bool) -> Vec<PeerAddr> {
+        let opener = self.link_opener().await;
+        let (mut ask, rest): (Vec<_>, Vec<_>) = peers
+            .into_iter()
+            .partition(|peer| opener.as_ref().is_some_and(|o| o.control_link_reusable(peer)));
+        if bounded && ask.len() >= MERGE_SWEEP_LINKED {
+            return ask;
+        }
+        let (dialable, failed): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|peer| !self.recently_unreachable(peer));
+        ask.extend(dialable);
+        if !bounded || ask.is_empty() {
+            ask.extend(failed);
+        }
+        ask
+    }
+
+    /// The merge files a sweep of this xite covers, in the order it asks for
+    /// them: sorted, and starting where the last sweep that stopped short
+    /// left off, so that a few short sweeps cover every file between them.
+    async fn merge_sweep_paths(&self, address: &str) -> Option<Vec<String>> {
+        let (_, manifests, _) = self.verified_manifest_snapshot(address).await?;
+        let mut paths = Vec::new();
+        for (content_path, content) in &manifests {
+            // Visiting a user's page once does not subscribe the reader
+            // to further automatic requests for that user's merge files.
+            if self.accepts_user_manifest(address, content_path).await {
+                paths.extend(merge_file_paths(content_path, content));
+            }
+        }
+        paths.sort();
+        let resume = self.xites.read().await.get(address)?.merge_sweep_resume.clone();
+        // A file that has gone since still marks the place in the order.
+        let start = resume.map_or(0, |resume| paths.partition_point(|path| *path < resume));
+        paths.rotate_left(start);
+        Some(paths)
+    }
+
+    /// Keep what the next sweep of this xite needs from the one that just
+    /// ended. Returns whether the sweeps that ran out of time have by now
+    /// asked for every declared file since a peer last served one. A single
+    /// sweep that runs out of time proves nothing, but that does: it is the
+    /// failure a sweep that reaches the end reports in one go. Only a file
+    /// asked of every peer the sweep had counts, so the one that time ran
+    /// out in does not. `network` is [`Self::dial_network`] from the start
+    /// of the sweep, `paths` the files declared now.
+    async fn end_merge_sweep(
+        &self,
+        address: &str,
+        generation: u64,
+        network: u64,
+        sweep: &MergeSweep,
+        tally: &MergeSweepTally,
+        paths: &[String],
+    ) -> bool {
+        let network_now = self.dial_network();
+        let mut xites = self.xites.write().await;
+        let Some(entry) = xites.get_mut(address).filter(|x| x.membership_generation == generation)
+        else {
+            return false;
+        };
+        entry.merge_sweep_resume = sweep.resume();
+        let (asked_on, barren) = &mut entry.merge_sweep_barren;
+        if *asked_on != network_now {
+            *asked_on = network_now;
+            barren.clear();
+        }
+        if network != network_now || tally.files == 0 {
+            return false;
+        }
+        if !sweep.cut() || tally.unserved < tally.files {
+            barren.clear();
+            return false;
+        }
+        barren.extend(tally.in_full.iter().cloned());
+        if !paths.iter().all(|path| barren.contains(path)) {
+            return false;
+        }
+        barren.clear();
+        true
     }
 
     /// Anti-entropy for the merge files declared by ONE content.json unit:
     /// re-fetch + merge each from `peers`. Broken out of [`resync_merge_files`].
-    /// Returns (merge files seen, merge files no peer served) for the sweep's
-    /// aggregate failure log.
+    /// Returns (files attempted, unserved files, any new records).
     async fn resync_merge_dir(
         &self,
         address: &str,
         content_path: &str,
         content: &Value,
         peers: &[PeerAddr],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, bool) {
         let Some(generation) = self.xite_membership_generation(address).await else {
-            return (0, 0);
+            return (0, 0, false);
         };
         self.resync_merge_dir_for_registration(address, generation, content_path, content, peers)
             .await
@@ -29291,19 +30432,14 @@ impl AppState {
         content_path: &str,
         content: &Value,
         peers: &[PeerAddr],
-    ) -> (usize, usize) {
-        let merge_paths = epix_content::declared_merge_files(content);
-        if merge_paths.is_empty() {
-            return (0, 0);
-        }
-        let dir = content_path.strip_suffix("content.json").unwrap_or("").trim_end_matches('/');
+    ) -> (usize, usize, bool) {
         let mut files = 0usize;
         let mut unserved = 0usize;
-        for rel in merge_paths {
+        let mut changed = false;
+        for mpath in merge_file_paths(content_path, content) {
             if !self.xite_update_is_current(address, generation).await {
                 break;
             }
-            let mpath = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
             let outcome = self
                 .fetch_and_merge_records_for_registration(
                     MergeFetchRequest {
@@ -29315,14 +30451,16 @@ impl AppState {
                         sender_peers: peers,
                         union_from: MERGE_SWEEP_UNION,
                         transaction: None,
+                        sweep: None,
                     }, generation)
                 .await;
             files += 1;
+            changed |= outcome.changed;
             if outcome.served == 0 {
                 unserved += 1;
             }
         }
-        (files, unserved)
+        (files, unserved, changed)
     }
 
     // ---- Feed engine (derived, read-only cache over the OR-set records) -----
@@ -29401,7 +30539,10 @@ impl AppState {
         now: i64,
         out: &mut Vec<epix_feed::Record>,
     ) {
-        let Some((cbytes, signers)) = self.read_verified_merge_file(address, mpath).await else {
+        let Some((cbytes, signers, authority)) = self
+            .read_verified_merge_file_bounded(address, mpath, MAX_MERGE_DELTA_OBJECT_BYTES)
+            .await
+        else {
             return;
         };
         let Ok(container) = serde_json::from_slice::<Value>(&cbytes) else { return;
@@ -29415,22 +30556,22 @@ impl AppState {
         let Some(records) = container.get(&desc.record_key).and_then(|v| v.as_array()) else {
             return;
         };
-        // Verify each record and apply the merge-file fold to this file, so a
-        // moderation tombstone hides its item here exactly as in the database.
+        // Resolve linked edits only for this local view. The EDX reader
+        // must always serve the full signed history, including the anchor.
+        let view;
+        let records = if desc.record_key == "post" && records.iter().any(|r| r.get("xid_edit_of").is_some()) {
+            let context = authority.record_context(mpath);
+            let verified = epix_content::merge_orset(
+                &Value::Null, &container, &signers, now, &context,
+            );
+            view = xid_edits::project(verified, &context, &authority.edit_devices, || {
+                authority.edit_rules(mpath)
+            });
+            view["post"].as_array().expect("OR-set records")
+        } else {
+            records
+        };
         out.extend(epix_feed::adapter::records_from_container(desc, records, &signers, now));
-    }
-
-    async fn read_verified_merge_file(
-        &self,
-        address: &str,
-        inner_path: &str,
-    ) -> Option<(Vec<u8>, Vec<String>)> {
-        self.read_verified_merge_file_bounded(
-            address,
-            inner_path,
-            MAX_MERGE_DELTA_OBJECT_BYTES,
-        )
-        .await
     }
 
     async fn read_verified_merge_file_bounded(
@@ -29438,7 +30579,7 @@ impl AppState {
         address: &str,
         inner_path: &str,
         max_bytes: u64,
-    ) -> Option<(Vec<u8>, Vec<String>)> {
+    ) -> Option<(Vec<u8>, Vec<String>, VerifiedMergeAuthority)> {
         let authority = self.verified_merge_authority(address, inner_path).await.ok()?;
         let _activation = self.xite_activation_gate.clone().read_owned().await;
         let _manifest = self
@@ -29481,7 +30622,7 @@ impl AppState {
         } else {
             bytes
         };
-        Some((bytes, signers))
+        Some((bytes, signers, authority))
     }
 
     /// The merge files one content.json unit declares that belong to `desc`, as
@@ -29661,6 +30802,11 @@ impl AppState {
         }
 
         for id in old.difference(desired) {
+            // A replaced page can retain some members. The retirement worker
+            // releases the rest after verifying the new signed listing.
+            if self.retirements.contains(id) {
+                continue;
+            }
             if let Err(error) = store.release_manifest_and_delete_unowned(*id) {
                 warnings.push(format!(
                     "could not release and clean revoked manifest object {id}: {error}"
@@ -30039,6 +31185,36 @@ impl AppState {
         }
     }
 
+    // New files have no exact declaration yet. Walk just their ancestors
+    // instead of copying and sorting every accepted page for each write.
+    fn accepted_file_parent(&self, canonical: &str, path: &str) -> Option<String> {
+        let chains = self.verified_manifest_chains.read().expect("verified_manifest_chains");
+        let contents = self.verified_manifest_contents.read().expect("verified_manifest_contents");
+        let chains = chains.get(canonical)?;
+        let contents = contents.get(canonical)?;
+        if !chains.get("content.json")?.is_empty() || !contents.contains_key("content.json") {
+            return None;
+        }
+        let prefixes = path.rmatch_indices('/').map(|(i, _)| i + 1).chain([0]);
+        for end in prefixes {
+            let candidate = format!("{}content.json", &path[..end]);
+            let Some(content) = contents.get(&candidate) else { continue };
+            let Some(chain) = chains.get(&candidate) else { continue };
+            if end != 0 && (chain.last() != Some(&candidate)
+                || !chain.iter().all(|parent| contents.contains_key(parent)))
+            {
+                continue;
+            }
+            if content.get("user_contents").is_some() {
+                if let Some((user, _)) = path[end..].split_once('/') {
+                    return Some(format!("{}{user}/content.json", &path[..end]));
+                }
+            }
+            return Some(candidate);
+        }
+        None
+    }
+
     pub async fn content_inner_path(&self, address: &str, inner_path: &str) -> String {
         if inner_path == "content.json" || inner_path.ends_with("/content.json") {
             return inner_path.to_string();
@@ -30069,68 +31245,8 @@ impl AppState {
             }
         }
 
-        let chains = self
-            .verified_manifest_chains
-            .read()
-            .expect("verified_manifest_chains")
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let contents = self
-            .verified_manifest_contents
-            .read()
-            .expect("verified_manifest_contents")
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let accepted_root = chains
-            .get("content.json")
-            .is_some_and(Vec::is_empty)
-            && contents.contains_key("content.json");
-        if accepted_root {
-            let mut manifests = contents.keys().cloned().collect::<Vec<_>>();
-            manifests.sort_by(|left, right| {
-                right
-                    .matches('/')
-                    .count()
-                    .cmp(&left.matches('/').count())
-                    .then_with(|| right.cmp(left))
-            });
-            for governing in manifests {
-                let valid_chain = chains.get(&governing).is_some_and(|chain| {
-                    if governing == "content.json" {
-                        chain.is_empty()
-                    } else {
-                        chain.last() == Some(&governing)
-                            && chain.iter().all(|path| contents.contains_key(path))
-                    }
-                });
-                if !valid_chain {
-                    continue;
-                }
-                let directory = governing
-                    .strip_suffix("/content.json")
-                    .unwrap_or("");
-                let relative = if directory.is_empty() {
-                    Some(inner_path)
-                } else {
-                    inner_path.strip_prefix(&format!("{directory}/"))
-                };
-                let Some(relative) = relative else { continue };
-                let content = &contents[&governing];
-                if content.get("user_contents").is_some() {
-                    if let Some((user_segment, _)) = relative.split_once('/') {
-                        let prefix = if directory.is_empty() {
-                            user_segment.to_string()
-                        } else {
-                            format!("{directory}/{user_segment}")
-                        };
-                        return format!("{prefix}/content.json");
-                    }
-                }
-                return governing;
-            }
-            return "content.json".to_string();
+        if let Some(path) = self.accepted_file_parent(&canonical, inner_path) {
+            return path;
         }
 
         // Before any root has been accepted, retain the local draft behavior
@@ -30361,20 +31477,33 @@ impl AppState {
         bytes: &[u8],
         expected: Option<Vec<u8>>,
     ) -> Result<(), String> {
+        let file = IdentityFileWrite { filename: filename.to_owned(), bytes: bytes.to_vec(), expected };
+        self.write_identity_files_signed(address, identity, vec![file]).await
+    }
+
+    /// Check every slot and the combined size against one candidate manifest.
+    /// Only node code can stage multiple files for a linked identity.
+    pub async fn write_identity_files_signed(
+        &self,
+        address: &str,
+        identity: &epix_user::Identity,
+        files: Vec<IdentityFileWrite>,
+    ) -> Result<(), String> {
         let xid = identity.xid();
-        let directory = format!("data/users/{xid}");
-        let inner_path = format!("{directory}/{filename}");
-        if xid.contains('/') || filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
-            || !epix_content::verify::is_valid_relative_path(&inner_path)
-        {
+        if files.is_empty() || xid.contains('/') {
             return Err("identity writes require a direct user data file".into());
         }
-        let replacement = SignedFileWrite {
-            inner_path,
-            bytes: bytes.to_vec(),
-            expected,
-            identity_publication: true,
-        };
+        let directory = format!("data/users/{xid}");
+        let mut edits = Vec::with_capacity(files.len());
+        for IdentityFileWrite { filename, bytes, expected } in files {
+            let inner_path = format!("{directory}/{filename}");
+            if filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
+                || !epix_content::verify::is_valid_relative_path(&inner_path)
+            {
+                return Err("identity writes require a direct user data file".into());
+            }
+            edits.push(SignedFileWrite { inner_path, bytes, expected, identity_publication: true });
+        }
         let state = self.owned_state();
         let address = address.to_string();
         let signer = UserContentSigner::for_identity(identity);
@@ -30384,7 +31513,7 @@ impl AppState {
                 &format!("{directory}/content.json"),
                 Some(ChildApproval::User(signer)),
                 None,
-                Some(replacement),
+                edits,
                 &address,
             ).await
         })
@@ -30454,7 +31583,7 @@ impl AppState {
                     &governing,
                     privatekey.map(UserContentSigner::raw_key).map(ChildApproval::User),
                     origin,
-                    Some(replacement),
+                    vec![replacement],
                     &identity_xite,
                 )
                 .await
@@ -30482,7 +31611,7 @@ impl AppState {
                     &content_inner_path,
                     signer,
                     origin,
-                    None,
+                    Vec::new(),
                     &identity_xite,
                 )
                 .await
@@ -30561,24 +31690,63 @@ impl AppState {
         };
         let user_seed = if epix_content::user_proof::is_user_manifest(path, rules, &context) {
             let account = epix_crypt::privatekey_to_address(&key)?;
-            self.prepare_user_history(path, xite, &context, &mut extend)?;
             Some(self.record_seed(canonical, &account).await)
         } else {
             None
         };
-        xite.prepare_child_sign_with_staged_files(
-            path,
-            epix_xite::xite::ChildSigner {
-                private_key: &key,
-                publisher_seed: publisher_seed.as_deref(),
-                user_seed: user_seed.as_deref(),
-            },
-            modified,
-            &extend,
-            &context,
-            replacements,
-        )
-        .map_err(|error| error.to_string())
+        signing_io(|| {
+            if user_seed.is_some() {
+                self.prepare_user_history(path, xite, &context, &mut extend)?;
+            }
+            xite.prepare_child_sign_with_staged_files(
+                path,
+                epix_xite::xite::ChildSigner {
+                    private_key: &key,
+                    publisher_seed: publisher_seed.as_deref(),
+                    user_seed: user_seed.as_deref(),
+                },
+                modified,
+                &extend,
+                &context,
+                replacements,
+            )
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    fn stage_signed_edits(
+        transaction: &ManifestTransaction,
+        storage: &XiteStorage,
+        prepared: &epix_xite::xite::PreparedChildSign,
+        edits: &[SignedFileWrite],
+    ) -> Result<(), String> {
+        let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
+        for (inner_path, bytes) in prepared.pruned_files() {
+            let staged_inner = transaction
+                .lease
+                .register_staged_bytes(storage, inner_path, bytes)?;
+            stage_storage
+                .write_atomic_durable(&staged_inner, bytes)
+                .map_err(|error| error.to_string())?;
+        }
+        for edit in edits {
+            let Some(expected) = edit.expected.as_deref() else { continue };
+            if expected == edit.bytes {
+                continue;
+            }
+            // Preserve the first JSON version until the existing inline diff
+            // publisher consumes it. The snapshot is committed with the edit,
+            // so a rejected signature cannot leave even a transient draft.
+            let old_path = format!("{}-old", edit.inner_path);
+            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
+                let staged_inner = transaction.lease.register_staged_bytes(
+                    storage, &old_path, expected,
+                )?;
+                stage_storage.write_atomic_durable(&staged_inner, expected)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     async fn sign_user_content_owned(
@@ -30587,7 +31755,7 @@ impl AppState {
         content_inner_path: &str,
         signer: Option<ChildApproval>,
         origin: Option<u64>,
-        replacement: Option<SignedFileWrite>,
+        edits: Vec<SignedFileWrite>,
         identity_xite: &str,
     ) -> Result<(), String> {
         let activation = self.xite_activation_gate.clone().read_owned().await;
@@ -30647,14 +31815,26 @@ impl AppState {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .unwrap_or_else(|| json!({}));
+        // A signed folder can arrive before its device files. Rebuilding it
+        // from incomplete or stale disk contents would drop a sibling or
+        // mistake its primary slot for a vacant one.
+        if edits.iter().any(|edit| edit.identity_publication) {
+            for file in Self::signed_child_required_files(content_inner_path, &current_content)? {
+                if !storage.verify(&file.inner_path, &file.sha512) {
+                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
+                }
+            }
+        }
         let mut replacements = std::collections::BTreeMap::new();
-        if let Some(replacement) = &replacement {
+        for replacement in &edits {
             let path = &replacement.inner_path;
             if self.content_inner_path(address, path).await != content_inner_path {
                 return Err("the governing manifest changed before the signed write".into());
             }
             replacement.check(&storage, content_inner_path, &current_content)?;
-            replacements.insert(path.clone(), replacement.bytes.clone());
+            if replacements.insert(path.clone(), replacement.bytes.clone()).is_some() {
+                return Err("duplicate path in signed write".into());
+            }
         }
         let rules = Self::child_rules_from_authority(
             &authority,
@@ -30699,30 +31879,7 @@ impl AppState {
                 _manifest: Some(manifest),
             },
         )?;
-        let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
-        for (inner_path, bytes) in prepared.pruned_files() {
-            let staged_inner = transaction
-                .lease
-                .register_staged_bytes(&storage, inner_path, bytes)?;
-            stage_storage
-                .write_atomic_durable(&staged_inner, bytes)
-                .map_err(|error| error.to_string())?;
-        }
-        if let Some((edit, expected)) = replacement.as_ref()
-            .and_then(|edit| edit.expected.as_deref().map(|bytes| (edit, bytes)))
-        {
-            // Preserve the first JSON version until the existing inline diff
-            // publisher consumes it. The snapshot is committed with the edit,
-            // so a rejected signature cannot leave even a transient draft.
-            let old_path = format!("{}-old", edit.inner_path);
-            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
-                let staged_inner = transaction.lease.register_staged_bytes(
-                    &storage, &old_path, expected,
-                )?;
-                stage_storage.write_atomic_durable(&staged_inner, expected)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
+        signing_io(|| Self::stage_signed_edits(&transaction, &storage, &prepared, &edits))?;
         drop(tree);
         // A fresh root could still authorize the same key. Bind this UI
         // confirmation to the original root across the lock handoff too.
@@ -30733,19 +31890,28 @@ impl AppState {
             Ok(())
         };
         self.commit_child_candidate_owned(
-            address,
-            &xite,
-            content_inner_path,
-            &signed_bytes,
-            &files,
-            &transaction,
+            ChildCandidate {
+                key: address,
+                xite: &xite,
+                inner_path: content_inner_path,
+                bytes: &signed_bytes,
+                files: &files,
+                transaction: &transaction,
+            },
             &mut UpdatePayload::default(),
             Some(&check),
         )
         .await?;
-        let store_result = self.verify_current_store_xite_activated(address, &canonical, &storage)
-            .await;
-        if replacement.is_some() {
+        // A whole-site scan while signing one optional directory would
+        // evict every file in a sibling with an outstanding root pin.
+        let store_result = if live_contents.get("content.json").is_some_and(|root| {
+            file_tree::pending_pin(root, content_inner_path, &signed_bytes)
+        }) {
+            Ok(None)
+        } else {
+            self.verify_current_store_xite_activated(address, &canonical, &storage).await
+        };
+        if !edits.is_empty() {
             // The data and signature are already durably committed. A Store
             // maintenance failure must not masquerade as a rejected edit or
             // cause a client to roll back a later writer's accepted update.
@@ -30824,7 +31990,7 @@ impl AppState {
 
     /// Signed CRDT records added since the first local merge-file edit that
     /// has not reached a peer yet. Each value is a standalone OR-set container
-    /// holding only the new records, not the whole growing posts.json.
+    /// holding the new records and any creator signatures their edits need.
     ///
     /// The snapshot is retained here. [`Self::publish`] removes it only after
     /// at least one peer accepts the update, so retrying a failed publish keeps
@@ -30934,18 +32100,9 @@ impl AppState {
                 &signers,
                 epix_core::now_ms(), &context,
             );
-            let old_signatures: std::collections::HashSet<String> = epix_content::records_of(&verified_old)
-                .into_iter()
-                .filter_map(|r| r.get("sign").and_then(Value::as_str).map(str::to_string))
-                .collect();
-            let added: Vec<Value> = epix_content::records_of(&verified_current)
-                .into_iter()
-                .filter(|r| {
-                    r.get("sign")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sign| !old_signatures.contains(sign))
-                })
-                .collect();
+            let added = xid_delta::additions(
+                &verified_old, &verified_current, &context, || authority.edit_rules(&full).is_some(),
+            );
             if added.is_empty() {
                 continue;
             }
@@ -31054,6 +32211,18 @@ impl AppState {
         origin: Option<u64>,
         exhaustive: bool,
     ) -> Result<usize, String> {
+        self.publish_with_receipt(address, inner_path, origin, exhaustive)
+            .await
+            .map(|outcome| outcome.peers)
+    }
+
+    pub async fn publish_with_receipt(
+        self: &Arc<Self>,
+        address: &str,
+        inner_path: &str,
+        origin: Option<u64>,
+        exhaustive: bool,
+    ) -> Result<PublicationOutcome, String> {
         let (merge_deltas, merge_receipts) = self.merge_deltas(address, inner_path).await?;
         let payload = UpdatePayload {
             diffs: self.take_diffs(address, inner_path).await,
@@ -31062,12 +32231,20 @@ impl AppState {
             require_merge_delivery: false,
             defer_required_fetch: false,
         };
-        let result = self
+        // One-shot background offers (such as the periodic beacon) already
+        // have their own schedule. Only enqueue an explicit author request.
+        let ticket = if exhaustive || origin.is_some() {
+            self.begin_publication(address, inner_path, &payload).await
+        } else {
+            None
+        };
+        let (result, digest) = self
             .publish_to(
                 address,
                 inner_path,
                 payload,
                 PublishOptions {
+                    confirm: true,
                     limit: 20,
                     exhaustive,
                     expected_modified: None,
@@ -31078,7 +32255,9 @@ impl AppState {
         if result.payload_aware > 0 {
             self.acknowledge_merge_snapshots(address, merge_receipts).await;
         }
-        Ok(result.delivered())
+        let peers = result.delivered();
+        let pending = self.finish_publication(ticket, &digest, peers).await;
+        Ok(PublicationOutcome { peers, sha512: digest, pending })
     }
 
     /// Publish to at most `limit` connectable peers per batch. The
@@ -31102,7 +32281,7 @@ impl AppState {
         inner_path: &str,
         payload: UpdatePayload,
         options: PublishOptions,
-    ) -> Result<PublishResult, String> {
+    ) -> Result<(PublishResult, String), String> {
         let body = {
             let xites = self.xites.read().await;
             let xite = xites.get(address).ok_or("nothing to publish")?;
@@ -31117,13 +32296,16 @@ impl AppState {
                         || root.get(epix_content::publisher::POLICY).is_some()
                         || epix_content::signers::required(root) != Ok(1)
                 });
-                if protected {
+                if protected || options.confirm {
                     if stored.as_ref() != active {
                         return Err("Sign or revert content.json edits before publishing".into());
                     }
                     // A local draft may have been adopted without validating
                     // its signatures. Peer publication always needs the proof.
                     let canonical = canonical_address(active, address);
+                    if !address.ends_with(".epix") && address != canonical {
+                        return Err("The signed root belongs to a different Xite".into());
+                    }
                     let addr = Address::parse(canonical).map_err(|e| e.to_string())?;
                     Xite::new(addr, xite.storage.clone())
                         .stage_content(&body)
@@ -31134,14 +32316,18 @@ impl AppState {
             }
             body
         };
+        // Capture the digest before handing off the immutable bytes. A
+        // concurrent sign may replace content.json during the network call.
+        let digest = if options.confirm { XiteStorage::hash_bytes(&body) } else { String::new() };
         let run = self
             .publish_body_to(address, inner_path, body, payload, options)
             .await?;
-        Ok(PublishResult {
+        let result = PublishResult {
             published: run.published,
             payload_aware: run.payload_aware,
             requires_payload_ack: run.requires_payload_ack,
-        })
+        };
+        Ok((result, digest))
     }
 
     /// Publish an immutable caller-captured file snapshot. Pool outbox delivery
@@ -31171,6 +32357,7 @@ impl AppState {
                     ..UpdatePayload::default()
                 },
                 PublishOptions {
+                    confirm: false,
                     limit,
                     exhaustive,
                     expected_modified: None,
@@ -31200,10 +32387,17 @@ impl AppState {
         const MAX_PUBLISH_DIALS: usize = 100;
         // The version we're publishing: sent with the update so receivers can
         // short-circuit, and used for the offline-peer propagation hint.
-        let modified = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|c| c.get("modified").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
+        let (modified, fingerprint) = {
+            let parsed = serde_json::from_slice::<Value>(&body).ok();
+            let modified = parsed.as_ref().and_then(|c| c["modified"].as_f64()).unwrap_or(0.0);
+            let fingerprint = if options.confirm && inner_path == "content.json" {
+                Some(parsed.as_ref().and_then(LivePeerCounts::fingerprint)
+                    .ok_or("Could not fingerprint the signed root")?)
+            } else {
+                None
+            };
+            (modified, fingerprint)
+        };
         if options.expected_modified.is_some_and(|expected| expected != modified) {
             return Ok(PublishRun {
                 origin: None,
@@ -31232,22 +32426,29 @@ impl AppState {
         // EDX is the sole propagation transport now; without it there is no
         // push path (the msgpack update was retired). EPIX_EDX=0 therefore
         // disables publishing, which is the intended clean-cut behavior.
-        let edx = self
-            .edx_fetcher
-            .read()
-            .await
-            .clone()
-            .ok_or("publishing requires EDX (it is disabled)")?;
-        let pool = self
-            .connectable_peers(
-                address,
-                if options.exhaustive {
-                    MAX_PUBLISH_DIALS
-                } else {
-                    options.limit
-                },
-            )
-            .await;
+        let Some(edx) = self.edx_fetcher.read().await.clone() else {
+            if options.confirm {
+                let run = PublishRun { origin: options.progress, ..PublishRun::default() };
+                self.publish_progress(address, &run, None);
+                return Ok(run);
+            }
+            return Err("publishing requires EDX (it is disabled)".into());
+        };
+        let mut options = options;
+        let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
+        let pool = if inner_path == "content.json" || inner_path.ends_with("/content.json") {
+            // Reach interested readers in the first batch without consuming
+            // the three onward dials that spread a relay to other nodes.
+            let mut readers = self.live_readers(address, modified).await;
+            if !options.exhaustive {
+                options.limit += readers.len();
+            }
+            readers.extend(self.outbound_peers(address, limit).await);
+            readers.truncate(MAX_PUBLISH_DIALS);
+            readers
+        } else {
+            self.connectable_peers(address, limit).await
+        };
         let total = pool.len();
         self.log_publish_pool(address, &pool, &options).await;
         let requires_payload_ack = payload.requires_payload_ack();
@@ -31273,8 +32474,19 @@ impl AppState {
             attempted: 0,
             refusals: Vec::new(),
         };
+        let confirmation = if let Some(fingerprint) = fingerprint {
+            Confirmation::Root(Arc::new(VerifiedRoot { bytes: body.clone(), fingerprint }))
+        } else if options.confirm && !requires_payload_ack {
+            Confirmation::Child
+        } else {
+            // A merge ACK proves delivery of the actual inline records, which
+            // can legitimately be applied against a newer child manifest.
+            Confirmation::Ack
+        };
         let job = PublishJob {
+            confirmation,
             address: address.to_string(),
+            wire_address: if address.ends_with(".epix") { hint_key } else { address.to_string() },
             inner_path: inner_path.to_string(),
             body,
             modified,
@@ -31282,11 +32494,9 @@ impl AppState {
             sender_peers,
             edx,
         };
-        self.publish_progress(address, &run, total.min(options.limit.max(1)));
+        self.publish_progress(address, &run, Some(total.min(options.limit.max(1))));
         self.run_publish_pool(&job, &pool, &options, &mut run).await;
-        // Close the bar against what was actually attempted (idempotent when
-        // the loop already emitted this exact event on its last candidate).
-        self.publish_progress(address, &run, run.done);
+        self.publish_progress(address, &run, None);
         Ok(run)
     }
 
@@ -31356,27 +32566,19 @@ impl AppState {
             .collect()
     }
 
-    /// Emit a publish progress event ("Content published to X/Y peers.").
-    /// `target` is what has actually been dialed (the batches entered so
-    /// far), NOT the whole candidate pool - a successful publish must read
-    /// "5/20 peers", not "5/100" against candidates that were never dialed.
-    fn publish_progress(&self, address: &str, run: &PublishRun, target: usize) {
+    /// The wrapper displays a success checkmark at 100 percent. Finishing
+    /// an unsuccessful batch can still leave more candidates to try.
+    fn publish_progress(&self, address: &str, run: &PublishRun, target: Option<usize>) {
         let Some(origin) = run.origin else { return };
-        if target == 0 {
-            return;
-        }
-        // No dial counters: how many of the first batch answered is plumbing,
-        // not progress the author cares about. One acceptance means the
-        // network has the update (acceptors that commit re-gossip it), so
-        // the message flips to done at the first success.
-        let message = if run.delivered() {
-            "Changes published to the network."
-        } else {
-            "Publishing changes to the network..."
+        let (message, percent) = match target {
+            _ if run.delivered() => ("Changes published to the network.", 100),
+            None => ("No peer confirmed this publication.", -1),
+            Some(0) => return,
+            Some(count) => ("Publishing changes to the network...", (100 * run.done / count).min(99) as i64),
         };
         self.push_event_routed(
             "progress",
-            json!(["publish", message, (100 * run.done / target) as i64]),
+            json!(["publish", message, percent]),
             None,
             Some(address.to_string()),
             None,
@@ -31414,7 +32616,7 @@ impl AppState {
                     &mut accepted, &mut failed,
                 );
             }
-            self.publish_progress(&job.address, run, run.attempted);
+            self.publish_progress(&job.address, run, Some(run.attempted));
             // For a regular update one acceptance is enough. A merge update
             // needs an explicit payload-aware acceptance before the remaining
             // dials can leave the author's critical path.
@@ -31559,15 +32761,7 @@ impl AppState {
             }
             CurrentMergeItem::Object(object) => {
                 let merged = self
-                    .merge_object_records(
-                        context.key,
-                        full_path,
-                        context.signers,
-                        max_size,
-                        object,
-                        context.source,
-                        context.transaction,
-                    )
+                    .merge_object_records(context, full_path, max_size, object)
                     .await?;
                 Ok(CurrentMergeAttempt {
                     handled: true,
@@ -31634,6 +32828,7 @@ impl AppState {
                 sender_peers: context.sender_peers,
                 union_from: 1,
                 transaction: Some(context.transaction),
+                sweep: None,
             })
             .await;
         if outcome.changed {
@@ -31856,40 +33051,21 @@ impl AppState {
         }
     }
 
-    fn relay_completed_current_merge(
+    async fn relay_completed_current_merge(
         self: &Arc<Self>,
         key: &str,
-        inner_path: &str,
-        modified: f64,
+        lease: &ManifestLease,
         pending: Option<PendingChildRelay>,
         progress: CurrentMergeProgress,
     ) -> InboundUpdate {
         if !progress.changed && pending.is_none() {
             return InboundUpdate::NotChanged;
         }
-        let state = self.clone();
-        let key = key.to_string();
-        let inner_path = inner_path.to_string();
-        let mut relay =
-            pending.map(|relay| relay.payload.relay_form()).unwrap_or_default();
+        let mut relay = pending.map(|relay| relay.payload).unwrap_or_default();
         if !progress.relay_deltas.is_empty() {
             relay.merge_deltas = progress.relay_deltas;
         }
-        tokio::spawn(async move {
-            let _ = state
-                .publish_to(
-                    &key,
-                    &inner_path,
-                    relay,
-                    PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    },
-                )
-                .await;
-        });
+        self.announce_manifest(key, lease, &relay, &self.live_announcements).await;
         InboundUpdate::Applied
     }
 
@@ -32006,11 +33182,8 @@ impl AppState {
             self.clear_completed_child_bad_files(completed).await;
         }
         Ok(self.relay_completed_current_merge(
-            key,
-            inner_path,
-            modified,
-            pending,
-            progress))
+            key, &transaction.lease, pending, progress,
+        ).await)
     }
 
     /// What a pushed manifest is measured against: whether the xite was
@@ -32324,6 +33497,18 @@ impl AppState {
                 epix_edx::server::RETRYABLE_UPDATE_PREFIX
             ));
         }
+        if !is_root {
+            if let Some(root) = self.content(&key).await {
+                epix_xite::optional_page::verify_pin(&root, inner_path, &bytes)?;
+                // The exact root pin determines the revision, including when
+                // two edits have the same timestamp or an old page is restored.
+                if is_optional_page(&root, inner_path)
+                    && self.verified_manifest_content_locked(&lock_address, inner_path).is_none()
+                {
+                    current_modified = 0.0;
+                }
+            }
+        }
         if new_modified <= current_modified
             && !is_root
             && (!payload.merge_deltas.is_empty() || !payload.merge_objects.is_empty())
@@ -32401,10 +33586,12 @@ impl AppState {
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(format!("File {inner_path} invalid: {e}"));
             }
+            self.suspend_optional_seeding(&lock_address);
             if let Err(e) = self
                 .check_root_download_size(&key, xite.content.as_ref(), bytes.len())
                 .await
             {
+                self.remember_deferred_revision(&lock_address, new_modified).await;
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(e);
             }
@@ -32861,12 +34048,14 @@ impl AppState {
                 }
                 match self
                     .commit_child_candidate(
-                        &finish.keys[0],
-                        &finish.xite,
-                        &finish.inner_path,
-                        bytes,
-                        finish.child_files.as_deref().unwrap_or_default(),
-                        &finish.transaction,
+                        ChildCandidate {
+                            key: &finish.keys[0],
+                            xite: &finish.xite,
+                            inner_path: &finish.inner_path,
+                            bytes,
+                            files: finish.child_files.as_deref().unwrap_or_default(),
+                            transaction: &finish.transaction,
+                        },
                         &mut finish.payload,
                     )
                     .await
@@ -32986,6 +34175,7 @@ impl AppState {
                 &finish.inner_path,
                 relay,
                 PublishOptions {
+                    confirm: false,
                     limit: 3,
                     exhaustive: false,
                     expected_modified: Some(finish.expected_modified),
@@ -33061,16 +34251,18 @@ impl AppState {
             merge_failed,
             missing_child,
         };
-        let modified = Self::inbound_modified(&finish);
-        let can_republish = self.transport.read().await.is_some();
-        self.retain_finished_update(
-            &finish,
-            &outcome,
-            &canonical,
-            modified,
-            can_republish)
-        .await;
-        self.republish_finished_update(&finish, &outcome, can_republish).await;
+        if outcome.relay_ready && finish.child_files.is_some() {
+            self.announce_manifest(
+                &key, &finish.transaction.lease, &finish.payload, &self.live_announcements,
+            ).await;
+        } else {
+            let modified = Self::inbound_modified(&finish);
+            let can_republish = self.transport.read().await.is_some();
+            self.retain_finished_update(
+                &finish, &outcome, &canonical, modified, can_republish,
+            ).await;
+            self.republish_finished_update(&finish, &outcome, can_republish).await;
+        }
         self.updates_in_flight.lock().unwrap().remove(&finish.uri);
         self.emit_finished_update(&finish, outcome.committed).await;
         outcome.relay_ready
@@ -33434,42 +34626,15 @@ impl AppState {
             x.settings.optional_help.insert(directory.to_string(), json!(title));
             (x.storage.clone(), x.content.clone())
         };
-        // Tally the optional files under this directory prefix - the root
-        // content.json's plus those declared by stored child content.jsons
-        // (per-user optional files), which EpixNet counts through its
-        // file_optional table.
         let (mut num, mut size) = (0i64, 0i64);
-        let mut tally = |files: Option<&Value>, dir: &str| {
-            let Some(files) = files.and_then(|f| f.as_object()) else { return;
-            };
-            for (rel, info) in files {
-                let path = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-                if path.starts_with(directory) {
-                    num = num.saturating_add(1);
-                    size = size.saturating_add(
-                        info.get("size")
-                            .and_then(epix_content::verify::exact_nonnegative_size)
-                            .unwrap_or(0),
-                    );
-                }
+        visit_declared_files(&storage, content.as_ref(), "files_optional", |prefix, name, info| {
+            if format!("{prefix}{name}").starts_with(directory) {
+                num = num.saturating_add(1);
+                size = size.saturating_add(
+                    epix_content::verify::exact_nonnegative_size(&info["size"]).unwrap_or(0),
+                );
             }
-        };
-        tally(content.as_ref().and_then(|c| c.get("files_optional")), "");
-        for child in storage.list_files().unwrap_or_else(|e| {
-            eprintln!("optional tally: xite file walk failed: {e}");
-            Vec::new()
-        }) {
-            if !child.ends_with("/content.json") {
-                continue; // the root's was tallied from memory above
-            }
-            let Ok(bytes) = storage.read(&child) else { continue;
-            };
-            let Ok(child_json) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            tally(child_json.get("files_optional"), dir);
-        }
+        });
         self.persist_xites().await;
         // A new directory commitment changes what this node owes, and so the
         // dashboard row's countdown.
@@ -33677,6 +34842,18 @@ impl AppState {
         size: i64,
         asker: Option<u64>,
     ) {
+        self.prompt_optional_access(address, inner_path, size, asker, true);
+    }
+
+    /// Range readers retry after consent and never enqueue a full-file job.
+    pub(crate) fn prompt_optional_access(
+        self: &Arc<Self>,
+        address: &str,
+        inner_path: &str,
+        size: i64,
+        asker: Option<u64>,
+        request_file: bool,
+    ) {
         if !self.optional_prompts.lock().unwrap().insert(address.to_string()) {
             return;
         }
@@ -33702,10 +34879,7 @@ impl AppState {
                 )
             };
             if state.confirm_to(asker, &address, &body, "Download").await {
-                // The prompt was raised by ONE file; enable the toggle but fetch
-                // just that file here (trigger_download = false), not the whole
-                // optional set.
-                if state.set_download_optional(&address, true, false).await {
+                if state.set_download_optional(&address, true, false).await && request_file {
                     let _ = state.request_optional_file(&address, &inner_path).await;
                 }
                 state.push_xite_info(&address).await;
@@ -33973,7 +35147,8 @@ impl AppState {
     /// under two of them is still one download.
     async fn optional_scope_owed(&self, address: &str, dirs: &Option<Vec<String>>) -> usize {
         match dirs {
-            None => self.missing_optional_files(address, None).await.len(),
+            None => self.missing_optional_files(address, None).await.len()
+                + self.missing_optional_pages(address, None).await.len(),
             Some(dirs) => {
                 let mut paths = std::collections::HashSet::new();
                 for d in dirs {
@@ -34060,8 +35235,9 @@ impl AppState {
     }
 
     /// Record how far the update check has walked its candidate peers, and tell
-    /// open pages. Nothing clears this: `xite_info` only reports it while the
-    /// pass is in its checking phase, so a stale pair is never read.
+    /// open pages. `xite_info` only reports it while the pass is in its
+    /// checking phase, and [`Self::end_xite_root_stage`] clears it when the
+    /// walk ends, because the rest of the pass is in that phase too.
     async fn set_check_progress(&self, address: &str, probed: usize, total: usize) {
         {
             let mut xites = self.xites.write().await;
@@ -34943,9 +36119,10 @@ impl AppState {
             key: address.to_string(),
         };
 
+        let page_failures = self.fetch_optional_pages(address, directory).await;
         let todo = self.missing_optional_files(address, directory).await;
         if todo.is_empty() {
-            return (0, 0, false);
+            return (0, page_failures, false);
         }
         let total = todo.len();
         self.log("INFO", format!("Downloading {total} optional file(s) for {address}"),
@@ -34966,7 +36143,7 @@ impl AppState {
         // have the files) and retries only the failures. Bounded so the pass
         // always terminates; the startup resume remains the restart-level retry.
         const ROUNDS: usize = 3;
-        let (mut fetched, mut failed) = (0usize, 0usize);
+        let (mut fetched, mut failed) = (0usize, page_failures);
         let mut bytes_done: u64 = 0;
         let mut cancelled = false;
         // (snapshot index, path, size) - indices stay stable across rounds so
@@ -35161,7 +36338,7 @@ impl AppState {
             .filter(|f| {
                 directory.map(|p| f.inner_path.starts_with(p)).unwrap_or(true)
             })
-            .filter(|f| !optional_file_present(&storage, &stats, &f.inner_path, f.size, f.bigfile))
+            .filter(|f| !f.present(&storage, stats.get(&f.inner_path)))
             .map(|f| (f.inner_path, f.size.max(0) as u64))
             .collect()
     }
@@ -35242,10 +36419,7 @@ impl AppState {
         // missing would re-plan it forever.
         for f in declared_files_under(&storage, Some(&content), "files") {
             let size = f.size.max(0) as u64;
-            let at_size = match storage.path(&f.inner_path) {
-                Ok(p) => tokio::fs::metadata(p).await.map(|m| m.len() as i64 == f.size).unwrap_or(false),
-                Err(_) => false,
-            };
+            let at_size = storage.present_at_size(&f.inner_path, size);
             if at_size {
                 present = present.saturating_add(size);
             } else {
@@ -35255,7 +36429,7 @@ impl AppState {
         let file_limit = self.optional_file_limit_bytes(address).await;
         for f in declared_files_under(&storage, Some(&content), "files_optional") {
             let size = f.size.max(0) as u64;
-            if optional_file_present(&storage, &stats, &f.inner_path, f.size, f.bigfile) {
+            if f.present(&storage, stats.get(&f.inner_path)) {
                 // Already-held files still consume the storage budget, even
                 // when a newly lowered automatic limit would not fetch them.
                 present = present.saturating_add(size);
@@ -36131,7 +37305,7 @@ impl AppState {
         self.xite_updates_in_flight
             .lock()
             .unwrap()
-            .insert(address.to_string(), UPDATE_PHASE_DELETING);
+            .insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_DELETING));
         // Invalidate before asynchronous removal starts: deletion can finish
         // between watcher ticks, and a later re-add needs its own lookup.
         self.xite_domain_lookups.lock().unwrap().remove(address);
@@ -36144,7 +37318,7 @@ impl AppState {
                 .remove_xite_owned(&owned_address, &task_progress, take_back)
                 .await;
             state.retire_clone_attempts(&owned_address).await;
-            state.end_xite_update(&owned_address);
+            state.end_xite_delete(&owned_address);
             if matches!(
                 &removed,
                 Ok(XiteRemovalOutcome::Unknown | XiteRemovalOutcome::Kept) | Err(_)
@@ -36168,7 +37342,7 @@ impl AppState {
         {
             Ok(removed) => removed,
             Err(error) => {
-                self.end_xite_update(address);
+                self.end_xite_delete(address);
                 self.log("ERROR", format!("Xite removal completion failed: {error}"))
                     .await;
                 progress.report("Site deletion failed; check the node log.", -1);
@@ -36239,6 +37413,7 @@ impl AppState {
         canonical: &str,
         keys: &[String],
     ) -> Result<(), String> {
+        self.forget_community(canonical)?;
         let _metadata = self.metadata_persistence_lock.lock().await;
         let mut remove = keys.iter().cloned().collect::<std::collections::HashSet<_>>();
         remove.insert(canonical.to_string());
@@ -36404,8 +37579,9 @@ impl AppState {
         // masked the owed count for exactly the xites that most need to show
         // one.
         let optional_pass_running = self.optional_pass_in_flight(address);
-        let update_phase = self.xite_update_phase(address);
-        let (settings, display, content, known_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress,
+        let (update_phase, sync_step) = self.xite_updates_in_flight.lock().unwrap()
+            .get(address).map(|a| (Some(a.phase), a.step())).unwrap_or_default();
+        let (settings, display, content, known_peers, connected_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress, sync_status, initial_sync,
         ) = {
             let xites = self.xites.read().await;
             let Some(entry) = xites.get(address) else {
@@ -36424,8 +37600,10 @@ impl AppState {
             // How far the CURRENT phase has got, as `(done, total)`, for the
             // row's progress bar. Files while a batch is draining, otherwise
             // the check's walk through its candidate peers. Only reported for
-            // the phase it belongs to, which is what keeps a stale pair from
-            // ever being read - neither is cleared when its phase ends.
+            // the phase it belongs to, which keeps a stale pair from being
+            // read. The peer pair is also cleared when the walk ends
+            // (`end_xite_root_stage`), because the pass stays in the checking
+            // phase after it.
             let progress = if entry.tasks_active > 0 && entry.tasks_total > 0 {
                 Some((entry.tasks_total.saturating_sub(entry.tasks_active), entry.tasks_total,
                 ))
@@ -36448,12 +37626,15 @@ impl AppState {
                 // null check, so null kills the whole xite list render.
                 entry.content.as_ref().map(summarize_content).unwrap_or_else(|| json!({})),
                 entry.peers.len() as i64,
+                self.hosts_for(address, entry.content.as_ref(), entry.settings.serving).total,
                 entry.started_task_num,
                 entry.tasks_active,
                 entry.workers,
                 entry.optional_progress.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null),
                 optional_left,
                 progress,
+                entry.sync.status(update_phase),
+                !entry.sync.checked_once,
             )
         };
 
@@ -36508,7 +37689,11 @@ impl AppState {
             // that watched it start. Events alone can't do that: they only
             // reach pages that were already open.
             "update_phase": update_phase,
+            "sync_status": sync_status,
+            "initial_sync": initial_sync,
+            "sync_step": sync_step,
             "clone_status": self.clone_status(address),
+            "publish_pending": self.publish_pending(address),
             // How far the current phase has got, for the row's progress bar:
             // `{done, total}`, or null when the phase has nothing countable
             // (staging a content.json, waiting out a retry backoff). Better an
@@ -36520,7 +37705,9 @@ impl AppState {
             "settings": public_settings(&settings),
             "size_limit": size_limit,
             "next_size_limit": next_size_limit,
+            "default_peer_limit": self.default_peer_limit().await,
             "peers": peers.max(1),
+            "connected_peers": connected_peers,
             "started_task_num": started_task_num,
             "tasks": tasks_active,
             // Optional files this node PROMISED to fetch and hasn't got yet -
@@ -36547,7 +37734,11 @@ impl AppState {
     pub async fn xite_list(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for address in self.xite_addresses().await {
+        // Commands such as siteUpdate require a raw address. Prefer the
+        // canonical registration over any alias sharing that content.
+        let mut addresses = self.xite_addresses().await;
+        addresses.sort_by_key(|address| address.contains('.'));
+        for address in addresses {
             let info = self.xite_info(&address).await;
             if info.is_null() {
                 continue;
@@ -36965,6 +38156,165 @@ const MERGE_SWEEP_POOL: usize = 16;
 /// over Tor, for every merge file of every xite each sweep.
 const MERGE_SWEEP_UNION: usize = 2;
 
+/// Open links a merge sweep needs before it stops dialing anyone else. Twice
+/// the copies one file wants, so a file still has a choice of sources.
+const MERGE_SWEEP_LINKED: usize = 2 * MERGE_SWEEP_UNION;
+
+/// How long the merge sweep of an update pass keeps starting requests. A
+/// sweep asks peers for every declared merge file, one file at a time, and a
+/// file no peer holds walks the whole pool. On a slow network that took 20
+/// to 45 minutes for a single forum, and its row stayed busy all that time.
+/// Requests already sent still finish, so a sweep ends at most one request
+/// later than this. What it did not reach waits for the next pass. A sweep
+/// that backfills a clone or a kept download has no limit: nothing is
+/// waiting on it, and the pages it fills are.
+const MERGE_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// An answer this late that carries nothing counts against the peer. A real
+/// "no such file" comes back in a round trip. A stalled link gives the same
+/// answer, but only when the request times out.
+const MERGE_SWEEP_SLOW_REPLY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Late empty answers before a sweep stops asking a peer. The first one may
+/// only be the dial: an overlay link can take that long to open and then
+/// answer at once. The second one is a stalled link.
+const MERGE_SWEEP_SLOW_REPLIES: u8 = 2;
+
+/// How long a failed dial keeps a peer out of root checks and merge sweeps.
+/// After that it is dialed once more, and any answer clears it sooner. One
+/// update period: a dead address then costs about one dial per period for
+/// the whole node, instead of several in every pass of every xite.
+const UNREACHABLE_PEER_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The peers whose last dial failed, and when. See
+/// [`AppState::note_dial_failures`].
+#[derive(Default)]
+struct UnreachablePeers {
+    /// Goes up with every network change. A dial that began before one says
+    /// nothing about the network after it.
+    network: u64,
+    failed: HashMap<PeerAddr, tokio::time::Instant>,
+}
+
+/// What the files of one merge sweep share: its deadline, and the peers it
+/// gave up on. Without the second, a dead or stalled candidate is asked
+/// again, and waited for again, for every file of the sweep.
+struct MergeSweep {
+    /// `None` for a sweep that runs to the end however long that takes.
+    deadline: Option<tokio::time::Instant>,
+    /// Late empty answers per peer. A failed dial counts as all of them.
+    strikes: std::sync::Mutex<HashMap<PeerAddr, u8>>,
+    /// Time ran out with something left to ask.
+    cut: AtomicBool,
+    /// The file in hand left out a stalled peer and ended short of copies.
+    passed_over: AtomicBool,
+    /// Where the next sweep starts, if not at the top of the list.
+    resume: std::sync::Mutex<Option<String>>,
+}
+
+/// What one merge sweep ends with: files declared, files asked for, the
+/// ones asked of every peer the sweep still had, files no peer served, and
+/// whether any new record landed.
+#[derive(Default)]
+struct MergeSweepTally {
+    declared: usize,
+    files: usize,
+    in_full: Vec<String>,
+    unserved: usize,
+    changed: bool,
+}
+
+impl MergeSweep {
+    /// A peer whose dial failed: no answer of any kind will come from it.
+    const DIAL_FAILED: u8 = u8::MAX;
+
+    fn new(budget: Option<std::time::Duration>) -> Self {
+        Self {
+            deadline: budget.map(|budget| tokio::time::Instant::now() + budget),
+            strikes: Default::default(),
+            cut: Default::default(),
+            passed_over: Default::default(),
+            resume: Default::default(),
+        }
+    }
+
+    fn spent(&self) -> bool {
+        self.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Time ran out with a request left that a whole sweep would have made.
+    /// Such a sweep cannot say that no peer has the files.
+    fn mark_cut(&self) {
+        self.cut.store(true, Ordering::Relaxed);
+    }
+
+    fn cut(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
+    }
+
+    /// Time ran out before `path` was asked for. The next sweep starts
+    /// there, whatever claim an earlier file made: it would otherwise cover
+    /// the same stretch again and never reach the end of the list.
+    fn stop_before(&self, path: &str) {
+        self.mark_cut();
+        *self.resume.lock().unwrap() = Some(path.to_owned());
+    }
+
+    /// `path` has been asked for, with `tried` requests answered. The next
+    /// sweep asks for it again first if nobody could be asked, or if it left
+    /// out a stalled peer and ended short of copies. The first such file
+    /// keeps the claim.
+    fn after_file(&self, path: &str, tried: usize) {
+        let passed_over = self.passed_over.swap(false, Ordering::Relaxed);
+        if passed_over || tried == 0 {
+            self.resume.lock().unwrap().get_or_insert_with(|| path.to_owned());
+        }
+    }
+
+    fn resume(&self) -> Option<String> {
+        self.resume.lock().unwrap().clone()
+    }
+
+    fn strikes(&self, peer: &PeerAddr) -> u8 {
+        self.strikes.lock().unwrap().get(peer).copied().unwrap_or(0)
+    }
+
+    fn gave_up_on(&self, peer: &PeerAddr) -> bool {
+        self.strikes(peer) >= MERGE_SWEEP_SLOW_REPLIES
+    }
+
+    /// A stalled peer may still hold a file it was not asked for. A peer
+    /// that cannot be dialed serves nothing, so leaving it out loses nothing.
+    fn stalled(&self, peer: &PeerAddr) -> bool {
+        (MERGE_SWEEP_SLOW_REPLIES..Self::DIAL_FAILED).contains(&self.strikes(peer))
+    }
+
+    /// One file left out a stalled peer and ended short of copies.
+    fn note_passed_over(&self) {
+        self.passed_over.store(true, Ordering::Relaxed);
+    }
+
+    /// Count one answer against the peer: a failed dial ends it for this
+    /// sweep, a late answer that carried nothing is one strike.
+    fn note_reply(&self, peer: &PeerAddr, dial_failed: bool, served: bool, took: std::time::Duration) {
+        if !dial_failed && (served || took < MERGE_SWEEP_SLOW_REPLY) {
+            return;
+        }
+        let mut strikes = self.strikes.lock().unwrap();
+        let entry = strikes.entry(peer.clone()).or_default();
+        *entry = if dial_failed { Self::DIAL_FAILED } else { (*entry).min(Self::DIAL_FAILED - 2) + 1 };
+    }
+}
+
+/// The inner paths of the merge files one content.json declares.
+fn merge_file_paths(content_path: &str, content: &Value) -> Vec<String> {
+    let dir = content_path.strip_suffix("content.json").unwrap_or("").trim_end_matches('/');
+    epix_content::declared_merge_files(content)
+        .into_iter()
+        .map(|rel| if dir.is_empty() { rel } else { format!("{dir}/{rel}") })
+        .collect()
+}
+
 /// Fisher-Yates with a cheap xorshift seed. Merge sweeps shuffle their
 /// candidate pool so the fetch race has a different grid every pass: with the
 /// registry's stable reputation order, the same responsive peer won every
@@ -37357,6 +38707,44 @@ struct DeclaredOptional {
     piece_size: i64,
 }
 
+impl DeclaredOptional {
+    fn from_entry(inner_path: String, entry: &Value) -> Self {
+        Self {
+            inner_path,
+            size: entry.get("size").and_then(epix_content::verify::exact_nonnegative_size).unwrap_or(0),
+            sha512: entry.get("sha512").and_then(Value::as_str).unwrap_or_default().to_string(),
+            bigfile: entry.get("piecemap").is_some(),
+            piece_size: entry.get("piece_size").and_then(Value::as_i64).unwrap_or(1024 * 1024),
+        }
+    }
+
+    fn present(&self, storage: &XiteStorage, stat: Option<&epix_xite::OptionalFileStat>) -> bool {
+        optional_file_present(storage, stat, &self.inner_path, self.size, self.bigfile)
+    }
+
+    fn row(
+        &self,
+        storage: &XiteStorage,
+        stat: Option<&epix_xite::OptionalFileStat>,
+        downloaded: bool,
+        pinned: bool,
+        peers: usize,
+    ) -> Value {
+        json!({
+            "inner_path": self.inner_path,
+            "size": self.size,
+            "sha512": self.sha512,
+            "is_downloaded": downloaded,
+            "is_pinned": pinned,
+            "uploaded": stat.map(|s| s.uploaded).unwrap_or(0),
+            "peer": peers + usize::from(downloaded),
+            "time_downloaded": optional_time_downloaded(
+                storage, stat.map(|s| s.time_downloaded), downloaded, &self.inner_path,
+            ),
+        })
+    }
+}
+
 /// Whether `optionalFileList`'s filters drop this file: the `downloaded` and
 /// `bigfile` filter words, and the search box's `filter_inner_path` LIKE
 /// pattern.
@@ -37388,11 +38776,11 @@ fn optional_time_downloaded(
     is_downloaded: bool,
     inner_path: &str,
 ) -> i64 {
-    if let Some(t) = recorded.filter(|t| *t > 0) {
-        return t;
-    }
     if !is_downloaded {
         return 0;
+    }
+    if let Some(t) = recorded.filter(|t| *t > 0) {
+        return t;
     }
     storage
         .path(inner_path)
@@ -37413,19 +38801,18 @@ fn add_bigfile_row_fields(
     row: &mut Value,
     f: &DeclaredOptional,
     is_downloaded: bool,
-    downloading: &std::collections::HashSet<String>,
+    downloading: bool,
 ) -> Option<i64> {
     if !f.bigfile {
         return None;
     }
     let piece_size = f.piece_size.max(1);
-    let pieces = (f.size + piece_size - 1) / piece_size;
+    let pieces = f.size / piece_size + i64::from(f.size % piece_size != 0);
     if let Value::Object(o) = row {
         o.insert("pieces".into(), json!(pieces));
         o.insert("pieces_downloaded".into(), json!(if is_downloaded { pieces } else { 0 }),
         );
-        o.insert("is_downloading".into(), json!(downloading.contains(&f.inner_path)),
-        );
+        o.insert("is_downloading".into(), json!(downloading));
     }
     if is_downloaded {
         None
@@ -37455,47 +38842,58 @@ fn declared_files_under(
     key: &str,
 ) -> Vec<DeclaredOptional> {
     let mut out = Vec::new();
-    let mut scan = |files: Option<&Value>, dir: &str| {
-        let Some(files) = files.and_then(|f| f.as_object()) else { return;
-        };
-        for (rel, info) in files {
-            let inner_path =
-                if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-            out.push(DeclaredOptional {
-                inner_path,
-                size: info
-                    .get("size")
-                    .and_then(epix_content::verify::exact_nonnegative_size)
-                    .unwrap_or(0),
-                sha512: info
-                    .get("sha512")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                bigfile: info.get("piecemap").is_some(),
-                piece_size: info
-                    .get("piece_size")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(1024 * 1024),
-            });
-        }
-    };
-    scan(content.and_then(|c| c.get(key)), "");
-    for child in storage.list_files().unwrap_or_else(|e| {
+    visit_declared_files(storage, content, key, |prefix, name, entry| {
+        out.push(DeclaredOptional::from_entry(format!("{prefix}{name}"), entry));
+    });
+    out
+}
+
+/// Read each cached index branch once per inventory. Startup and directory
+/// counts can consume the same entries as the Files tab without retaining
+/// the whole listing or resolving a separate proof for each payload.
+fn visit_declared_files(
+    storage: &XiteStorage,
+    root: Option<&Value>,
+    key: &str,
+    mut visit: impl FnMut(&str, &str, &Value),
+) {
+    if let Some(content) = root {
+        visit_manifest_entries(storage, root, "content.json", content, key, &mut visit);
+    }
+    for child in storage.list_child_manifests().unwrap_or_else(|e| {
         eprintln!("optional scan: xite file walk failed: {e}");
         Vec::new()
     }) {
-        if !child.ends_with("/content.json") || child == "content.json" {
+        let Ok(bytes) = storage.read(&child) else { continue };
+        if root.is_some_and(|doc| epix_xite::optional_page::verify_pin(doc, &child, &bytes).is_err()) {
             continue;
         }
-        let Ok(bytes) = storage.read(&child) else { continue;
-        };
-        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { continue;
-        };
-        let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        scan(json.get(key), dir);
+        let Ok(content) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        visit_manifest_entries(storage, root, &child, &content, key, &mut visit);
     }
-    out
+}
+
+fn visit_manifest_entries(
+    storage: &XiteStorage,
+    root: Option<&Value>,
+    governing: &str,
+    content: &Value,
+    key: &str,
+    mut visit: impl FnMut(&str, &str, &Value),
+) {
+    let Some(prefix) = governing.strip_suffix("content.json") else { return };
+    if let Some(files) = content[key].as_object() {
+        for (name, entry) in files {
+            visit(prefix, name, entry);
+        }
+    }
+    if key == "files_optional" && content["file_tree"] == 1 {
+        if let Some(root) = root {
+            epix_xite::file_tree::visit_local(root, governing, content, storage, |name, entry| {
+                visit(prefix, name, &entry);
+            });
+        }
+    }
 }
 
 /// SQL `LIKE` match, case-insensitive, for `optionalFileList`'s
@@ -37538,14 +38936,14 @@ fn sql_like(pattern: &str, text: &str) -> bool {
 /// files forever.
 fn optional_file_present(
     storage: &XiteStorage,
-    stats: &HashMap<String, epix_xite::OptionalFileStat>,
+    stat: Option<&epix_xite::OptionalFileStat>,
     path: &str,
     size: i64,
     bigfile: bool,
 ) -> bool {
     let at_size = size >= 0 && storage.present_at_size(path, size as u64);
     if bigfile {
-        at_size && stats.get(path).map(|s| s.time_downloaded > 0).unwrap_or(false)
+        at_size && stat.is_some_and(|s| s.time_downloaded > 0)
     } else {
         at_size
     }
@@ -37565,8 +38963,8 @@ fn edx_live_progress(stats: &Value) -> Option<(u64, u64)> {
 }
 
 /// One status-sampler tick's phase line, from the byte delta, the file's
-/// size, and the peer count (connected peers for an EDX transfer, else the
-/// connectable count). Byte-level % only exists when bytes moved; otherwise
+/// size, and the connected peer count for an EDX transfer.
+/// Byte-level % only exists when bytes moved; otherwise
 /// the phase names what the fetch is doing.
 fn optional_fetch_status(got: u64, file_size: u64, peers: usize, suffix: &str) -> String {
     if got > 0 {
@@ -37616,40 +39014,19 @@ fn compute_optional_state(
     // files entirely, which hid the sidebar's whole Optional-files card (and
     // its toggles) on user-content xites.
     let mut declared = 0i64;
-    let mut scan = |files: Option<&Value>, dir: &str| {
-        let Some(files) = files.and_then(|f| f.as_object()) else { return;
-        };
-        for (rel, info) in files {
-            let Some(sha512) = info.get("sha512").and_then(|v| v.as_str()) else { continue;
-            };
-            let path = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-            let size = info
-                .get("size")
-                .and_then(epix_content::verify::exact_nonnegative_size)
-                .unwrap_or(0);
-            declared = declared.saturating_add(size);
-            // Presence by stat (plus the bigfile completion stamp), never by
-            // hash: this runs for every xite at every startup, and re-hashing
-            // a media xite's gigabytes each boot pinned the disk for minutes.
-            let bigfile = info.get("piecemap").is_some();
-            if optional_file_present(storage, stats, &path, size, bigfile) {
-                hf.add_hash(sha512);
-                bytes = bytes.saturating_add(size);
-            }
+    visit_declared_files(storage, content, "files_optional", |prefix, name, info| {
+        let Some(sha512) = info["sha512"].as_str() else { return };
+        let size = epix_content::verify::exact_nonnegative_size(&info["size"]).unwrap_or(0);
+        declared = declared.saturating_add(size);
+        // Startup checks presence by stat plus the bigfile completion stamp.
+        // Only metadata pages need hashing here, never the payloads.
+        let path = format!("{prefix}{name}");
+        let bigfile = info.get("piecemap").is_some();
+        if optional_file_present(storage, stats.get(&path), &path, size, bigfile) {
+            hf.add_hash(sha512);
+            bytes = bytes.saturating_add(size);
         }
-    };
-    scan(content.and_then(|c| c.get("files_optional")), "");
-    for child in walk_content_json(storage.root()) {
-        if child == "content.json" {
-            continue; // the root was scanned from memory above
-        }
-        let Ok(raw) = storage.read(&child) else { continue;
-        };
-        let Ok(json) = serde_json::from_slice::<Value>(&raw) else { continue;
-        };
-        let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        scan(json.get("files_optional"), dir);
-    }
+    });
     (hf, bytes, declared)
 }
 
@@ -37824,6 +39201,11 @@ mod tests {
     include!("state/merger_index_tests.rs");
     include!("state/merger_cache_tests.rs");
     include!("state/child_promotion_tests.rs");
+    include!("state/optional_page_tests.rs");
+    include!("state/optional_tree_tests.rs");
+    include!("state/startup_seeding_tests.rs");
+    #[cfg(any(unix, windows))]
+    include!("state/tests/publish_receipt.rs");
 
     /// The xID xite asks for an identity's RLN commitment before the chain
     /// link exists, so a minted address not linked yet counts as held.
@@ -38790,14 +40172,7 @@ mod tests {
 
         // A direct clone can bypass all_trackers. Its real Epix failure must
         // still count, while the two unsupported entries get no verdict.
-        state
-            .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Default::default(),
-                stall: Default::default(),
-                release: Default::default(),
-                pex_reply: Vec::new(),
-            }))
-            .await;
+        state.set_edx_fetcher(Arc::new(HardeningFetcher::default())).await;
         state.announce_to_trackers("epix1xyz", &[tcp.clone(), udp, community]).await;
         let stats = state.announcer_stats_planned().await;
         assert_eq!(stats.as_object().unwrap().len(), 1);
@@ -38852,9 +40227,24 @@ mod tests {
         assert_eq!(edx_live_progress(&json!({ "have": 42 })), Some((42, 0)));
 
         // Nothing tracked (msgpack fallback, dial phase): the sampler falls
-        // back to the optional-bytes delta and the connectable count.
+        // back to the optional-bytes delta alone.
         assert_eq!(edx_live_progress(&Value::Null), None);
         assert_eq!(edx_live_progress(&json!({ "have": null, "session": {} })), None);
+    }
+
+    #[tokio::test]
+    async fn optional_pool_does_not_report_dial_candidates_as_active_transfers() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        state
+            .add_xite(address, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.add_peers(address, [PeerAddr::parse("1.1.1.1:15441").unwrap()]).await;
+        assert_eq!(state.connectable_peers(address, 20).await.len(), 1);
+        let files = [("video.mp4".to_owned(), 100)];
+        assert_eq!(state.optional_pool_sample(address, &files, 0).await, (0, 0));
+        assert_eq!(state.xite_info(address).await["connected_peers"], 0);
     }
 
     #[test]
@@ -39038,8 +40428,10 @@ mod tests {
         let state = AppState::with_data_dir("test", dir.path());
         let path = dir.path().join("browser-settings.json");
 
-        // No file: not running under Epix Browser; tor_clearnet defaults on.
-        assert_eq!(state.browser_settings().await, (false, true));
+        assert_eq!(state.browser_settings().await, (false, false));
+        state.set_browser_host(BrowserHost::Desktop { tor_on: true });
+        assert_eq!(state.browser_settings().await, (true, true));
+        assert!(!path.exists(), "reading the default must not save a preference");
 
         // File present with the checkbox off: Epix Browser, clearnet NOT via Tor.
         std::fs::write(&path, br#"{"tor_clearnet": false}"#).unwrap();
@@ -39048,6 +40440,11 @@ mod tests {
         // File present without the key: default on (opt-out).
         std::fs::write(&path, br#"{"clearnet_allow": {}}"#).unwrap();
         assert_eq!(state.browser_settings().await, (true, true));
+
+        std::fs::write(&path, br#"{"tor_clearnet":"yes"}"#).unwrap();
+        assert_eq!(state.browser_settings().await, (true, false));
+        std::fs::write(&path, b"invalid").unwrap();
+        assert_eq!(state.browser_settings().await, (true, false));
     }
 
     #[tokio::test]
@@ -40079,6 +41476,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rollback_restores_the_stage_when_a_duplicate_becomes_the_store_owner() {
+        use epix_blob::store::{Store, StoreConfig};
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(Store::open_with(
+            dir.path().join("store"),
+            StoreConfig {
+                xite_root: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        ).unwrap());
+        let bytes = vec![0x51; 64 * 1024];
+        let id = epix_blob::ObjId::of(&bytes);
+        let mut file = PromotedFile {
+            journal: PromotionJournalFile {
+                inner_path: "asset.bin".into(),
+                staged_inner: "staged.bin".into(),
+                backup_inner: "backup.bin".into(),
+                had_final: true,
+                new_id: Some(id.to_string()),
+                old_id: Some(id.to_string()),
+            },
+            staged_path: dir.path().join("staged.bin"),
+            final_path: dir.path().join("asset.bin"),
+            backup_path: dir.path().join("backup.bin"),
+            new_object: Some((store.clone(), id)),
+            old_object: Some((store.clone(), id)),
+            staged_moved: false,
+            old_relocated: false,
+            new_relocated: false,
+            same_object_retargeted: false,
+        };
+        let other = dir.path().join("other.bin");
+        for path in [&file.staged_path, &file.final_path, &other] {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        store.adopt_extern(id, epix_blob::Ns::Plain, &file.final_path, 1).unwrap();
+        file.backup_destination().unwrap();
+        store.relocate_extern(id, &file.backup_path, &other).unwrap();
+        assert!(file.install_staged().unwrap_err().contains("lost its owned Store row"));
+        file.rollback().unwrap();
+        assert_eq!(std::fs::read(&file.staged_path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&file.final_path).unwrap(), bytes);
+        assert!(!file.backup_path.exists());
+        assert!(store.is_extern_at(id, &other).unwrap());
+    }
+
     #[tokio::test]
     async fn promotion_uses_the_exact_store_owner_when_old_b3_is_missing_or_wrong() {
         for wrong_manifest_id in [None, Some(epix_blob::ObjId::of(b"wrong manifest id"))] {
@@ -40235,10 +41680,12 @@ mod tests {
         .unwrap();
         let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
         for (inner_path, bytes) in staged_files {
-            let staged_inner = transaction
-                .lease
-                .register_staged(storage, inner_path, None)
-                .unwrap();
+            let staged_inner = if transaction.lease.content["optional_tree"] == 1 {
+                transaction.lease.register_staged_bytes(storage, inner_path, bytes)
+            } else {
+                transaction.lease.register_staged(storage, inner_path, None)
+            }
+            .unwrap();
             stage_storage.write(&staged_inner, bytes).unwrap();
         }
         let mut promotion =
@@ -41788,6 +43235,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_optional_db_input_waits_for_current_bytes() {
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let path = "data/folders/page.json";
+        let current = br#"{"revision":2}"#;
+        let entry = json!({
+            "size": current.len(),
+            "sha512": XiteStorage::hash_bytes(current),
+        });
+        let authority = |section: &str| VerifiedDbAuthority {
+            manifests: vec![VerifiedManifestUnit {
+                inner_path: "content.json".into(),
+                content: json!({ (section): { (path): entry } }),
+            }],
+            manifest_chains: HashMap::from([("content.json".into(), vec![])]),
+        };
+        let optional = authority("files_optional");
+        let required = authority("files");
+        for stale in [br#"{}"#.as_slice(), br#"{"revision":1}"#.as_slice()] {
+            storage.write(path, stale).unwrap();
+            let snapshot = AppState::db_snapshot_from_authority("test", &storage, &optional)
+                .await
+                .unwrap();
+            assert!(snapshot.paths.iter().any(|name| name == path));
+            assert!(!snapshot.values.iter().any(|(name, _)| name == path));
+            // An explicit ingest still has to verify the requested file.
+            assert!(AppState::db_snapshot_from_authority_selected(
+                "test", &storage, &optional, None, Some(path),
+            )
+            .await
+            .is_err());
+            assert!(AppState::db_snapshot_from_authority("test", &storage, &required)
+                .await
+                .is_err());
+        }
+        storage.write(path, current).unwrap();
+        let refreshed = AppState::db_snapshot_from_authority("test", &storage, &optional)
+            .await
+            .unwrap();
+        assert!(refreshed.values.contains(&(path.into(), json!({"revision": 2}))));
+    }
+
+    #[tokio::test]
     async fn staged_root_update_with_changed_db_input_commits() {
         // A resync stages a changed .json data file (a database input) in the
         // transaction's stage root; the live tree still holds the previous
@@ -42346,11 +43836,17 @@ mod tests {
                 },
             ).await;
 
-        let rows = state
-            .db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null,
-            )
-            .await
-            .unwrap();
+        // A live page can query an already installed, current database
+        // while the clone continues fetching unrelated files.
+        state.begin_clone(&addr);
+        let rows = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null),
+        )
+        .await
+        .expect("current rows were blocked by the clone")
+        .unwrap();
+        state.end_clone(&addr);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["title"], "Hello");
         assert_eq!(rows[1]["post_id"], 2);
@@ -42918,7 +44414,9 @@ mod tests {
         async fn run(mode: u8, peer: PeerAddr) -> PushOutcome {
             push_update_to_peer(PushAttempt {
                 job: PublishJob {
+                    confirmation: Confirmation::Ack,
                     address: "1Site".into(),
+                    wire_address: "1Site".into(),
                     inner_path: "content.json".into(),
                     body: Arc::new(vec![1, 2, 3]),
                     modified: 1.0,
@@ -42954,7 +44452,9 @@ mod tests {
         let released = Arc::new(tokio::sync::Notify::new());
         let cancelled = tokio::spawn(push_update_to_peer(PushAttempt {
             job: PublishJob {
+                confirmation: Confirmation::Ack,
                 address: "1Site".into(),
+                wire_address: "1Site".into(),
                 inner_path: "content.json".into(),
                 body: Arc::new(vec![1, 2, 3]),
                 modified: 1.0,
@@ -43170,24 +44670,41 @@ mod tests {
         assert_eq!(state.content(&address).await.unwrap()["modified"].as_i64(), Some(2000));
     }
 
+    type SignedRequest = (PeerAddr, String, tokio::sync::oneshot::Sender<Result<Option<Vec<u8>>, String>>);
+
     /// Fetcher stand-in for the tests below: records every
     /// address `fetch_signed` is asked to dial (optionally parking there like
     /// a peer that handshakes and then never answers), and answers `pex` with
     /// a canned reply.
+    #[derive(Default)]
     struct HardeningFetcher {
+        root_pushes: Option<tokio::sync::mpsc::UnboundedSender<(PeerAddr, String, Arc<Vec<u8>>)>>,
+        page_requests: Option<tokio::sync::mpsc::UnboundedSender<(
+            Vec<String>, tokio::sync::oneshot::Sender<HashMap<String, Vec<u8>>>,
+        )>>,
         tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
         stall: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<tokio::sync::Notify>,
         pex_reply: Vec<PeerAddr>,
+        signed_requests: Option<tokio::sync::mpsc::UnboundedSender<SignedRequest>>,
     }
     #[async_trait::async_trait]
     impl EdxFetcher for HardeningFetcher {
+        fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+            Some(Arc::new(TestRecordSource(peer.clone(), self.signed_requests.clone()?)))
+        }
+
         async fn fetch_signed(
             &self,
             peer: PeerAddr,
             _: &str,
-            _: &str,
+            path: &str,
         ) -> Result<Option<Vec<u8>>, String> {
+            if let Some(requests) = &self.signed_requests {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                requests.send((peer, path.to_string(), send)).unwrap();
+                return receive.await.unwrap();
+            }
             self.tried.lock().unwrap().push(peer);
             while self.stall.load(std::sync::atomic::Ordering::SeqCst) {
                 let released = self.release.notified();
@@ -43204,11 +44721,13 @@ mod tests {
         async fn fetch_signed_many(
             &self,
             _: &str,
-            _: Vec<String>,
+            paths: Vec<String>,
             _: Vec<PeerAddr>,
             _: Option<EdxSignedProgress>,
         ) -> HashMap<String, Vec<u8>> {
-            unreachable!()
+            let (reply, response) = tokio::sync::oneshot::channel();
+            self.page_requests.as_ref().unwrap().send((paths, reply)).unwrap();
+            response.await.unwrap()
         }
         async fn fetch_range(
             &self,
@@ -43221,26 +44740,33 @@ mod tests {
         }
         async fn push_update(
             &self,
-            _: PeerAddr,
-            _: &str,
-            _: &str,
-            _: Arc<Vec<u8>>,
+            peer: PeerAddr,
+            site: &str,
+            path: &str,
+            bytes: Arc<Vec<u8>>,
             _: f64,
             _: Arc<UpdatePayload>,
             _: Arc<Vec<String>>,
             _: Arc<EdxPushProgress>,
         ) -> Result<bool, EdxPushError> {
+            if let Some(pushes) = &self.root_pushes {
+                assert_eq!(path, "content.json");
+                let _ = pushes.send((peer, site.to_string(), bytes));
+            }
             Ok(false)
         }
+        // A root update asks for its changed files in one batch, even when
+        // there are none. This stand-in holds no files.
         async fn fetch_files(
             &self,
             _: &str,
-            _: Vec<EdxWant>,
+            want: Vec<EdxWant>,
             _: Vec<PeerAddr>,
             _: Option<Value>,
             _: Option<EdxBatchProgress>,
         ) -> EdxBatch {
-            unreachable!()
+            let missed = want.into_iter().map(|w| w.inner_path).collect();
+            EdxBatch { done: Vec::new(), missed, bytes: 0 }
         }
         async fn list_signed(
             &self,
@@ -43329,7 +44855,7 @@ mod tests {
                 tried: tried.clone(),
                 stall: stall.clone(),
                 release: release.clone(),
-                pex_reply: Vec::new(),
+                ..Default::default()
             }))
             .await;
         let mut failures: Vec<String> = Vec::new();
@@ -43626,10 +45152,8 @@ mod tests {
         }));
         state
             .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Arc::new(std::sync::Mutex::new(Vec::new())),
-                stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                release: Arc::new(tokio::sync::Notify::new()),
                 pex_reply: reply,
+                ..Default::default()
             }))
             .await;
 
@@ -48553,6 +50077,14 @@ mod tests {
             "child/content.json",
         );
 
+        assert!(state
+            .delete_optional_or_file(&address, "child/avatar.jpg", None, &address, true)
+            .await
+            .is_err());
+        assert!(storage.exists("child/avatar.jpg"));
+        assert!(serde_json::from_slice::<Value>(&storage.read("child/content.json").unwrap())
+            .unwrap()["files_optional"].get("avatar.jpg").is_some());
+
         state
             .delete_file(&address, "child/avatar.jpg", None)
             .await
@@ -49602,6 +51134,63 @@ mod tests {
         );
         // The gauge would now render used/total instead of staying empty.
         assert!(rules["current_size"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn optional_file_info_reads_only_the_verified_child_and_one_stat() {
+        const CHILD: &str = "media/af/content.json";
+        const PATH: &str = "media/af/10/photo.bin";
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut child = json!({
+            "address": address, "inner_path": CHILD, "modified": 1.0, "files": {},
+            "files_optional": {
+                "10/photo.bin": { "size": 3, "sha512": XiteStorage::hash_bytes(b"png") },
+                "10/movie.bin": {
+                    "size": 2097153, "sha512": "aa".repeat(32),
+                    "piece_size": 1048576, "piecemap": "10/movie.map"
+                }
+            }
+        });
+        epix_content::sign(&mut child, &key).unwrap();
+        storage.write(CHILD, &serde_json::to_vec(&child).unwrap()).unwrap();
+        let mut root = json!({
+            "address": address, "modified": 1.0, "files": {},
+            "includes": { (CHILD): {} }
+        });
+        epix_content::sign(&mut root, &key).unwrap();
+        storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+        let state = AppState::new("test");
+        state.add_xite(&address, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+        let missing = state.optional_file_info(&address, PATH).await.unwrap();
+        assert_eq!(missing["is_downloaded"], false);
+        assert_eq!(missing["peer"], 0);
+        let movie = state.optional_file_info(&address, "media/af/10/movie.bin").await.unwrap();
+        assert_eq!(movie["piecemap"], "media/af/10/movie.map");
+        assert_eq!(movie["pieces"], 3);
+        assert_eq!(movie["pieces_downloaded"], 0);
+
+        storage.write(PATH, b"png").unwrap();
+        state.set_pin(&address, PATH, true).await;
+        {
+            let mut xites = state.xites.write().await;
+            let xite = xites.get_mut(&address).unwrap();
+            let stat = xite.settings.cache.optional_stats.entry(PATH.into()).or_default();
+            stat.uploaded = 42;
+            stat.time_downloaded = 123;
+        }
+        // A scan of every on-disk child would pick up this unsigned edit.
+        child["files_optional"]["10/photo.bin"]["size"] = json!(10);
+        storage.write(CHILD, &serde_json::to_vec(&child).unwrap()).unwrap();
+        let info = state.optional_file_info(&address, PATH).await.unwrap();
+        assert_eq!(info, json!({
+            "inner_path": PATH, "size": 3, "sha512": XiteStorage::hash_bytes(b"png"),
+            "is_downloaded": true, "peer": 1, "is_pinned": true, "uploaded": 42,
+            "time_downloaded": 123
+        }));
+        assert!(state.optional_file_info(&address, "other").await.unwrap().is_null());
     }
 
     #[tokio::test]
@@ -52342,6 +53931,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_edits_reach_standalone_and_merged_databases() {
+        check_linked_device_edit(false).await;
+        check_linked_device_edit(true).await;
+    }
+
+    async fn check_linked_device_edit(merged: bool) {
+        use crate::command::{CommandRegistry, WsSession};
+
+        let (dir, state, merger) = new_v3_merger().await;
+        let phone = link_test_identity(&state, "editpair").await;
+        let desktop_key = epix_crypt::new_seed();
+        let desktop = epix_crypt::privatekey_to_address(&desktop_key).unwrap();
+        xid_test::link("editpair", &desktop);
+        let owner = epix_crypt::new_seed();
+        let hub = epix_crypt::privatekey_to_address(&owner).unwrap();
+        let storage = XiteStorage::new(dir.path().join("hub"));
+        let path = if merged {
+            "data/users/editpair.epix/posts.json"
+        } else {
+            "data/users/editpair.epix/topics.json"
+        };
+        let file = path.rsplit('/').next().unwrap();
+        let child = "data/users/editpair.epix/content.json";
+        let manifest = |path: &str, key: &str, mut data: Value| {
+            data["address"] = json!(hub);
+            data["inner_path"] = json!(path);
+            data["modified"] = json!(42.0);
+            if data.get("files").is_none() {
+                data["files"] = json!({});
+            }
+            epix_content::sign(&mut data, key).unwrap();
+            storage.write(path, &serde_json::to_vec(&data).unwrap()).unwrap();
+            data
+        };
+        let mut root = json!({"includes":{"data/users/content.json":{}}});
+        if merged {
+            root["merged_type"] = json!("EpixPost");
+        } else {
+            let schema = br#"{
+                "db_name":"Forum","db_file":"db.db","version":2,
+                "maps":{"data/users/.+/topics.json":{
+                    "to_table":[{"node":"post","table":"post"}],
+                    "file_name":"data.json","fold_crdt":"post"
+                }},
+                "tables":{"post":{"cols":[["post_id","INTEGER"],["body","TEXT"],["json_id","INTEGER"]]}}
+            }"#;
+            storage.write("dbschema.json", schema).unwrap();
+            root["files"] = json!({"dbschema.json":{
+                "size":schema.len(), "sha512":XiteStorage::hash_bytes(schema)
+            }});
+        }
+        let root = manifest("content.json", &owner, root);
+        manifest("data/users/content.json", &owner, json!({
+            "user_contents": {
+                "cert_signers":{"xid.epix":["chain"]}, "permissions":{},
+                "permission_rules":{".*":{"max_size":100000,
+                    "merge_files":{(file):{"class":"epix-orset-1","max_size":100000}}
+                }}
+            }
+        }));
+        let cert = epix_crypt::sign_keccak(&format!("{desktop}#xid/editpair"), &desktop_key).unwrap();
+        manifest(child, &desktop_key, json!({
+            "cert_user_id":"editpair@xid.epix", "cert_auth_type":"xid", "cert_sign":cert,
+            "files_merged":{(file):{"class":"epix-orset-1"}}
+        }));
+        let original = signed_merge_record(&desktop_key, "desktop");
+        storage.write(path, &record_delta(original.clone())).unwrap();
+        state.add_xite(&hub, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+        let page = if merged { &merger } else { &hub };
+        let session = WsSession::new(state.clone(), Some(page.clone()));
+        let commands = CommandRegistry::with_defaults();
+        let draft = json!({
+            "body":"phone", "deleted":false, "post_id":original["post_id"],
+            "nonce":original["nonce"], "date_added":original["date_added"],
+            "supersedes":original["clock"], "clock":original["clock"].as_i64().unwrap() + 1,
+            "xid_edit_of":original["sign"]
+        });
+        for invalid in [
+            json!([draft]),
+            json!([draft, "../topics.json", hub]),
+            json!([{"xid_edit_of":original["sign"]}, path, hub]),
+            json!([{"xid_edit_of":"", "post_id":original["post_id"]}, path, hub]),
+        ] {
+            assert!(commands.dispatch(&session, "recordSign", &invalid, 1).await.is_err());
+        }
+        let params = if merged { json!([draft, path, hub]) } else { json!([draft, path]) };
+        let edit = commands.dispatch(&session, "recordSign", &params, 2).await.unwrap();
+        assert_eq!(edit["ctx"], format!("{hub}/{path}"));
+        assert_eq!(edit["author"], phone);
+        assert_eq!(edit["epix_record_proof"]["signer"], phone);
+        state.write_file_owned(&hub, path, &record_delta(edit), Some(page)).await.unwrap();
+        // The phone's first hybrid signature keeps the desktop's classical
+        // anchor available when either kind of database is rebuilt.
+        state.sign_user_content_for(&hub, child, None, None, page).await.unwrap();
+        let signed: Value = serde_json::from_slice(&storage.read(child).unwrap()).unwrap();
+        assert_eq!(signed["epix_user_proof"]["signer"], phone);
+        assert_eq!(signed["epix_legacy_records"][file], json!([
+            epix_content::record::hybrid::legacy_digest(&original)
+        ]));
+        let stored: Value = serde_json::from_slice(&storage.read(path).unwrap()).unwrap();
+        assert_eq!(stored["post"].as_array().unwrap().len(), 2);
+        if merged {
+            state.rebuild_merger_dbs().await;
+        } else {
+            assert!(state.rebuild_xite_db(&hub).await);
+        }
+        let rows = state.db_query(page, "SELECT body FROM post", &Value::Null).await.unwrap();
+        assert_eq!(rows, vec![json!({"body":"phone"})]);
+    }
+
+    #[tokio::test]
     async fn db_merge_snapshot_retains_failure_from_checked_xid_resolution() {
         let dir = tempdir().unwrap();
         let storage = XiteStorage::new(dir.path());
@@ -52636,6 +54336,950 @@ mod tests {
         serde_json::to_vec(&epix_content::make_container(vec![record])).unwrap()
     }
 
+    async fn merge_requests(
+        state: &AppState,
+    ) -> (Vec<PeerAddr>, tokio::sync::mpsc::UnboundedReceiver<SignedRequest>) {
+        let peers = (1..=5)
+            .map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap())
+            .collect();
+        let (send, requests) = tokio::sync::mpsc::unbounded_channel();
+        state.set_edx_fetcher(Arc::new(HardeningFetcher {
+            signed_requests: Some(send),
+            ..Default::default()
+        })).await;
+        (peers, requests)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn root_check_progress_does_not_block_queued_peer_scores() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = DASHBOARD_XITE_ADDRESS;
+        let root = json!({"address": address, "modified": 100, "files": {}});
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: Some(root.clone()),
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.add_peers(address, peers.into_iter().take(2)).await;
+
+        let mut check = Box::pin(state.resync_xite(address));
+        let replies = tokio::select! {
+            result = &mut check => panic!("check ended before both probes started: {result:?}"),
+            pair = async { [requests.recv().await.unwrap(), requests.recv().await.unwrap()] } => pair,
+        };
+
+        // Queue both score writes behind one reader. The first completion
+        // must let the second writer run before progress can take its turn.
+        let reader = state.xites.read().await;
+        for (_, path, reply) in replies {
+            assert_eq!(path, "content.json");
+            reply.send(Ok(Some(serde_json::to_vec(&root).unwrap()))).unwrap();
+        }
+        assert!(futures_util::poll!(&mut check).is_pending());
+        tokio::task::yield_now().await;
+        drop(reader);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), check)
+            .await
+            .expect("progress blocked behind an unpolled peer score");
+        assert_eq!(result, Ok(false));
+        assert_eq!(state.xites.read().await[address].check_peers, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn merge_copies_overlap_and_replace_only_failed_reads() {
+        use epix_worker::PeerOutcome::{ConnectFail, FileOk};
+        use futures_util::FutureExt;
+
+        let (_dir, state, xite, _, _, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        let signers = [epix_crypt::privatekey_to_address(&key).unwrap()];
+        let first = signed_merge_record(&key, "slow peer");
+        let last = signed_merge_record(&key, "fast peer");
+        let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+        let mut fetch = Box::pin(state.union_merge_copies(
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION, None,
+        ));
+
+        // Hold the first reply through both fallback attempts. A serial
+        // implementation never issues the second request at this point.
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        let (peer, _, slow) = requests.try_recv().unwrap();
+        assert_eq!(peer, peers[0]);
+        for (peer, answer) in peers[1..4].iter().zip([
+            Ok(Some(record_delta(forged))),
+            Err("unreachable".into()),
+            Ok(Some(record_delta(last.clone()))),
+        ]) {
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty(), "at most two requests in flight");
+            reply.send(answer).unwrap();
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+        }
+        assert!(requests.is_empty(), "one valid copy and one reserved slot");
+        slow.send(Ok(Some(record_delta(first.clone())))).unwrap();
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(served, 2);
+        let records = epix_content::records_of(&merged);
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(&first) && records.contains(&last));
+        // An answer containing no authorized records is still a completed
+        // transfer for reputation purposes, but cannot satisfy the union.
+        assert_eq!(outcomes, vec![
+            (peers[0].clone(), FileOk),
+            (peers[1].clone(), FileOk),
+            (peers[2].clone(), ConnectFail),
+            (peers[3].clone(), FileOk),
+        ]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_try_live_sender_alone_and_count_a_valid_empty_fallback() {
+        use epix_worker::PeerOutcome::{FileFail, FileOk};
+        use futures_util::FutureExt;
+
+        let state = AppState::new("test");
+        let (peers, mut requests) = merge_requests(&state).await;
+        let empty = epix_content::make_container(Vec::new());
+        let mut fetch = Box::pin(state.union_merge_copies(
+            "test", "posts.json", &[], &peers, 1, None,
+        ));
+        for (peer, answer) in peers.iter().zip([None, Some(serde_json::to_vec(&empty).unwrap())]) {
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty());
+            reply.send(Ok(answer)).unwrap();
+        }
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(merged, empty);
+        assert_eq!(served, 1);
+        assert_eq!(outcomes, vec![(peers[0].clone(), FileFail), (peers[1].clone(), FileOk)]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_recheck_authority_before_committing_both_answers() {
+        let (_dir, state, xite, storage, child, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let original = storage.read(&posts).unwrap();
+        let fetch = state.fetch_and_merge_records(MergeFetchRequest {
+            address: &xite,
+            inner_path: &posts,
+            signers: &[],
+            max_size: None,
+            sender: None,
+            sender_peers: &peers,
+            union_from: MERGE_SWEEP_UNION,
+            transaction: None,
+            sweep: None,
+        });
+        let answer = async {
+            let (_, _, first) = requests.recv().await.unwrap();
+            let (_, _, second) = requests.recv().await.unwrap();
+            first.send(Ok(Some(record_delta(signed_merge_record(&key, "early"))))).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(storage.read(&posts).unwrap(), original);
+            // The accepted declaration no longer matches the stored child.
+            storage.write(&child, b"{}").unwrap();
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "late"))))).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("both authorized requests must start together");
+        assert_eq!(outcome.tried, 2);
+        assert_eq!(outcome.served, 0);
+        assert!(!outcome.changed);
+        assert_eq!(storage.read(&posts).unwrap(), original);
+    }
+
+    /// Answer every request a merge fetch makes until it ends, and report who
+    /// was asked for what. `dead` peers cannot be dialed. `late` peers answer
+    /// with nothing after `delay`. Every other peer answers `reply` at once.
+    async fn answer_merge_requests<T>(
+        fetch: impl std::future::Future<Output = T>,
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<SignedRequest>,
+        dead: &[PeerAddr],
+        late: (&[PeerAddr], std::time::Duration),
+        reply: Option<Vec<u8>>,
+    ) -> (T, Vec<(PeerAddr, String)>) {
+        tokio::pin!(fetch);
+        let mut asked = Vec::new();
+        loop {
+            let (peer, path, answer) = tokio::select! {
+                result = &mut fetch => return (result, asked),
+                Some(request) = requests.recv() => request,
+            };
+            asked.push((peer.clone(), path));
+            if dead.contains(&peer) {
+                answer.send(Err("unreachable".into())).unwrap();
+            } else if late.0.contains(&peer) {
+                let delay = late.1;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = answer.send(Ok(None));
+                });
+            } else {
+                answer.send(Ok(reply.clone())).unwrap();
+            }
+        }
+    }
+
+    fn requests_to(asked: &[(PeerAddr, String)], peer: &PeerAddr) -> usize {
+        asked.iter().filter(|(asked, _)| asked == peer).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_stops_asking_a_peer_that_is_dead_or_stalled() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &peers[..1],
+            (&peers[1..2], MERGE_SWEEP_SLOW_REPLY),
+            None,
+        )
+        .await;
+        // Three files. The peer that cannot be dialed is asked for one. The
+        // one that answers late is asked for two: its first late answer may
+        // only be the dial. The healthy peers are asked for all three.
+        assert_eq!(requests_to(&asked, &peers[0]), 1);
+        assert_eq!(requests_to(&asked, &peers[1]), 2);
+        for peer in &peers[2..] {
+            assert_eq!(requests_to(&asked, peer), 3);
+        }
+        // Nobody had a copy, and the sweep ran to its end: still a failure.
+        // The last file went out without the peer that answers late, so the
+        // next sweep asks for that file first, late peer included.
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        let resume = state.xites.read().await[&xite].merge_sweep_resume.clone();
+        assert!(resume.is_some_and(|path| path.ends_with("/topics.json")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_gives_up_on_a_dead_peer_at_once_and_a_late_one_the_second_time() {
+        let sweep = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        let [dead, late, slow] = [1, 2, 3].map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap());
+        let (fast, long) = (std::time::Duration::from_secs(1), MERGE_SWEEP_SLOW_REPLY);
+        for _ in 0..3 {
+            sweep.note_reply(&slow, false, false, fast);
+            // Slow, but it had the file.
+            sweep.note_reply(&slow, false, true, long);
+        }
+        assert!(!sweep.gave_up_on(&slow));
+        sweep.note_reply(&late, false, false, long);
+        assert!(!sweep.gave_up_on(&late), "the first late answer may only be the dial");
+        sweep.note_reply(&late, false, false, long);
+        assert!(sweep.gave_up_on(&late) && sweep.stalled(&late));
+        sweep.note_reply(&dead, true, false, fast);
+        assert!(sweep.gave_up_on(&dead));
+        assert!(!sweep.stalled(&dead), "a peer that cannot be dialed has nothing to leave out");
+
+        // Who is asked next: the dead and the late peer are left out, and
+        // only the late one counts as passed over.
+        let peers = [dead.clone(), slow.clone(), late.clone()];
+        let mut passed_over = false;
+        let mut candidates = peers.iter().enumerate();
+        let next = AppState::next_merge_candidate(&mut candidates, Some(&sweep), &mut passed_over);
+        assert_eq!(next, Some((1, &slow)));
+        assert!(!passed_over);
+        assert_eq!(AppState::next_merge_candidate(&mut candidates, Some(&sweep), &mut passed_over), None);
+        assert!(passed_over);
+        assert!(!sweep.cut());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_starts_the_next_one_where_it_fell_short() {
+        let sweep = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        sweep.after_file("a.json", 3);
+        assert_eq!(sweep.resume(), None, "a file that was asked for in full leaves no mark");
+        // A file that left out a stalled peer, then one nobody could be
+        // asked for: the first of them is where the next sweep starts.
+        sweep.note_passed_over();
+        sweep.after_file("b.json", 3);
+        sweep.after_file("c.json", 0);
+        sweep.after_file("d.json", 2);
+        assert_eq!(sweep.resume().as_deref(), Some("b.json"));
+        assert!(!sweep.cut());
+        // When the clock cuts the sweep short, the cut decides. The next
+        // sweep would otherwise cover the same stretch again.
+        tokio::time::advance(MERGE_SWEEP_BUDGET).await;
+        assert!(sweep.spent());
+        sweep.stop_before("f.json");
+        assert_eq!(sweep.resume().as_deref(), Some("f.json"));
+        assert!(sweep.cut());
+
+        // A backfill has no clock to be cut by.
+        let backfill = MergeSweep::new(None);
+        tokio::time::advance(std::time::Duration::from_secs(86_400)).await;
+        assert!(!backfill.spent());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracker_seed_whose_dial_failed_waits_its_turn_in_a_root_check() {
+        use epix_worker::PeerOutcome::{ConnectFail, ConnectOk};
+
+        let dir = tempdir().unwrap();
+        let address = DASHBOARD_XITE_ADDRESS;
+        let state = AppState::new("test");
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let seed = PeerAddr::parse("9.9.9.9:26959").unwrap();
+        state.set_extra_trackers(vec![epix_xite::Tracker::Epix(seed.clone())]).await;
+        let checked = || async { state.root_update_candidate_peers(address, 10).await.contains(&seed) };
+        assert!(checked().await);
+
+        // No registry holds a tracker address, so its score used to vanish
+        // and every check of every xite dialed a dead one again.
+        state.note_dial_failures(state.dial_network(), [&seed]);
+        assert!(checked().await, "the only candidate stays: its dial may have met a cold route");
+        let table = PeerAddr::parse("1.1.1.1:15441").unwrap();
+        state.add_peers(address, [table]).await;
+        assert!(!checked().await, "with someone else to ask, it waits its turn");
+        assert!(
+            state.fetch_candidate_peers(address, 10).await.contains(&seed),
+            "a clone or a file fetch still gets every seed"
+        );
+        let recorded = state.xites.read().await[address].peers.get(&seed).is_some();
+        assert!(!recorded, "and it was not saved as a peer of this xite");
+
+        // It comes back with any sign of life, or once the failure is old.
+        state.apply_peer_outcomes(address, vec![(seed.clone(), ConnectOk)]).await;
+        assert!(checked().await);
+        let network = state.dial_network();
+        state.note_dial_failures(network, [&seed]);
+        // A failure scored elsewhere is not proof of a failed dial.
+        state.apply_peer_outcomes(address, vec![(seed.clone(), ConnectFail)]).await;
+        assert!(!checked().await);
+        state.pooled_peer_ready(seed.clone()).await;
+        assert!(checked().await);
+        state.note_dial_failures(network, [&seed]);
+        state.note_probe_outcome(&seed, true).await;
+        assert!(checked().await, "a probe it answered counts, saved as a peer or not");
+        state.note_dial_failures(network, [&seed]);
+        state.network_changed().await;
+        assert!(checked().await, "a new network starts with a clean slate");
+        state.note_dial_failures(network, [&seed]);
+        assert!(checked().await, "and a dial that began on the old one does not spoil it");
+        state.note_dial_failures(state.dial_network(), [&seed]);
+        assert!(!checked().await);
+        tokio::time::advance(UNREACHABLE_PEER_TTL).await;
+        assert!(checked().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_root_check_holds_a_failed_seed_only_while_someone_else_can_be_dialed() {
+        struct Deferred(PeerAddr);
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Deferred {
+            fn control_dial_deferred(&self, peer: &PeerAddr) -> bool {
+                *peer == self.0
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("choosing whom to ask must never open a link")
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let address = DASHBOARD_XITE_ADDRESS;
+        let state = AppState::new("test");
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let [kept, other] = ["9.9.9.9:26959", "8.8.8.8:26959"].map(|a| PeerAddr::parse(a).unwrap());
+        let asked = || async { state.root_update_candidate_peers(address, 10).await };
+
+        // The announcer this xite keeps as its seed is a default tracker.
+        // Those come back into the list whatever it held, so the hold has
+        // to cover them too.
+        state.set_bootstrap_trackers(vec![epix_xite::Tracker::Epix(kept.clone())]).await;
+        let generation = state.xite_membership_generation(address).await.unwrap();
+        state.announce_seed_ready(address, generation, &kept).await;
+        state.set_extra_trackers(vec![epix_xite::Tracker::Epix(other.clone())]).await;
+        assert_eq!(asked().await.len(), 2);
+        state.note_dial_failures(state.dial_network(), [&kept]);
+        assert_eq!(asked().await, [other.clone()]);
+
+        // The other seed looks ready, but its last dial is too recent to be
+        // repeated. That leaves nobody, so the held one is asked after all.
+        state.set_link_opener(Arc::new(Deferred(other.clone()))).await;
+        assert_eq!(asked().await, [kept.clone()]);
+        assert!(state.has_update_candidate(address).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_never_left_the_queue_is_not_a_failed_dial() {
+        struct Dials {
+            queued: AtomicBool,
+            linked: PeerAddr,
+        }
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Dials {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                *peer == self.linked
+            }
+            fn dial_was_tried(&self, _: &PeerAddr) -> bool {
+                !self.queued.load(Ordering::Relaxed)
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("judging a failed dial must never open a link")
+            }
+        }
+
+        let state = AppState::new("test");
+        let (peers, _requests) = merge_requests(&state).await;
+        let opener = Arc::new(Dials { queued: AtomicBool::new(true), linked: peers[1].clone() });
+        state.set_link_opener(opener.clone()).await;
+        let network = state.dial_network();
+        let failed = || peers.iter().take(2).collect::<Vec<_>>();
+
+        // A node that cannot dial yet has not found anyone unreachable.
+        let early = AppState::new("test");
+        early.note_failed_dials(early.dial_network(), failed()).await;
+        assert!(!early.recently_unreachable(&peers[0]));
+
+        state.note_failed_dials(network, failed()).await;
+        assert!(!state.recently_unreachable(&peers[0]), "it only waited for a slot");
+        opener.queued.store(false, Ordering::Relaxed);
+        state.note_failed_dials(network, failed()).await;
+        assert!(state.recently_unreachable(&peers[0]));
+        assert!(!state.recently_unreachable(&peers[1]), "an open link is a slow answer, not a failed dial");
+
+        // A dial that was in flight across a network change ends after the
+        // slate was wiped. It must not write on the new one.
+        state.network_changed().await;
+        state.note_failed_dials(network, failed()).await;
+        assert!(!state.recently_unreachable(&peers[0]));
+        state.note_failed_dials(state.dial_network(), failed()).await;
+        assert!(state.recently_unreachable(&peers[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_does_not_dial_a_peer_whose_last_dial_failed() {
+        use epix_worker::PeerOutcome::FileFail;
+        struct Links(Vec<PeerAddr>);
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Links {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                self.0.contains(peer)
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("choosing whom to ask must never open a link")
+            }
+        }
+
+        let state = AppState::new("test");
+        let (peers, _requests) = merge_requests(&state).await;
+        // The root check could not reach four of the five.
+        let network = state.dial_network();
+        state.note_dial_failures(network, &peers[..4]);
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers[4..]);
+        // A backfill has no time limit. It keeps them, at the end.
+        assert_eq!(
+            state.merge_sweep_peers(peers.clone(), false).await,
+            [&peers[4..], &peers[..4]].concat()
+        );
+
+        // An open link is better evidence than an old failure, and so is
+        // any answer since, even a refusal.
+        state.set_link_opener(Arc::new(Links(peers[..1].to_vec()))).await;
+        state.apply_peer_outcomes("test", vec![(peers[1].clone(), FileFail)]).await;
+        assert_eq!(
+            state.merge_sweep_peers(peers.clone(), true).await,
+            [peers[0].clone(), peers[1].clone(), peers[4].clone()]
+        );
+
+        // With nobody else to ask, a failed dial is tried again.
+        state.set_link_opener(Arc::new(Links(Vec::new()))).await;
+        state.note_dial_failures(network, &peers);
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers);
+        assert_eq!(state.merge_sweep_peers(peers[..2].to_vec(), true).await, peers[..2]);
+
+        // And it is forgotten after a while.
+        state.apply_peer_outcomes("test", vec![(peers[4].clone(), FileFail)]).await;
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers[4..]);
+        tokio::time::advance(UNREACHABLE_PEER_TTL).await;
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_out_of_time_keeps_what_was_already_asked() {
+        use futures_util::FutureExt;
+
+        let (_dir, state, xite, _, _, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        let signers = [epix_crypt::privatekey_to_address(&key).unwrap()];
+        let sweep = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        let mut fetch = Box::pin(state.union_merge_copies(
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION, Some(&sweep),
+        ));
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        let (_, _, first) = requests.try_recv().unwrap();
+        let (_, _, second) = requests.try_recv().unwrap();
+        tokio::time::advance(MERGE_SWEEP_BUDGET).await;
+        assert!(sweep.spent());
+
+        // One copy is still missing, but a spent sweep asks nobody else.
+        let record = signed_merge_record(&key, "asked in time");
+        first.send(Ok(None)).unwrap();
+        second.send(Ok(Some(record_delta(record.clone())))).unwrap();
+        assert!(!sweep.cut());
+        let (merged, served, outcomes) =
+            fetch.now_or_never().expect("a spent sweep asks nobody else");
+        assert!(sweep.cut(), "a peer that could have had a copy was not asked");
+        assert_eq!(served, 1);
+        assert_eq!(epix_content::records_of(&merged), vec![record]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(requests.is_empty());
+
+        // The next file of the same sweep is not started at all.
+        let (_, served, outcomes) = state
+            .union_merge_copies(&xite, &posts, &signers, &peers, MERGE_SWEEP_UNION, Some(&sweep))
+            .now_or_never()
+            .expect("a spent sweep must not wait");
+        assert_eq!(served, 0);
+        assert!(outcomes.is_empty());
+        assert!(requests.is_empty());
+    }
+
+    /// The merge fixture with three declared merge files, a transport and
+    /// five peers, ready for a whole sweep. Also returns the path of
+    /// `posts.json` and the key that signs its records.
+    async fn merge_sweep_fixture() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        String,
+        Vec<PeerAddr>,
+        tokio::sync::mpsc::UnboundedReceiver<SignedRequest>,
+        String,
+        String,
+    ) {
+        let (dir, state, xite, storage, child, posts, key, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        let parent_path = "data/users/content.json";
+        let mut parent: Value = serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        let rules = &mut parent["user_contents"]["permission_rules"][".*"]["merge_files"];
+        rules["comments.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        rules["topics.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        epix_content::sign(&mut parent, &owner).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let mut next = json!({
+            "address": xite, "inner_path": child, "modified": 43.0, "files": {},
+            "files_merged": {
+                "comments.json": {"class":"epix-orset-1"},
+                "posts.json": {"class":"epix-orset-1"},
+                "topics.json": {"class":"epix-orset-1"}
+            }
+        });
+        epix_content::sign(&mut next, &key).unwrap();
+        storage.write(&child, &serde_json::to_vec(&next).unwrap()).unwrap();
+        let root = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state.add_xite(&xite, XiteEntry { storage, content: Some(root) }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, requests) = merge_requests(&state).await;
+        state.add_peers(&xite, peers.clone()).await;
+        (dir, state, xite, peers, requests, posts, key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_stops_at_its_budget_and_the_next_one_goes_on_from_there() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let started = tokio::time::Instant::now();
+        // Every peer sits on every request for longer than a healthy answer
+        // takes, then has nothing. The first file alone outlasts the budget.
+        let late = std::time::Duration::from_secs(50);
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &[],
+            (&peers, late),
+            None,
+        )
+        .await;
+        // Not a failure: the sweep cannot say that no peer has these files.
+        assert_eq!(outcome, UpdateOutcome::NoChange);
+        let paths: std::collections::HashSet<_> = asked.iter().map(|(_, path)| path).collect();
+        assert_eq!(paths.len(), 1, "later files wait for the next sweep: {asked:?}");
+        assert_eq!(asked.len(), 4, "and the file in hand asks nobody else");
+        assert!(started.elapsed() < MERGE_SWEEP_BUDGET + late);
+
+        // The next sweep starts at the first file this one did not reach.
+        // It gets through them all, so the one after starts at the top again.
+        let empty = serde_json::to_vec(&epix_content::make_container(Vec::new())).unwrap();
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &[],
+            (&[], std::time::Duration::ZERO),
+            Some(empty),
+        )
+        .await;
+        assert_eq!(outcome, UpdateOutcome::NoChange);
+        let order: Vec<_> = asked.iter().map(|(_, path)| path.rsplit('/').next().unwrap()).collect();
+        assert_eq!(order, [
+            "posts.json", "posts.json", "topics.json", "topics.json", "comments.json", "comments.json",
+        ]);
+        assert_eq!(state.xites.read().await[&xite].merge_sweep_resume, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_that_stops_short_still_reports_what_it_merged() {
+        let (_dir, state, xite, _, mut requests, posts, key) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        // As if the last sweep had stopped just before posts.json, and the
+        // sweeps so far had come up empty.
+        {
+            let mut xites = state.xites.write().await;
+            let entry = xites.get_mut(&xite).unwrap();
+            entry.merge_sweep_resume = Some(posts.clone());
+            entry.merge_sweep_barren.1.insert(posts.clone());
+        }
+        let record = record_delta(signed_merge_record(&key, "new"));
+        let sweep = state.resync_merge_files_for_registration(&xite, generation);
+        tokio::pin!(sweep);
+        let outcome = loop {
+            let (_, path, answer) = tokio::select! {
+                outcome = &mut sweep => break outcome,
+                Some(request) = requests.recv() => request,
+            };
+            if path == posts {
+                answer.send(Ok(Some(record.clone()))).unwrap();
+                continue;
+            }
+            // Every request for the next file outlasts the sweep.
+            tokio::spawn(async move {
+                tokio::time::sleep(MERGE_SWEEP_BUDGET).await;
+                let _ = answer.send(Ok(None));
+            });
+        };
+        assert_eq!(outcome, UpdateOutcome::Applied);
+        let resume = state.xites.read().await[&xite].merge_sweep_resume.clone();
+        assert!(resume.is_some_and(|path| path.ends_with("/comments.json")));
+        // A served file: the sweeps have not come up empty after all.
+        assert!(state.xites.read().await[&xite].merge_sweep_barren.1.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_with_enough_open_links_dials_nobody_else() {
+        struct Links(Vec<PeerAddr>);
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Links {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                self.0.contains(peer)
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("choosing whom to ask must never open a link")
+            }
+        }
+        // Who a whole sweep asks when no peer has a copy of anything.
+        async fn asked_by_a_sweep(
+            state: &Arc<AppState>,
+            xite: &str,
+            requests: &mut tokio::sync::mpsc::UnboundedReceiver<SignedRequest>,
+        ) -> Vec<(PeerAddr, String)> {
+            let generation = state.xite_membership_generation(xite).await.unwrap();
+            let sweep = state.resync_merge_files_for_registration(xite, generation);
+            let none = (&[][..], std::time::Duration::ZERO);
+            answer_merge_requests(sweep, requests, &[], none, None).await.1
+        }
+
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        // Too few links are open: everyone is asked, those peers first.
+        let linked = &peers[2..];
+        assert!(linked.len() < MERGE_SWEEP_LINKED);
+        state.set_link_opener(Arc::new(Links(linked.to_vec()))).await;
+        let asked = asked_by_a_sweep(&state, &xite, &mut requests).await;
+        assert_eq!(asked.len(), 3 * peers.len());
+        assert!(asked[..linked.len()].iter().all(|(peer, _)| linked.contains(peer)), "{asked:?}");
+
+        // One more, and the sweep leaves the peer without a link alone.
+        let linked = &peers[1..];
+        state.set_link_opener(Arc::new(Links(linked.to_vec()))).await;
+        let asked = asked_by_a_sweep(&state, &xite, &mut requests).await;
+        assert_eq!(asked.len(), 3 * linked.len());
+        assert_eq!(requests_to(&asked, &peers[0]), 0);
+
+        // A backfill has no time limit, and asks everyone as it always did.
+        let none = (&[][..], std::time::Duration::ZERO);
+        let backfill = state.resync_merge_files_for(&xite);
+        let ((), asked) = answer_merge_requests(backfill, &mut requests, &[], none, None).await;
+        assert_eq!(asked.len(), 3 * peers.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn merge_sweeps_that_run_out_of_time_fail_once_they_have_been_all_the_way_round() {
+        use UpdateOutcome::{Failed, NoChange};
+
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        // Every peer sits on every request, then has nothing. A sweep gets
+        // two of the three files asked of all five peers before its time is
+        // up, and the next one goes on with the third.
+        let late = (&peers[..], std::time::Duration::from_secs(16));
+        let mut outcomes = Vec::new();
+        for round in 0..5 {
+            if round == 3 {
+                state.network_changed().await;
+            }
+            let sweep = state.resync_merge_files_for_registration(&xite, generation);
+            let (outcome, asked) = answer_merge_requests(sweep, &mut requests, &[], late, None).await;
+            assert_eq!(asked.len(), 2 * peers.len(), "{asked:?}");
+            outcomes.push(outcome);
+        }
+        // One sweep cut short proves nothing. Two of them asked for all
+        // three files between them and got none. Then the count starts
+        // over. So it does on a new network, before the fourth sweep: what
+        // failed on the old one is not held against this one.
+        assert_eq!(outcomes, [NoChange, Failed, NoChange, NoChange, Failed]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_cut_off_inside_a_file_has_not_asked_for_it() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        // Each sweep runs out of time inside its first file, with a peer
+        // left to ask. However many such sweeps: nobody has been asked for
+        // everything, so it is not the failure of a sweep that was.
+        let late = (&peers[..], std::time::Duration::from_secs(50));
+        for _ in 0..4 {
+            let sweep = state.resync_merge_files_for_registration(&xite, generation);
+            let (outcome, asked) = answer_merge_requests(sweep, &mut requests, &[], late, None).await;
+            assert_eq!(outcome, UpdateOutcome::NoChange);
+            assert_eq!(asked.len(), 4);
+        }
+        assert!(state.xites.read().await[&xite].merge_sweep_barren.1.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn merge_sweeps_have_been_all_the_way_round_only_once_every_file_was_asked_in_full() {
+        let (_dir, state, xite, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let network = state.dial_network();
+        let paths = ["a", "b", "c"].map(str::to_owned);
+        let cut = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        cut.mark_cut();
+        // A sweep that ran out of time inside one more file than these,
+        // with nothing served.
+        let barren = |in_full: &[&str]| MergeSweepTally {
+            declared: paths.len(),
+            files: in_full.len() + 1,
+            unserved: in_full.len() + 1,
+            in_full: in_full.iter().map(|path| path.to_string()).collect(),
+            changed: false,
+        };
+        let state = &state;
+        let xite = &xite;
+        let cut = &cut;
+        let went_round = |tally: MergeSweepTally, paths: &[String]| {
+            let paths = paths.to_vec();
+            async move {
+                state.end_merge_sweep(xite, generation, network, cut, &tally, &paths).await
+            }
+        };
+
+        // The same two files twice, out of time inside the third both
+        // times: nobody was asked for that one in full.
+        assert!(!went_round(barren(&["a", "b"]), &paths).await);
+        assert!(!went_round(barren(&["a", "b"]), &paths).await);
+        assert!(went_round(barren(&["c"]), &paths).await);
+
+        // It starts over, and a file that has gone since is not waited for.
+        assert!(!went_round(barren(&["a"]), &paths).await);
+        assert!(!went_round(barren(&[]), &paths[..2]).await);
+        assert!(went_round(barren(&["b"]), &paths[..2]).await);
+
+        // What was asked on another network counts for nothing, and
+        // neither does a sweep that began there.
+        assert!(!went_round(barren(&["a"]), &paths[..2]).await);
+        state.network_changed().await;
+        assert!(!went_round(barren(&["b"]), &paths[..2]).await);
+        assert!(state.xites.read().await[xite].merge_sweep_barren.1.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_no_peer_can_serve_still_fails_when_it_ran_to_the_end() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &[],
+            (&[], std::time::Duration::ZERO),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        assert_eq!(asked.len(), 3 * peers.len(), "every file asks the whole pool");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_updating_phase_ends_with_the_root_stage() {
+        let (_dir, state, xite, _, _, posts, _, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.add_peers(&xite, peers.into_iter().take(1)).await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let mut newer = json!({
+            "address": xite,
+            "modified": 2.0,
+            "files": {},
+            "includes": { "data/users/content.json": {} },
+        });
+        epix_content::sign(&mut newer, &owner).unwrap();
+        let newer = serde_json::to_vec(&newer).unwrap();
+
+        state.begin_xite_update(&xite);
+        let mut events = state.subscribe_events();
+        let mut pass = Box::pin(state.run_update_pass(&xite, generation, false));
+        let mut phases = Vec::new();
+        let outcome = loop {
+            let (_, path, answer) = tokio::select! {
+                outcome = &mut pass => break outcome,
+                Some(request) = requests.recv() => request,
+            };
+            if path == "content.json" {
+                answer.send(Ok(Some(newer.clone()))).unwrap();
+                continue;
+            }
+            // The root and its files are in. The pass is now only looking for
+            // records, and this request is held to observe the row meanwhile.
+            assert_eq!(path, posts);
+            let info = state.xite_info(&xite).await;
+            assert_eq!(info["update_phase"], UPDATE_PHASE_CHECKING);
+            assert_eq!(info["sync_status"], "checking");
+            assert_eq!(info["progress"], Value::Null, "the peer walk is over too");
+            while let Ok(event) = events.try_recv() {
+                let payload: Value = serde_json::from_str(&event.payload).unwrap();
+                let phase = payload["params"]["event"][0].as_str().unwrap_or_default();
+                if [UPDATE_PHASE_UPDATING, UPDATE_PHASE_CHECKING].contains(&phase) {
+                    phases.push(phase.to_string());
+                }
+            }
+            // The peer holds the file and has no record this node lacks.
+            let empty = epix_content::make_container(Vec::new());
+            answer.send(Ok(Some(serde_json::to_vec(&empty).unwrap()))).unwrap();
+        };
+        assert_eq!(outcome, Some(UpdateOutcome::Applied));
+        // Open pages saw the row go to "updating" and come back.
+        assert_eq!(phases, [UPDATE_PHASE_UPDATING, UPDATE_PHASE_CHECKING]);
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_overlaps_two_paths_and_commits_them_together() {
+        check_local_child_pull(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_cancels_the_second_read_on_quota_failure() {
+        check_local_child_pull(true).await;
+    }
+
+    async fn check_local_child_pull(reject_first: bool) {
+        let (_dir, state, xite, storage, child, posts, key, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        let parent_path = "data/users/content.json";
+        let mut parent: Value = serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        let rules = &mut parent["user_contents"]["permission_rules"][".*"]["merge_files"];
+        let limit = if reject_first { 64 } else { 100_000 };
+        rules["comments.json"] = json!({"class":"epix-orset-1", "max_size":limit});
+        rules["topics.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        epix_content::sign(&mut parent, &owner).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let root = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state.add_xite(&xite, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+
+        let original = storage.read(&child).unwrap();
+        let original_posts = storage.read(&posts).unwrap();
+        let mut next = json!({
+            "address": xite, "inner_path": child, "modified": 43.0, "files": {},
+            "files_merged": {
+                "comments.json": {"class":"epix-orset-1"},
+                "posts.json": {"class":"epix-orset-1"},
+                "topics.json": {"class":"epix-orset-1"}
+            }
+        });
+        epix_content::sign(&mut next, &key).unwrap();
+        let next = serde_json::to_vec(&next).unwrap();
+        let comments = AppState::child_merge_full_path(&child, "comments.json");
+        let topics = AppState::child_merge_full_path(&child, "topics.json");
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let fetch = state.apply_inbound_update(
+            &xite, &child, Some(next.clone()), Some(43.0), None, None,
+            UpdatePayload { defer_required_fetch: true, ..Default::default() },
+            vec![peers[0].clone()],
+        );
+        let answer = async {
+            let (peer, path, first) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, comments);
+            let (peer, path, mut second) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, posts);
+            assert!(requests.is_empty(), "only two paths may be outstanding");
+            let comment = record_delta(signed_merge_record(&key, "comment"));
+            if reject_first {
+                first.send(Ok(Some(comment))).unwrap();
+                second.closed().await;
+                return;
+            }
+            // Even a complete second copy must remain private until commit.
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "post"))))).unwrap();
+            first.send(Ok(Some(comment))).unwrap();
+            let (_, path, third) = requests.recv().await.unwrap();
+            assert_eq!(path, topics);
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+            let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+            third.send(Ok(Some(record_delta(forged)))).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("one peer should serve two merge paths concurrently");
+        assert!(requests.is_empty());
+        assert!(!storage.exists(&topics));
+        if reject_first {
+            assert!(result.is_err());
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+        } else {
+            assert_eq!(result.unwrap(), InboundUpdate::Applied);
+            assert_eq!(storage.read(&child).unwrap(), next);
+            for (path, body) in [(comments, "comment"), (posts, "post")] {
+                let merged: Value = serde_json::from_slice(&storage.read(&path).unwrap()).unwrap();
+                assert_eq!(epix_content::records_of(&merged)[0]["body"], body);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn edx_signed_reads_and_listing_exclude_a_revoked_stale_child() {
         let (_dir, state, xite, storage, child, posts, _author_key) =
@@ -52892,6 +55536,8 @@ mod tests {
             .stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &xite,
+                    verified_contents: &HashMap::new(),
+                    xid_map: &epix_content::XidMap::new(),
                     inner_path: &child,
                     storage: &storage,
                     content: &candidate,
@@ -54086,6 +56732,8 @@ mod tests {
             .stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &xite,
+                    verified_contents: &HashMap::new(),
+                    xid_map: &epix_content::XidMap::new(),
                     inner_path: &child,
                     storage: &storage,
                     content: &candidate,
@@ -54105,6 +56753,8 @@ mod tests {
             .stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &xite,
+                    verified_contents: &HashMap::new(),
+                    xid_map: &epix_content::XidMap::new(),
                     inner_path: &child,
                     storage: &storage,
                     content: &candidate,
@@ -54299,6 +56949,7 @@ mod tests {
         let candidate = ObjectDeclarationCandidate {
             id,
             kind: ObjectDeclarationKind::File,
+            optional: false,
             accounting_key: address.clone(),
             canonical: address,
             storage: storage.clone(),
@@ -54438,6 +57089,7 @@ mod tests {
             declarations.push(ObjectDeclarationCandidate {
                 id,
                 kind: ObjectDeclarationKind::File,
+                optional: false,
                 accounting_key: address.clone(),
                 canonical: address.clone(),
                 storage: storage.clone(),
@@ -54519,6 +57171,7 @@ mod tests {
             vec![ObjectDeclarationCandidate {
                 id,
                 kind: ObjectDeclarationKind::File,
+                optional: false,
                 accounting_key: canonical.to_string(),
                 canonical: canonical.to_string(),
                 storage: storage.clone(),
@@ -54533,8 +57186,7 @@ mod tests {
                 canonical,
                 &storage,
                 parent,
-                "content.json",
-                &[],
+                ("content.json", &[]),
                 &json!({ "files": {} }),
             )
             .unwrap();
@@ -54621,6 +57273,41 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.governing, parent);
         assert_eq!(fallback.entry["b3"], ancestor_id.to_string());
+    }
+
+    #[test]
+    fn verified_inventory_accepts_100k_objects_across_child_manifests() {
+        let root = tempdir().unwrap();
+        let storage = XiteStorage::new(root.path());
+        let mut entries = Vec::new();
+        let digest = epix_blob::ObjId::of(b"same bytes under distinct paths").to_string();
+        let page = json!({ "files_optional": {
+            "objects.json": { "b3": digest }
+        } });
+        AppState::append_object_declarations(
+            "site", "site", &storage, "content.json", &[], &page, &mut entries,
+        ).unwrap();
+        for bucket in 0..256 {
+            let mut files = serde_json::Map::new();
+            for number in (bucket..100_000).step_by(256) {
+                let key = format!("{:02x}/{number:032x}/0.bin", (number / 256) % 256);
+                files.insert(key, json!({ "b3": digest }));
+            }
+            let manifest = json!({ "files_optional": files });
+            AppState::append_object_declarations(
+                "site", "site", &storage, &format!("objects/{bucket:02x}/content.json"),
+                &["content.json".into()], &manifest, &mut entries,
+            ).unwrap();
+        }
+        assert_eq!(entries.len(), 100_001);
+        assert!(entries.last().unwrap().inner_path.starts_with("objects/ff/"));
+        // The independent single-unit bound remains in force.
+        let excessive = json!({"files_shard": {
+            "file": {"chunks": vec![Value::Null; MAX_VERIFIED_DECLARATIONS_PER_MANIFEST + 1]}
+        }});
+        assert!(AppState::append_object_declarations(
+            "site", "site", &storage, "objects/aa/content.json", &[], &excessive, &mut entries,
+        ).is_err());
     }
 
     #[cfg(unix)]
@@ -58645,6 +61332,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stats_page_lists_known_i2p_endpoints_per_xite() {
+        let state = AppState::new("test");
+        let dir = tempfile::tempdir().unwrap();
+        state.add_xite("1Stats", XiteEntry {
+            storage: epix_xite::XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.add_peers("1Stats", [
+            PeerAddr::parse("first.b32.i2p:26552").unwrap(),
+            PeerAddr::parse("second.b32.i2p:26552").unwrap(),
+            PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap(),
+        ]).await;
+        let html = state.stats_html().await;
+        let (_, table) = html.split_once("<h2>Xites</h2>").unwrap();
+        assert!(table.contains("<th>onion</th><th>I2P</th><th>local</th>"));
+        assert!(table.contains("<td>0/3/3</td><td>1</td><td>2</td><td>0</td>"));
+    }
+
     /// The "xites" cell of the Stats connection table puts
     /// the xite names a PEER sent (any string, in any request) into a quoted
     /// `title` attribute. A name with a quote in it must stay inside that
@@ -58683,4 +61389,6 @@ mod tests {
         assert!(after.starts_with(">2</span>"), "nothing follows the title attribute: {after}");
         assert!(!value.contains(['\'', '"', '<', '>']), "{value}");
     }
+
+    include!("state/live_catchup_tests.rs");
 }

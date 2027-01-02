@@ -1,8 +1,11 @@
 //! `epix-xite` - xite lifecycle: storage, content.json, and peer announcing.
 
 pub mod announcer;
+pub mod file_tree;
 pub mod hashfield;
 pub mod settings;
+pub mod optional_page;
+pub mod optional_tree;
 pub mod piecefield;
 pub mod piecemap;
 pub mod xite;

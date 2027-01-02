@@ -176,6 +176,31 @@ mod tests {
     }
 
     #[test]
+    fn xite_address_ignores_ip_and_mx_records() {
+        let mut entry = json!({
+            "name": "example", "tld": "epix",
+            "dns": [
+                { "record_type": 1, "value": "192.0.2.1" },
+                { "record_type": 28, "value": "2001:db8::1" },
+                { "record_type": 15, "value": "10 mail.example.com" }
+            ]
+        });
+        let snapshot = |entry: &Value| {
+            let bytes = serde_json::to_vec(entry).unwrap();
+            verify_and_parse_leaf(&bytes, &leaf_hash(&bytes), "example", "epix").unwrap()
+        };
+        assert_eq!(snapshot(&entry).xite_address(), None);
+
+        let address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        entry["dns"].as_array_mut().unwrap().push(json!({
+            "record_type": 65280, "value": address
+        }));
+        let mixed = snapshot(&entry);
+        assert_eq!(mixed.dns_records.len(), 4);
+        assert_eq!(mixed.xite_address(), Some(address));
+    }
+
+    #[test]
     fn wrong_hash_is_rejected() {
         // The classic attack: genuine leaf_hash from a real leaf, but swapped data.
         let real = preimage("mud", "epix");

@@ -7,6 +7,7 @@
 //! background runtime loops, and - when enabled - in-process Tor).
 
 pub mod mobile_sync;
+pub mod script;
 mod user_sync;
 
 use epix_core::{Address, PeerAddr};
@@ -20,7 +21,7 @@ use std::sync::Arc;
 /// direct `epix-ui` dependency.
 pub use epix_ui::{
     new_nmh_nonce, nmh_request_mac, nmh_request_mac_valid, nmh_response_mac,
-    nmh_response_mac_valid, AppState, NMH_RESOLVE_PATH, NMH_STATUS_PATH,
+    nmh_response_mac_valid, node_client, AppState, NMH_RESOLVE_PATH, NMH_STATUS_PATH,
 };
 
 /// The default Epix bootstrap announcers (re-exported from epix-core; the
@@ -50,11 +51,17 @@ impl Transport for OfflineTransport {
     }
 }
 
-fn transport_for_network_policy(offline: bool, online: Arc<dyn Transport>) -> Arc<dyn Transport> {
-    if offline {
-        Arc::new(OfflineTransport)
-    } else {
-        online
+fn transport_for_network_policy(
+    policy: StartupNetworkPolicy,
+    direct: Arc<dyn Transport>,
+) -> Arc<dyn Transport> {
+    match policy {
+        StartupNetworkPolicy::Offline => Arc::new(OfflineTransport),
+        #[cfg(feature = "tor")]
+        StartupNetworkPolicy::TorAlways => epix_runtime::pending_tor_transport(),
+        #[cfg(not(feature = "tor"))]
+        StartupNetworkPolicy::TorAlways => Arc::new(OfflineTransport),
+        StartupNetworkPolicy::TorDisabled | StartupNetworkPolicy::TorEnabled => direct,
     }
 }
 /// Wall-clock trace of a clone's phase boundaries, on when `EPIX_TRACE_CLONE`
@@ -100,7 +107,7 @@ pub struct NodeOptions {
     pub ui_addr: String,
     /// Tor routing mode: `disable` / `enable` / `always`. Empty means "no
     /// explicit choice": boot uses the Config page's persisted `tor` value,
-    /// defaulting to `enable`.
+    /// defaulting to `always` (private routing).
     pub tor_mode: String,
     /// Open the served xite in the OS browser once serving (desktop only;
     /// shells that own their own webview pass `false`).
@@ -661,6 +668,10 @@ pub async fn boot_with_data_lease(
     // and a name whose copy is on disk serves at once, verified later.
     let (launch, startup_network_policy) =
         prepare_startup_launch_with(&opts, arm_startup_network_policy)?;
+    #[cfg(not(feature = "tor"))]
+    if startup_network_policy == StartupNetworkPolicy::TorAlways {
+        return Err("Private routing requires a build with Tor support".into());
+    }
 
     serve(opts, lease, launch, xid_finality, startup_network_policy, &report).await
 }
@@ -758,7 +769,7 @@ fn apply_legacy_conf(
 /// layout: the operator is in explicit control, and it keeps tests off the
 /// machine's real conf.
 fn migrate_legacy_conf(data_root: &std::path::Path) {
-    if std::env::var("EPIX_DATA_DIR").ok().filter(|s| !s.is_empty()).is_some() {
+    if std::env::var_os("EPIX_DATA_DIR").is_some_and(|v| !v.is_empty()) {
         return;
     }
     let conf_path = epix_ui::paths::default_conf_path();
@@ -865,7 +876,8 @@ fn legacy_ui_addr(conf: &std::collections::BTreeMap<String, String>) -> Option<S
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartupNetworkPolicy {
-    Direct,
+    TorDisabled,
+    TorEnabled,
     TorAlways,
     Offline,
 }
@@ -873,6 +885,15 @@ enum StartupNetworkPolicy {
 impl StartupNetworkPolicy {
     fn defers_chain_resolution(self) -> bool {
         matches!(self, Self::TorAlways | Self::Offline)
+    }
+
+    #[cfg(feature = "tor")]
+    fn tor_mode(self) -> epix_runtime::TorMode {
+        match self {
+            Self::Offline | Self::TorDisabled => epix_runtime::TorMode::Disable,
+            Self::TorEnabled => epix_runtime::TorMode::Enable,
+            Self::TorAlways => epix_runtime::TorMode::Always,
+        }
     }
 }
 
@@ -941,21 +962,23 @@ fn startup_network_policy(
     } else {
         Ok(explicit_tor
             .or(configured_tor)
-            .unwrap_or(StartupNetworkPolicy::Direct))
+            .unwrap_or(StartupNetworkPolicy::TorAlways))
     }
 }
 
 fn parse_startup_tor_policy(value: &str, source: &str) -> Result<StartupNetworkPolicy, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "always" => Ok(StartupNetworkPolicy::TorAlways),
-        "disable" | "disabled" | "false" | "off" | "enable" | "enabled" | "true" | "on" => {
-            Ok(StartupNetworkPolicy::Direct)
-        }
+        "disable" | "disabled" | "false" | "off" => Ok(StartupNetworkPolicy::TorDisabled),
+        "enable" | "enabled" | "true" | "on" => Ok(StartupNetworkPolicy::TorEnabled),
         _ => Err(format!("invalid Tor mode `{value}` in {source}")),
     }
 }
 
 fn arm_startup_network_policy(policy: StartupNetworkPolicy) {
+    // Tracker and dial paths can run before the Tor worker starts. Gate
+    // direct routes for the entire launch, including bootstrap and recovery.
+    epix_core::set_route_all_via_overlay(policy == StartupNetworkPolicy::TorAlways);
     epix_chain::set_chain_route(None, policy.defers_chain_resolution());
     #[cfg(feature = "bittorrent")]
     {
@@ -1595,12 +1618,16 @@ fn clone_file_progress(
             let completed = done.fetch_add(1, Ordering::SeqCst) + 1;
             let left = clone_total.saturating_sub(completed);
             from_peers.fetch_max(serving, Ordering::SeqCst);
-            if inner == "index.html" && left > 0 {
-                return;
-            }
+            // The page can arrive well before its assets. Report the verified
+            // file count without announcing that the page is ready to open.
+            let event = if inner == "index.html" && left > 0 {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(["file_done", inner])
+            };
             state.push_clone_event(
                 &address,
-                serde_json::json!(["file_done", inner]),
+                event,
                 serde_json::json!({
                     "peers": peers,
                     "peers_serving": from_peers.load(Ordering::SeqCst),
@@ -2721,23 +2748,59 @@ fn start_child_list_probes(
     probes
 }
 
-async fn first_child_manifest_listing(mut probes: ChildListProbes) -> ChildListing {
-    let mut live_peer = None;
-    while let Some(result) = probes.join_next().await {
+/// A fast peer may have just the root, the directory rules, or yesterday's
+/// posts. Briefly collect the other in-flight listings before choosing a
+/// source. The timestamps only guide fetching. The normal manifest walk
+/// still verifies every child against its parent.
+async fn child_manifest_listing(mut probes: ChildListProbes) -> ChildListing {
+    use std::collections::HashMap;
+    use tokio::time::{timeout_at, Duration, Instant};
+
+    let mut deadline = Instant::now() + Duration::from_secs(20);
+    let mut sources = Vec::new();
+    // One bit for each of the eight probes that advertised the newest
+    // version of a path. Duplicate paths do not eat the aggregate budget.
+    const _: () = assert!(CHILD_LIST_PROBES <= u8::BITS as usize);
+    let mut latest: HashMap<String, (f64, u8)> = HashMap::new();
+    while let Ok(Some(result)) = timeout_at(deadline, probes.join_next()).await {
         let Ok((peer, Some(list))) = result else {
             continue;
         };
-        if live_peer.is_none() {
-            live_peer = Some(peer.clone());
-        }
         if list.is_empty() {
             continue;
         }
-        probes.abort_all();
-        return (Some(peer), list);
+        let source = 1u8 << sources.len();
+        sources.push(peer);
+        let mut wait = Duration::from_secs(2);
+        for (path, modified) in list {
+            if !path.ends_with("/content.json") {
+                continue;
+            }
+            if path != "data/users/content.json" {
+                wait = Duration::from_millis(500);
+            }
+            if latest.len() == CHILD_MANIFEST_LIMIT && !latest.contains_key(&path) {
+                continue;
+            }
+            let (newest, holders) = latest.entry(path).or_default();
+            if modified > *newest {
+                *newest = modified;
+                *holders = source;
+            } else if modified == *newest {
+                *holders |= source;
+            }
+        }
+        deadline = deadline.min(Instant::now() + wait);
     }
-    probes.abort_all();
-    (live_peer, Vec::new())
+    // Keep the warm single-link optimization only if one responder listed
+    // every latest child. Disjoint replies need the whole swarm.
+    let holders = latest.values().fold(u8::MAX, |common, (_, peers)| common & peers);
+    let single = if latest.is_empty() {
+        None
+    } else {
+        sources.get(holders.trailing_zeros() as usize).cloned()
+    };
+    (single, latest.into_iter().map(|(path, (modified, _))| (path, modified)).collect())
 }
 
 /// A peer with just the root and user-content rules must not win the race
@@ -2784,11 +2847,12 @@ async fn user_content_sources(
     fallback: impl std::future::Future<Output = Vec<PeerAddr>>,
 ) -> (Vec<PeerAddr>, Option<ChildListing>) {
     if nearby.is_empty() {
-        let peers = if registered.is_empty() {
+        let mut peers = if registered.is_empty() {
             fallback.await
         } else {
             registered
         };
+        peers.truncate(20);
         return (peers, None);
     }
     let has_registry = !registered.is_empty();
@@ -2810,7 +2874,7 @@ async fn user_content_sources(
     peers.truncate(20usize.saturating_sub(nearby.len()));
     let remaining = CHILD_LIST_PROBES.saturating_sub(nearby.len());
     let probes = probe(&peers[..remaining.min(peers.len())]);
-    (peers, Some(first_child_manifest_listing(probes).await))
+    (peers, Some(child_manifest_listing(probes).await))
 }
 
 fn merge_child_manifest_listing(
@@ -2847,10 +2911,15 @@ async fn discover_child_manifest_paths(
     let (live_peer, list) = match listing {
         Some(list) => list,
         None => {
-            first_child_manifest_listing(start_child_list_probes(peers, progress, address)).await
+            child_manifest_listing(start_child_list_probes(peers, progress, address)).await
         }
     };
     merge_child_manifest_listing(&mut paths, list);
+    // A signed optional page is resolved by fileNeed or a bulk opt-in.
+    // A peer listing must not force it into a cold clone.
+    if let Some(root) = &xite.content {
+        paths.retain(|path, _| !epix_ui::state::is_optional_page(root, path));
+    }
     trace_clone!(t0, "listModified race done, {} path(s) known", paths.len());
     (paths, live_peer)
 }
@@ -3268,13 +3337,9 @@ struct OnDemand {
     /// over from it.
     in_flight_token: std::sync::atomic::AtomicU64,
     user_cursors: user_sync::Cursors,
-    /// Whether Tor is expected to come up (mode != Disable). Gates the
-    /// cold-start wait in `await_tor_ready`. Set once, after the Tor mode is
-    /// resolved in `serve`.
+    /// Whether to wait for Tor at startup on an optional, direct-capable node.
     tor_expected: std::sync::atomic::AtomicBool,
-    /// Whether Tor-Always mode is active (clearnet is closed). When Tor is not
-    /// up, `await_tor_ready` refuses to fall through to a clearnet clone in this
-    /// mode, so a cold-start or Tor-down clone never leaks the real IP.
+    /// Private routing. Clones can use Tor or I2P. Chain RPC needs Tor.
     tor_always: std::sync::atomic::AtomicBool,
     /// Hosts whose name is being resolved right now (before an address is
     /// known, so `in_flight` cannot key them). The wrapper, its inner-file
@@ -3298,15 +3363,6 @@ impl Drop for ResolveSlot {
             set.remove(&self.host);
         }
     }
-}
-
-/// How a wait for Tor ended (see [`OnDemand::poll_tor_bootstrap`]); the
-/// string is the last Tor status seen.
-enum TorWait {
-    Up,
-    CoreReady,
-    Failed(String),
-    TimedOut(String),
 }
 
 /// How long an on-demand resolve keeps trying before its caller gives up.
@@ -3597,6 +3653,8 @@ impl OnDemand {
         }
         match try_resolve_on_chain_bound(name, tld).await {
             Ok((address, binding)) => {
+                // The chain proved a name: refused proofs are over.
+                REFUSED_PROOFS_CLOCK_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_resolve_cache_bound(&self.data_root, &full, &address, binding.as_ref());
                 Ok(Resolved { address, verified: true })
             }
@@ -3663,9 +3721,18 @@ impl epix_ui::ContentSyncer for OnDemand {
         if opted_in {
             return (0, Vec::new());
         }
+        let nearby = self.state.nearby_profile_candidates(address).await;
+        let mut candidates = self.state.update_candidate_peers(address, 20).await;
+        if !nearby.is_empty() {
+            // Keep local chat discovery scoped to nearby and registered
+            // peers. An unconfirmed mesh address or tracker seed must not
+            // count as a registered source and suppress discovery fallback.
+            let registered = self.state.connectable_peers(address, 20).await;
+            candidates.retain(|peer| registered.contains(peer));
+        }
         let (peers, listing) = user_content_sources(
-            self.state.nearby_profile_candidates(address).await,
-            self.state.connectable_peers(address, 20).await,
+            nearby,
+            candidates,
             |peers| start_child_list_probes(peers, Some(&self.state), address),
             self.discover_content_peers(address),
         )
@@ -3739,101 +3806,87 @@ impl OnDemand {
         Some(token)
     }
 
-    /// Block (bounded) until the in-process Tor transport is installed, so a
-    /// cold-start clone of an onion-seeded xite dials through Tor instead of
-    /// the plain TCP transport the node holds until Arti finishes bootstrapping.
-    ///
-    /// Fresh installs hit this hard, Windows worst of all: opening the
-    /// dashboard right after setup fired the clone while Tor was still
-    /// bootstrapping, every onion peer dial failed on the TCP-only transport,
-    /// and the loading screen dead-ended at "index.html download failed"
-    /// ("Peers found: 4" but none reachable). Once Tor is up (the steady
-    /// state) this returns at once, so only the first cold-start open waits.
-    ///
-    /// Returns whether it is safe to proceed to dial. Non-Always modes get the
-    /// old behaviour (true): a dual-homed Enable node may dial clearnet peers
-    /// directly, and a Disable node has no Tor to wait for. In Tor-Always mode
-    /// clearnet is closed, so this returns true ONLY once Tor actually comes up;
-    /// if Tor fails or drags past the cap it returns false and the caller aborts
-    /// the clone instead of dialing over clearnet and leaking the real IP.
-    /// "Disabled" is not treated as terminal here - on a cold start the Tor loop
-    /// may not have flipped the status to "Bootstrapping" yet, and `tor_expected`
-    /// already told us it is coming.
-    /// `address` is the xite whose loading screen should hear about the wait
-    /// (`waiting_tor` / `tor_skipped` events); `None` when there is none yet.
-    async fn await_tor_ready(&self, address: Option<&str>) -> bool {
+    /// Wait up to two minutes for a usable route. A clone has a signed
+    /// address and can use either private network. A chain lookup (None)
+    /// needs the Tor exit route even when I2P peers are already reachable.
+    async fn wait_for_route(&self, clone: Option<&str>) -> bool {
         use std::sync::atomic::Ordering;
-        if !self.tor_expected.load(Ordering::Relaxed) || self.state.tor_status().await.0 {
-            return true; // no Tor coming, or already up: no wait
+        if self.network_disabled {
+            return false;
         }
-        let always = self.tor_always.load(Ordering::Relaxed);
-        self.state
-            .log(
-                "INFO",
-                "Waiting for Tor to bootstrap before cloning (onion-seeded \
-                 sites are unreachable until it is up)"
-                    .to_string(),
-            )
-            .await;
-        let status = match self.poll_tor_bootstrap(address).await {
-            TorWait::Up | TorWait::CoreReady => return true,
-            TorWait::Failed(status) | TorWait::TimedOut(status) => status,
-        };
-        // Tor failed or dragged past the cap: proceed over clearnet only when
-        // Always mode isn't forcing Tor. In Always mode, refuse rather than
-        // leak.
-        if !always {
-            self.tell_tor(address, "tor_skipped", &status);
+        let private = self.tor_always.load(Ordering::Relaxed);
+        if !private && !self.tor_expected.load(Ordering::Relaxed) {
+            return true;
         }
-        !always
+        let mut last_status = String::new();
+        for tick in 0..240 {
+            let (up, status) = self.state.tor_status().await;
+            if up && (!private || status == "Always") {
+                return true;
+            }
+            if private {
+                if let Some(ready) = self.private_route_status(clone, &status, tick).await {
+                    return ready;
+                }
+            } else if let Some(address) = clone {
+                // Direct-capable nodes can finish a clone from the LAN
+                // while waiting for onion peers on a cold start.
+                if self.state.xite_file_exists(address, "content.json").await
+                    && self.state.xite_core_complete(address).await
+                {
+                    return true;
+                }
+                if status != last_status || tick % 10 == 0 {
+                    self.tell_tor(address, "waiting_tor", &status);
+                }
+                last_status = status;
+                if last_status == "Failed" {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        if !private {
+            if let Some(address) = clone {
+                self.tell_tor(address, "tor_skipped", &last_status);
+            }
+        }
+        !private
     }
 
-    /// Tell a xite's loading screen about the Tor wait (`waiting_tor` /
-    /// `tor_skipped`), when there is a xite to tell.
-    fn tell_tor(&self, address: Option<&str>, event: &str, status: &str) {
-        let Some(address) = address else { return };
+    /// Called while Tor is unavailable. A pending route needs another poll.
+    async fn private_route_status(&self, clone: Option<&str>, tor: &str, tick: usize) -> Option<bool> {
+        let Some(address) = clone else {
+            // A chain lookup cannot fall back to I2P.
+            return (tor == "Failed").then_some(false);
+        };
+        // The runtime publishes Starting before launching the router.
+        // A Tor failure must not cut that startup short.
+        let starting = tor == "Failed"
+            && self.state.i2p_status().await["phase"]
+                .as_str()
+                .is_some_and(|phase| phase.starts_with("Starting"));
+        if self.state.dialable_networks().await.i2p {
+            return Some(true);
+        }
+        if tor == "Failed" && !starting {
+            return Some(false);
+        }
+        if tick == 0 {
+            self.state.set_clone_status(
+                address, "waiting", Some("private_bootstrapping"), None,
+            );
+        }
+        None
+    }
+
+    /// Preserve the optional Tor progress events on direct-capable nodes.
+    fn tell_tor(&self, address: &str, event: &str, status: &str) {
         self.state.push_clone_event(
             address,
             serde_json::json!([event, status]),
             serde_json::json!({ "tor_status": status }),
         );
-    }
-
-    /// Poll Tor for up to ~2 minutes. Arti's cold bootstrap is ~10-40s, but a
-    /// slow link (or a Windows machine fetching a fresh consensus) can take
-    /// longer. The screen would otherwise sit on "Searching for peers" for the
-    /// whole bootstrap with nothing to show for it, so the wait is announced
-    /// every few seconds, not only on a status change: the first push usually
-    /// goes out before the page's socket has even opened, and a wrapper that
-    /// joins mid-wait must still hear about it.
-    async fn poll_tor_bootstrap(&self, address: Option<&str>) -> TorWait {
-        let mut last_status = String::new();
-        let local = address.filter(|_| !self.tor_always.load(std::sync::atomic::Ordering::Relaxed));
-        for tick in 0..240 {
-            let (up, status) = self.state.tor_status().await;
-            if up {
-                return TorWait::Up;
-            }
-            // A concurrent sync can finish the whole core over a local
-            // link while Tor is still starting. Let the normal clone path
-            // verify and finalize it. Always mode still requires Tor.
-            if let Some(key) = local {
-                if self.state.xite_file_exists(key, "content.json").await
-                    && self.state.xite_core_complete(key).await
-                {
-                    return TorWait::CoreReady;
-                }
-            }
-            if status != last_status || tick % 10 == 0 {
-                self.tell_tor(address, "waiting_tor", &status);
-                last_status = status.clone();
-            }
-            if status == "Failed" {
-                return TorWait::Failed(status);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        TorWait::TimedOut(last_status)
     }
 
     /// Wait for the clone another caller is already running for `address` to
@@ -3961,23 +4014,18 @@ impl OnDemand {
         Some(Resolved { address, verified: false })
     }
 
-    /// In Always mode the chain query must ride Tor: wait for it, and never
-    /// fall back to clearnet - this is the path a deferred launch name takes
-    /// on first open.
+    /// The chain RPC for a deferred name needs a Tor exit in Private mode.
     async fn await_tor_for_resolve(&self, host: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
-        if !self.tor_always.load(Ordering::Relaxed) || self.state.tor_status().await.0 {
+        let (up, mode) = self.state.tor_status().await;
+        if !self.tor_always.load(Ordering::Relaxed) || (up && mode == "Always") {
             return Ok(());
         }
         self.state
             .resolve_status_set(host, "failed", Some("tor_required"), None)
             .await;
-        if !self.await_tor_ready(None).await {
-            return Err(
-                "Tor is not available and Always mode forbids clearnet, so this site \
-                 cannot be resolved right now"
-                    .to_string(),
-            );
+        if !self.wait_for_route(None).await {
+            return Err("Private mode needs Tor to look up this name. Tor is unavailable.".into());
         }
         self.state.resolve_status_set(host, "resolving", None, None).await;
         Ok(())
@@ -4007,6 +4055,9 @@ impl OnDemand {
             self.state
                 .resolve_status_set(host, state, Some(reason), Some(error.to_string()))
                 .await;
+            if reason == "trust_unavailable" {
+                self.note_refused_proofs().await;
+            }
             if !retry || std::time::Instant::now() >= deadline {
                 return Err(error.to_string());
             }
@@ -4022,6 +4073,34 @@ impl OnDemand {
         }
     }
 
+    /// Name proofs are being refused although a pin is in force. The clock
+    /// measurement behind the screen's explanation may be up to an hour old
+    /// (the light client's cadence once trusted), so have it taken again,
+    /// at most once a minute. And say in the log, once, when a measurement
+    /// from a finished attempt of the last minute explains the refusals: a
+    /// clock that is ahead establishes trust and then fails every proof as
+    /// stale, which used to leave no line at all. An older measurement is
+    /// not logged; the retry after the new one is.
+    async fn note_refused_proofs(&self) {
+        use std::sync::atomic::Ordering;
+        if !epix_chain::trust_ready() {
+            return;
+        }
+        let status = epix_chain::lc_status::get();
+        let age = (now_secs() as i64).saturating_sub(status.last_attempt_unix);
+        // Older than a minute, or stamped before the clock was moved back.
+        if !(0..=60).contains(&age) {
+            epix_chain::light_client_kick().notify_one();
+            return;
+        }
+        let Some(line) = refused_proofs_clock_log(&status) else {
+            return;
+        };
+        if !REFUSED_PROOFS_CLOCK_WARNED.swap(true, Ordering::Relaxed) {
+            self.state.log("WARN", line).await;
+        }
+    }
+
     /// Block until the name registry can be trusted (the light client has a
     /// usable pin), publishing what the wait is about: the registry itself,
     /// or the network under it when the last probe reached no name server.
@@ -4029,6 +4108,7 @@ impl OnDemand {
         if epix_chain::trust_ready() {
             return Ok(());
         }
+        kick_light_client_if_idle();
         let started = std::time::Instant::now();
         loop {
             let probe = epix_chain::lc_status::snapshot();
@@ -4142,7 +4222,7 @@ impl OnDemand {
     }
 
     /// Run the actual download for [`Self::do_ensure`]: register the entry,
-    /// wait for Tor, clone with retries, and settle the db/user-content state.
+    /// wait for a peer route, clone with retries, and settle the db/user-content state.
     async fn clone_or_resume(
         &self,
         host: &str,
@@ -4171,28 +4251,20 @@ impl OnDemand {
         // document request attached to this clone during transport startup
         // too, or it can receive a 503 and wait 30s to reload.
         self.state.begin_clone(address);
-        // Onion-seeded xites are only reachable once Tor is up. On a cold
-        // start the plain TCP transport is still installed, so wait for the
-        // onion-capable transport before dialing - otherwise a fresh
-        // install's first open fails every peer and shows "index.html
-        // download failed". No-op once Tor is up (the steady state). In
-        // Always mode, if Tor never comes up, abort rather than clone over
-        // clearnet and leak the real IP.
-        if !self.await_tor_ready(Some(address)).await {
+        if !self.wait_for_route(Some(address)).await {
             self.state.end_clone(address);
-            let (_, tor_status) = self.state.tor_status().await;
             self.state.push_clone_event(
                 address,
                 serde_json::json!(["file_failed", "index.html"]),
-                serde_json::json!({ "reason": "tor_unavailable", "tor_status": tor_status, "peers": 0 }),
+                serde_json::json!({ "reason": "private_unavailable", "peers": 0 }),
             );
-            return Err(
-                "Tor is not available and Always mode forbids clearnet, so this site \
-                 cannot be fetched right now"
-                    .to_string(),
-            );
+            return Err("Private mode needs a working Tor or I2P connection to fetch this Xite.".into());
         }
-        self.state.set_clone_status(address, "discovering", None, None);
+        // begin_clone already announced discovery unless a route wait
+        // replaced it. Resume the same attempt without restarting progress.
+        if self.state.clone_status(address)["state"] == "waiting" {
+            self.state.set_clone_status(address, "discovering", None, None);
+        }
         let cloned = self.clone_with_retries(address, data_dir).await;
         self.state.end_clone(address);
         let (content, bytes, user_files) = match cloned {
@@ -4563,15 +4635,23 @@ fn spawn_xid_lightclient(state: std::sync::Arc<AppState>, data_root: std::path::
         // the app should not wait 15 minutes for names to resolve. Once
         // trusted, settle into the regular cadence.
         let mut fast_retry_secs = 5u64;
-        // One WARN per clock-skew failure streak (see log_xid_lightclient_outcome).
-        let mut warned_clock_skew = false;
+        // What this failure streak has already said in the log (see
+        // log_xid_lightclient_outcome).
+        let mut streak = LightClientLogStreak::default();
+        // The cold-bootstrap request timeout: raised after a cycle in which
+        // sources ran out of time (see next_probe_timeout).
+        let mut probe_timeout = epix_chain::PROBE_TIMEOUT;
         loop {
             let mut cfg = xid_lightclient_config(&state, &data_root).await;
+            cfg.probe_timeout = probe_timeout;
             let mut rpc_candidates = rpc_candidates_for(&cfg, preferred.as_deref());
             let before = epix_chain::pinned_validators();
+            let started = std::time::Instant::now();
             let outcome =
                 advance_with_rpc_rotation(&state, &mut cfg, &mut rpc_candidates).await;
             let advanced_ok = outcome.is_ok();
+            let ran_out = started.elapsed() >= probe_timeout;
+            probe_timeout = next_probe_timeout(probe_timeout, &outcome, ran_out);
             if advanced_ok {
                 // The rotation moved the URL that answered to the front.
                 preferred = rpc_candidates.first().cloned();
@@ -4584,18 +4664,19 @@ fn spawn_xid_lightclient(state: std::sync::Arc<AppState>, data_root: std::path::
             // Only that transition retries - not every tick, or an hourly
             // UpToDate would re-index the whole deferred set forever.
             let anchored_now = before.is_none() && epix_chain::pinned_validators().is_some();
-            log_xid_lightclient_outcome(&state, before, outcome, &mut warned_clock_skew).await;
+            log_xid_lightclient_outcome(&state, before, outcome, &mut streak).await;
             if anchored_now {
                 on_trust_anchored(&state).await;
             }
             let delay =
                 light_client_delay(&state, advanced_ok, &mut fast_retry_secs, interval_secs).await;
             epix_chain::lc_status::set_next_retry_unix(now_secs() as i64 + delay as i64);
-            // A network change (the shell, or the Retry button) wakes the loop
-            // early and resets the backoff: the user just told us to try.
+            // A network change (the shell, or the Retry button), the chain
+            // route opening, or a page that started waiting on trust wakes the
+            // loop early and resets the backoff.
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
-                _ = epix_chain::light_client_wake().notified() => {
+                _ = epix_chain::light_client_kick().notified() => {
                     fast_retry_secs = 5;
                 }
             }
@@ -4625,7 +4706,7 @@ fn rpc_candidates_for(
 }
 
 /// Mirror one cycle's outcome into the status cell the UI reads.
-fn record_light_client_outcome(outcome: &Result<epix_chain::Advance, String>) {
+fn record_light_client_outcome(outcome: &Result<epix_chain::Advance, epix_chain::AdvanceError>) {
     match outcome {
         Ok(_) => {
             epix_chain::lc_status::set_last_error(None);
@@ -4633,8 +4714,50 @@ fn record_light_client_outcome(outcome: &Result<epix_chain::Advance, String>) {
         }
         Err(error) => {
             epix_chain::lc_status::set_phase("failed");
-            epix_chain::lc_status::set_last_error(Some(error.clone()));
+            epix_chain::lc_status::set_last_error(Some(error.message.clone()));
         }
+    }
+}
+
+/// The longest a cold-bootstrap request may take once the timeout has been
+/// raised. Three steps of this, with one source hanging, is two minutes: past
+/// that a longer wait helps nobody.
+const MAX_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The cold-bootstrap request timeout for the next cycle. A cycle in which
+/// sources did not answer, and which lasted at least the timeout (`ran_out`),
+/// doubles it, up to [`MAX_PROBE_TIMEOUT`]: on a slow route (Tor through a
+/// bridge) the first timeout can be too short for every source, every time,
+/// and retrying with the same one never gets there. A success goes back to
+/// the short default, which keeps a dead source from holding up a healthy
+/// bootstrap. Every other failure keeps the value: sources that refused at
+/// once (no connection, an error page) were not short of time, no route says
+/// nothing about them, and a failure past the sources (the clock, a
+/// disagreement) shows that the current timeout was enough to hear them.
+fn next_probe_timeout(
+    current: std::time::Duration,
+    outcome: &Result<epix_chain::Advance, epix_chain::AdvanceError>,
+    ran_out: bool,
+) -> std::time::Duration {
+    match outcome {
+        Ok(_) => epix_chain::PROBE_TIMEOUT,
+        Err(error) if error.cause == epix_chain::TrustCause::Sources && ran_out => {
+            (current * 2).min(MAX_PROBE_TIMEOUT)
+        }
+        Err(_) => current,
+    }
+}
+
+/// A resolve just parked on trust. When the light client is in a long sleep
+/// (it backs off towards its hourly cadence while nothing is waiting, for
+/// example through a slow Tor start), start its next attempt now instead of
+/// leaving the page on "Checking the Epix name registry" until the timer
+/// runs out. A sleep that ends within half a minute anyway is left alone, so
+/// a page that re-asks every few seconds cannot keep the loop spinning.
+fn kick_light_client_if_idle() {
+    let status = epix_chain::lc_status::get();
+    if status.next_retry_unix.saturating_sub(now_secs() as i64) > 30 {
+        epix_chain::light_client_kick().notify_one();
     }
 }
 
@@ -4761,46 +4884,72 @@ async fn advance_with_rpc_rotation(
     state: &Arc<AppState>,
     cfg: &mut epix_chain::LightClientConfig,
     candidates: &mut [String],
-) -> Result<epix_chain::Advance, String> {
-    let mut outcome = Err("no chain RPC endpoints configured".to_string());
+) -> Result<epix_chain::Advance, epix_chain::AdvanceError> {
+    let mut outcome = Err(epix_chain::AdvanceError {
+        message: "no chain RPC endpoints configured".to_string(),
+        cause: epix_chain::TrustCause::Other,
+        endpoint_specific: false,
+    });
     for index in 0..candidates.len() {
         cfg.rpc_url = candidates[index].clone();
         outcome = epix_chain::advance_trusted_set(cfg).await;
-        if outcome.is_ok() {
-            if index != 0 {
-                state
-                    .log(
-                        "INFO",
-                        format!("xID finality: light client rotated to {}", cfg.rpc_url),
-                    )
-                    .await;
-                candidates.swap(0, index);
+        match &outcome {
+            Ok(_) => {
+                if index != 0 {
+                    state
+                        .log(
+                            "INFO",
+                            format!("xID finality: light client rotated to {}", cfg.rpc_url),
+                        )
+                        .await;
+                    candidates.swap(0, index);
+                }
+                break;
             }
-            break;
+            // The cold bootstrap asks every source itself, and the clock,
+            // the first pin's checkpoint and a missing route are the same
+            // whichever endpoint is followed. Trying the next one would only
+            // repeat the whole bootstrap, once per endpoint, for the same
+            // answer.
+            Err(error) if !error.endpoint_specific => break,
+            Err(_) => {}
         }
     }
     outcome
 }
+
+/// What one failure streak of the light client has already put in the log.
+#[derive(Default)]
+struct LightClientLogStreak {
+    /// Failures in a row that were not a missing route.
+    failures: u32,
+    /// The causes already raised to WARN in this streak.
+    warned: Vec<epix_chain::TrustCause>,
+}
+
+/// A failure this many cycles in a row is no longer a hiccup.
+const LIGHT_CLIENT_WARN_AFTER: u32 = 3;
 
 /// Log one light-client advance outcome at the right level: set changes at
 /// INFO, routine advances at DEBUG, an unextendable anchor at WARN, transient
 /// errors (RPC hiccup, Tor not up yet) at DEBUG — the active pin is untouched
 /// in every non-advanced case and the next tick retries.
 ///
-/// One transient-looking error is not transient: a block time the validators
-/// signed that is ahead of this machine's clock means the clock is behind the
-/// chain by more than the allowed drift, and no retry can succeed until the
-/// clock is fixed. That one is raised to WARN with the fix spelled out, once per
-/// failure streak (`warned_clock_skew`), so a default INFO log shows the
-/// cause instead of only the downstream "trust not established" symptoms.
+/// Two kinds of error are not left at DEBUG, each raised to WARN once per
+/// failure streak so a default INFO log shows the cause instead of only the
+/// downstream "trust not established" symptoms:
+/// - a failed clock check. No retry can succeed until the clock is fixed, so
+///   it is raised at once, with the fix spelled out;
+/// - any other failure that has repeated [`LIGHT_CLIENT_WARN_AFTER`] times.
+///   A missing route (Tor still starting) is expected and does not count.
 async fn log_xid_lightclient_outcome(
     state: &AppState,
     before: Option<epix_chain::PinnedSet>,
-    outcome: Result<epix_chain::Advance, String>,
-    warned_clock_skew: &mut bool,
+    outcome: Result<epix_chain::Advance, epix_chain::AdvanceError>,
+    streak: &mut LightClientLogStreak,
 ) {
     if outcome.is_ok() {
-        *warned_clock_skew = false;
+        *streak = LightClientLogStreak::default();
     }
     match outcome {
         Ok(epix_chain::Advance::Advanced { height, validators }) => {
@@ -4833,38 +4982,144 @@ async fn log_xid_lightclient_outcome(
                 .await;
         }
         Err(e) => {
-            if let Some(hint) = light_client_clock_skew_hint(&e) {
-                if !*warned_clock_skew {
-                    *warned_clock_skew = true;
-                    state.log("WARN", hint).await;
-                    return;
-                }
-            }
-            state
-                .log("DEBUG", format!("xID finality: light client: {e}"))
-                .await;
+            let (level, line) = light_client_failure_log(&e, streak, epix_chain::trust_ready());
+            state.log(level, line).await;
         }
     }
+}
+
+/// The level and text for one failed light-client cycle (see
+/// [`log_xid_lightclient_outcome`]). `trusted`: a usable pin is in force, so
+/// names still resolve and only the refresh of the trusted set failed.
+fn light_client_failure_log(
+    error: &epix_chain::AdvanceError,
+    streak: &mut LightClientLogStreak,
+    trusted: bool,
+) -> (&'static str, String) {
+    let debug = || ("DEBUG", format!("xID finality: light client: {error}"));
+    if error.cause == epix_chain::TrustCause::Route {
+        return debug();
+    }
+    streak.failures += 1;
+    let hint = light_client_clock_skew_hint(error, trusted);
+    let persistent = streak.failures >= LIGHT_CLIENT_WARN_AFTER;
+    if (hint.is_none() && !persistent) || streak.warned.contains(&error.cause) {
+        return debug();
+    }
+    streak.warned.push(error.cause);
+    let line = hint.unwrap_or_else(|| {
+        let what = match trusted {
+            true => "the trusted validator set could not be refreshed",
+            false => "the name registry could not be verified",
+        };
+        let effect = match trusted {
+            true => "names keep resolving with the current set",
+            false => "so .epix names do not open yet",
+        };
+        format!(
+            "xID finality: {what} in {} attempts in a row, {effect} ({error}). The light client \
+             keeps retrying on its own",
+            streak.failures
+        )
+    });
+    ("WARN", line)
+}
+
+/// How to put a wrong system clock right, for the log.
+const CLOCK_FIX_ADVICE: &str = "turn on automatic date and time, or re-sync it with NTP \
+    (Windows: `w32tm /resync`, Linux: `sudo chronyc makestep`, WSL2: restart WSL)";
+
+/// How far a slow clock is behind, for the log: "is about 700s behind the
+/// chain", or "at least" when the offset is only a lower bound
+/// ([`epix_chain::lc_status::LightClientStatus::clock_offset_floor`]).
+fn clock_behind_text(status: &epix_chain::lc_status::LightClientStatus, secs: i64) -> String {
+    let bound = if status.clock_offset_floor { "at least" } else { "about" };
+    format!("is {bound} {secs}s behind the chain")
+}
+
+/// Whether the log already says that the clock explains refused name proofs
+/// (see `OnDemand::note_refused_proofs`). Cleared when the chain proves a
+/// name.
+static REFUSED_PROOFS_CLOCK_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The log line for name proofs that are refused while the measured clock
+/// offset explains it, by the same rule the loading screen uses
+/// ([`epix_chain::lc_status::clock_verdict`]). `None` when the clock is not
+/// what the evidence points at, or while an attempt is still running (its
+/// measurement is not in yet).
+fn refused_proofs_clock_log(status: &epix_chain::lc_status::LightClientStatus) -> Option<String> {
+    if !matches!(status.phase.as_str(), "anchored" | "failed") {
+        return None;
+    }
+    let verdict = epix_chain::lc_status::clock_verdict(status, true)?;
+    let secs = status.clock_offset_secs?.saturating_abs();
+    // Servers that lag make a clock look fast, never slow.
+    let clock = match verdict {
+        "fast" => format!(
+            "looks about {secs}s ahead of the chain (or the name servers are that far behind)"
+        ),
+        _ => clock_behind_text(status, secs),
+    };
+    Some(format!(
+        "xID finality: name proofs are being refused, and this machine's clock {clock}. If the \
+         clock is wrong: {CLOCK_FIX_ADVICE}. Names open again on their own once the clock is \
+         right"
+    ))
 }
 
 /// The operator-facing explanation when a light-client error is really a
 /// local clock problem. The light client rejects a signed block time that is
 /// more than its allowed drift ahead of the local clock; on a live chain that
-/// only happens when THIS machine's clock is behind (a
-/// classic after sleep/hibernate, and on WSL2). Everything downstream then
-/// fails closed with "trust not established", which points nowhere near the
-/// cause, so name the cause and the fix.
-fn light_client_clock_skew_hint(error: &str) -> Option<String> {
-    if !error.contains("ahead of this node's clock") {
+/// only happens when THIS machine's clock is behind (a classic after
+/// sleep/hibernate, on WSL2, and on a PC whose time sync is off). It also
+/// refuses an agreed validator set whose signatures are more than an hour
+/// old, which is what a clock that is ahead looks like. Everything
+/// downstream then fails closed with "trust not established", which points
+/// nowhere near the cause, so name the cause and the fix.
+fn light_client_clock_skew_hint(error: &epix_chain::AdvanceError, trusted: bool) -> Option<String> {
+    if error.cause != epix_chain::TrustCause::Clock {
         return None;
     }
+    let status = epix_chain::lc_status::get();
+    let direction = match status.clock_offset_secs {
+        Some(secs) if secs > 0 => format!(
+            "this machine's clock looks about {secs}s ahead of the chain (or the name servers \
+             are that far behind)"
+        ),
+        Some(secs) => {
+            format!("this machine's clock {}", clock_behind_text(&status, secs.saturating_abs()))
+        }
+        None => "this machine's clock does not match the chain".to_string(),
+    };
+    // With a pin in force names resolve for as long as their proofs pass the
+    // resolver's own, wider clock check.
+    let effect = match trusted {
+        true => "xID names may stop resolving until the system clock is corrected",
+        false => "xID names cannot resolve until the system clock is corrected",
+    };
     Some(format!(
-        "xID finality: the light client rejected the chain head because this machine's clock \
-         is behind the chain by more than the allowed drift ({error}). xID names cannot \
-         resolve until the system clock is corrected: re-sync it with NTP (for example \
-         `sudo chronyc makestep`, or on WSL2 restart WSL); the light client retries on its \
-         own once the clock is right"
+        "xID finality: the light client could not verify the name registry because {direction} \
+         ({error}). {effect}: {CLOCK_FIX_ADVICE}; the light client retries on its own once the \
+         clock is right"
     ))
+}
+
+/// Only an absent setting opts into the first-run default. Offline launches
+/// leave the saved preference untouched, even on a new installation.
+#[cfg(feature = "i2p")]
+async fn i2p_boot_mode(state: &AppState) -> String {
+    if state.offline_by_policy() {
+        return "disable".into();
+    }
+    match state.config_get("i2p").await {
+        Some(serde_json::Value::String(mode)) => mode,
+        None if cfg!(feature = "i2p-autostart") => {
+            state.config_set("i2p", serde_json::json!("embedded")).await;
+            "embedded".into()
+        }
+        _ => "disable".into(),
+    }
 }
 
 /// Wire up the [`AppState`], plugins, background runtime, and UI server for a
@@ -4988,7 +5243,8 @@ async fn serve(
     // user-relocatable desktop one (not pinned by EPIX_DATA_DIR or set
     // programmatically by an embedding shell). The choice persists as
     // `data_dir` in the default location's epixnet.conf, Python-style.
-    let env_pinned = std::env::var("EPIX_DATA_DIR").map(|v| !v.is_empty()).unwrap_or(false);
+    // Read as an OS string, like the launch: a folder name need not be Unicode.
+    let env_pinned = std::env::var_os("EPIX_DATA_DIR").is_some_and(|v| !v.is_empty());
     if !env_pinned && epix_ui::paths::data_root().canonicalize().ok().as_ref() == Some(&opts.data_root) {
         state.set_data_dir_conf(epix_ui::paths::default_data_root().join("epixnet.conf"));
     }
@@ -5085,8 +5341,12 @@ async fn serve(
     state.spawn_db_warmup();
 
     let offline = startup_network_policy == StartupNetworkPolicy::Offline;
-    let transport = transport_for_network_policy(offline, Arc::new(TcpTransport));
-    state.set_transport(transport.clone()).await;
+    // Use the same validated decision for the first dial and the runtime.
+    // Re-reading config here could silently drop the startup route.
+    #[cfg(feature = "tor")]
+    let tor_mode = startup_network_policy.tor_mode();
+    let transport = transport_for_network_policy(startup_network_policy, Arc::new(TcpTransport));
+    state.set_transport(transport).await;
 
     // Trackers: configured list, else the built-in defaults. Either way this
     // is only the bootstrap set - the Beacon plugin folds in everything it
@@ -5128,8 +5388,12 @@ async fn serve(
         in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         in_flight_token: std::sync::atomic::AtomicU64::new(0),
         user_cursors: Default::default(),
-        tor_expected: std::sync::atomic::AtomicBool::new(false),
-        tor_always: std::sync::atomic::AtomicBool::new(false),
+        tor_expected: std::sync::atomic::AtomicBool::new(cfg!(feature = "tor") && matches!(
+            startup_network_policy, StartupNetworkPolicy::TorEnabled | StartupNetworkPolicy::TorAlways
+        )),
+        tor_always: std::sync::atomic::AtomicBool::new(
+            startup_network_policy == StartupNetworkPolicy::TorAlways,
+        ),
         resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         verifier_wake: tokio::sync::Notify::new(),
     });
@@ -5163,76 +5427,10 @@ async fn serve(
         None => Some(DEFAULT_FILESERVER_PORT),
     };
 
-    // Tor mode: an explicit option (EPIX_TOR / a shell's own setting) wins;
-    // otherwise the Config page's persisted choice; otherwise enable. Without
-    // the config fallback the Config page's Tor select would be dead UI - the
-    // desktop launcher always passes a value, so the stored choice was ignored.
-    #[cfg(feature = "tor")]
-    let tor_mode = if offline {
-        epix_runtime::TorMode::Disable
-    } else if !opts.tor_mode.is_empty() {
-        epix_runtime::TorMode::parse(&opts.tor_mode)
-    } else {
-        let configured = state
-            .config_get("tor")
-            .await
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "enable".to_string());
-        epix_runtime::TorMode::parse(&configured)
-    };
-
-    // Let the on-demand resolver know Tor is coming, so a cold-start clone
-    // waits for the onion-capable transport instead of failing every onion
-    // dial on the plain TCP transport the node holds until Arti bootstraps.
-    // In Always mode it must also never fall through to a clearnet clone.
-    #[cfg(feature = "tor")]
-    {
-        on_demand.tor_expected.store(
-            tor_mode != epix_runtime::TorMode::Disable,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        on_demand.tor_always.store(
-            tor_mode == epix_runtime::TorMode::Always,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        // In Always mode, block chain RPC from egressing over clearnet until the
-        // SOCKS proxy is wired (below), so name resolution never leaks the real
-        // IP or the queried name to api.epix.zone during the Tor bootstrap
-        // window. Set before the runtime starts, so its first resolves are gated.
-        epix_chain::set_chain_route(None, offline || tor_mode == epix_runtime::TorMode::Always);
-        #[cfg(feature = "bittorrent")]
-        {
-            epix_bt::http::set_socks(None);
-            epix_bt::http::set_require_tor(offline || tor_mode == epix_runtime::TorMode::Always);
-        }
-        // Ip peers are dialed through exit circuits in Always mode, so every
-        // dial/transfer deadline must use the overlay budget - the clearnet
-        // 15s cuts off exit-circuit dials mid-build and discovery goes dark.
-        epix_core::set_route_all_via_overlay(tor_mode == epix_runtime::TorMode::Always);
-    }
-
-    // Privacy by default: turn the embedded I2P router on the first time a node
-    // runs with no explicit `i2p` choice (persisted so the Config page shows it
-    // selected, and an explicit Disable is never overridden). On both desktop
-    // and mobile - the router is a no-transit leaf, so its cost is Tor-like.
-    // Gated on `i2p-autostart`; offline mode stays off.
-    #[cfg(feature = "i2p-autostart")]
-    if !offline && state.config_get("i2p").await.is_none() {
-        state.config_set("i2p", serde_json::json!("embedded")).await;
-    }
-
     // I2P config from the node config (Config page): mode + external SAM port.
     #[cfg(feature = "i2p")]
     let (i2p_mode, i2p_sam_port) = {
-        let mode = if offline {
-            "disable".to_string()
-        } else {
-            state
-                .config_get("i2p")
-                .await
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(|| "disable".to_string())
-        };
+        let mode = i2p_boot_mode(&state).await;
         let port = state
             .config_get("i2p_sam_port")
             .await
@@ -5337,8 +5535,7 @@ async fn serve(
 
     // Tor-always: once Arti can route SOCKS traffic (tor_status == "Always"),
     // route all chain RPC through it, so name resolution never exposes the
-    // node's IP or which `.epix` names it looks up. Peer/tracker traffic already
-    // rides Tor via the always-mode transport.
+    // node's IP or which `.epix` names it looks up. Peer routes are independent.
     //
     // Startup policy blocks chain requests until this proxy is installed.
     // The endpoint stays owned during recovery and rejects requests until
@@ -5354,6 +5551,9 @@ async fn serve(
                     #[cfg(feature = "bittorrent")]
                     epix_bt::http::set_socks(Some(format!("socks5h://127.0.0.1:{socks_port}")));
                     state.log("INFO", "Chain RPC now routed through Tor".to_string()).await;
+                    // The light client has been failing for want of a route,
+                    // backing off further each time. Start it now.
+                    epix_chain::wake_light_client();
                     // Chain egress just opened. Every xite whose user content
                     // could not be xID-verified during the Tor-bootstrap
                     // window is still holding a withheld verdict; re-index
@@ -6107,6 +6307,29 @@ mod standalone_launch_tests;
 mod tests {
     use super::*;
 
+    #[cfg(feature = "i2p")]
+    #[tokio::test]
+    async fn i2p_first_online_boot_matches_config_and_honors_saved_choices() {
+        let state = AppState::new("test");
+        state.set_offline_by_policy(true);
+        assert_eq!(i2p_boot_mode(&state).await, "disable");
+        assert_eq!(state.config_get("i2p").await, None);
+
+        state.set_offline_by_policy(false);
+        let default = if cfg!(feature = "i2p-autostart") { "embedded" } else { "disable" };
+        assert_eq!(state.config_list().await["i2p"]["default"], default);
+        assert_eq!(i2p_boot_mode(&state).await, default);
+        for mode in ["disable", "external", "embedded"] {
+            state.config_set("i2p", serde_json::json!(mode)).await;
+            state.set_offline_by_policy(true);
+            assert_eq!(i2p_boot_mode(&state).await, "disable");
+            state.set_offline_by_policy(false);
+            assert_eq!(i2p_boot_mode(&state).await, mode);
+        }
+        state.config_set("i2p", serde_json::json!(false)).await;
+        assert_eq!(i2p_boot_mode(&state).await, "disable");
+    }
+
     #[cfg(unix)]
     #[test]
     fn admin_socket_skips_mobile_apps_and_preserves_unix_cli_path() {
@@ -6132,32 +6355,191 @@ mod tests {
         }
     }
 
+    fn light_client_error(
+        cause: epix_chain::TrustCause,
+        message: &str,
+    ) -> epix_chain::AdvanceError {
+        epix_chain::AdvanceError {
+            message: message.to_string(),
+            cause,
+            endpoint_specific: cause == epix_chain::TrustCause::Other,
+        }
+    }
+
     #[test]
     fn clock_skew_hint_names_the_clock_for_a_future_block_time() {
-        let error = "light client: validator set handover at 6212615 REJECTED: the signed block \
-                     time (unix 1792874905) is ahead of this node's clock (leaving current pin \
-                     untouched)";
-        let hint = light_client_clock_skew_hint(error).expect("a future block time is clock skew");
+        let error = light_client_error(
+            epix_chain::TrustCause::Clock,
+            "light client: validator set handover at 6212615 REJECTED: the signed block \
+             time (unix 1792874905) is ahead of this node's clock (leaving current pin \
+             untouched)",
+        );
+        let hint =
+            light_client_clock_skew_hint(&error, false).expect("a future block time is clock skew");
+        assert!(hint.contains("cannot resolve until"), "{hint}");
+        let with_pin = light_client_clock_skew_hint(&error, true).expect("the same with a pin");
+        assert!(with_pin.contains("may stop resolving until"), "{with_pin}");
         assert!(hint.contains("clock"), "{hint}");
         assert!(hint.contains("NTP"), "{hint}");
+        assert!(hint.contains("w32tm /resync"), "names the Windows fix: {hint}");
         assert!(
             hint.contains("handover at 6212615"),
             "keeps the verifier detail: {hint}"
         );
-        // A pin dated ahead of the clock is the same problem.
-        let error = "light client: the trusted validator set is dated 400s ahead of this node's clock";
-        assert!(light_client_clock_skew_hint(error).is_some());
+        // A stale agreed set is the same problem from the other side.
+        let error = light_client_error(
+            epix_chain::TrustCause::Clock,
+            "network bootstrap: the agreed validator set at height 9 signed 7200s ago; refusing \
+             a stale snapshot (or this node's clock is ahead)",
+        );
+        assert!(light_client_clock_skew_hint(&error, false).is_some());
     }
 
     #[test]
     fn clock_skew_hint_leaves_other_light_client_errors_alone() {
-        for error in [
-            "light client: rpc request failed: Tor-always mode: chain RPC blocked until Tor is ready",
-            "network bootstrap: only 1/4 sources reachable (need 2)",
-            "light client: cannot bridge trust from 5 to 900",
+        use epix_chain::TrustCause::{Other, Route, Sources};
+        for (cause, message) in [
+            (Route, "light client: rpc request failed: Tor-always mode: chain RPC blocked until Tor is ready"),
+            (Sources, "network bootstrap: only 1/4 sources reachable (need 2)"),
+            (Other, "light client: cannot bridge trust from 5 to 900"),
         ] {
-            assert!(light_client_clock_skew_hint(error).is_none(), "{error}");
+            let error = light_client_error(cause, message);
+            assert!(light_client_clock_skew_hint(&error, false).is_none(), "{message}");
         }
+    }
+
+    /// A default INFO log must show why names do not open: the clock at
+    /// once, anything else once it has repeated, a missing route never.
+    #[test]
+    fn a_light_client_failure_streak_reaches_the_log_once() {
+        use epix_chain::TrustCause::{Clock, Route, Sources};
+        let mut streak = LightClientLogStreak::default();
+        let route = light_client_error(Route, "light client: no route yet");
+        for _ in 0..5 {
+            assert_eq!(light_client_failure_log(&route, &mut streak, false).0, "DEBUG");
+        }
+        let sources = light_client_error(Sources, "network bootstrap: only 1/4 sources reachable");
+        let levels: Vec<&str> =
+            (0..5).map(|_| light_client_failure_log(&sources, &mut streak, false).0).collect();
+        assert_eq!(levels, ["DEBUG", "DEBUG", "WARN", "DEBUG", "DEBUG"]);
+        let warned = {
+            let mut fresh = LightClientLogStreak { failures: 2, warned: Vec::new() };
+            light_client_failure_log(&sources, &mut fresh, false).1
+        };
+        assert!(warned.contains("only 1/4 sources reachable"), "{warned}");
+        assert!(warned.contains("3 attempts in a row"), "{warned}");
+        assert!(warned.contains("names do not open yet"), "{warned}");
+        // With a usable pin names still open, and the line says so.
+        let refresh = {
+            let mut fresh = LightClientLogStreak { failures: 2, warned: Vec::new() };
+            light_client_failure_log(&sources, &mut fresh, true).1
+        };
+        assert!(refresh.contains("3 attempts in a row"), "{refresh}");
+        assert!(refresh.contains("names keep resolving"), "{refresh}");
+        assert!(!refresh.contains("do not open"), "{refresh}");
+
+        // The clock is named on its first failure, once.
+        let clock = light_client_error(Clock, "the signed block time is ahead of this node's clock");
+        let mut streak = LightClientLogStreak::default();
+        assert_eq!(light_client_failure_log(&clock, &mut streak, false).0, "WARN");
+        assert_eq!(light_client_failure_log(&clock, &mut streak, false).0, "DEBUG");
+    }
+
+    /// A clock that is ahead establishes trust and then fails every name
+    /// proof as stale. The log names it, by the rule the screen uses, and
+    /// stays quiet when the measured clock does not explain the refusals.
+    #[test]
+    fn refused_proofs_are_put_down_to_the_clock_only_on_evidence() {
+        let reading = |cause: Option<&str>, offset: Option<i64>| {
+            let mut status = epix_chain::lc_status::get();
+            status.phase = "anchored".to_string();
+            status.cause = cause.map(str::to_string);
+            status.clock_offset_secs = offset;
+            status.clock_offset_floor = false;
+            status
+        };
+        let fast = refused_proofs_clock_log(&reading(None, Some(325))).expect("five minutes fast");
+        assert!(fast.contains("325s ahead of the chain"), "{fast}");
+        assert!(fast.contains("name servers are that far behind"), "{fast}");
+        assert!(fast.contains("w32tm /resync"), "{fast}");
+        // A cycle that is still running has not measured yet.
+        let mut running = reading(None, Some(325));
+        running.phase = "verifying".to_string();
+        assert!(refused_proofs_clock_log(&running).is_none());
+        assert!(refused_proofs_clock_log(&reading(None, Some(24))).is_none());
+        assert!(refused_proofs_clock_log(&reading(None, Some(-75))).is_none());
+        assert!(refused_proofs_clock_log(&reading(None, None)).is_none());
+        let slow = refused_proofs_clock_log(&reading(Some("clock"), Some(-700))).expect("behind");
+        assert!(slow.contains("is about 700s behind the chain"), "{slow}");
+        // Measured against the stored pin, the gap is only a lower bound.
+        let mut bound = reading(Some("clock"), Some(-700));
+        bound.clock_offset_floor = true;
+        let bound = refused_proofs_clock_log(&bound).expect("behind by at least that much");
+        assert!(bound.contains("is at least 700s behind the chain"), "{bound}");
+        assert!(!slow.contains("name servers"), "lagging servers cannot make a clock slow: {slow}");
+    }
+
+    /// A bootstrap that ran out of time gets more of it on the next cycle,
+    /// up to a bound. Only a success goes back to the short default: a
+    /// failure past the sources shows the current timeout was enough.
+    #[test]
+    fn the_probe_timeout_grows_only_while_sources_run_out_of_time() {
+        use epix_chain::TrustCause::{Clock, Disagreement, Route, Sources};
+        let short = epix_chain::PROBE_TIMEOUT;
+        let failed = |cause| Err(light_client_error(cause, "failed"));
+        assert_eq!(next_probe_timeout(short, &failed(Sources), true), short * 2);
+        assert_eq!(next_probe_timeout(short * 2, &failed(Sources), true), short * 4);
+        assert_eq!(next_probe_timeout(short * 4, &failed(Sources), true), MAX_PROBE_TIMEOUT);
+        assert_eq!(
+            next_probe_timeout(MAX_PROBE_TIMEOUT, &failed(Sources), true),
+            MAX_PROBE_TIMEOUT
+        );
+        // Sources that refused at once were not short of time.
+        assert_eq!(next_probe_timeout(short, &failed(Sources), false), short);
+        assert_eq!(next_probe_timeout(short * 4, &failed(Route), false), short * 4, "no route");
+        assert_eq!(next_probe_timeout(short * 4, &failed(Clock), true), short * 4);
+        assert_eq!(next_probe_timeout(short * 4, &failed(Disagreement), true), short * 4);
+        let advanced = Ok(epix_chain::Advance::UpToDate { height: 7 });
+        assert_eq!(next_probe_timeout(short * 4, &advanced, true), short);
+    }
+
+    /// A failure that does not depend on the followed endpoint is not
+    /// repeated once per endpoint: with nothing to bootstrap from, the cycle
+    /// ends after the first try.
+    #[tokio::test]
+    async fn a_failed_bootstrap_is_not_repeated_for_every_endpoint() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Two "sources" that answer every request with an error page.
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        // No test in this crate installs a pin, so the cycle below takes the
+        // cold-bootstrap path and changes no trust state when it fails.
+        let state = Arc::new(AppState::new("test"));
+        let mut cfg = epix_chain::LightClientConfig::new();
+        cfg.bootstrap_sources = vec![url.clone(), format!("{url}/second")];
+        cfg.probe_timeout = std::time::Duration::from_secs(5);
+        let mut candidates = vec![url.clone(), format!("{url}/b"), format!("{url}/c"), format!("{url}/d")];
+
+        let outcome = advance_with_rpc_rotation(&state, &mut cfg, &mut candidates).await;
+
+        let error = outcome.expect_err("nothing answered");
+        assert_eq!(error.cause, epix_chain::TrustCause::Sources, "{error}");
+        assert!(error.message.contains("HTTP 503"), "the status is in the error: {error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "one probe per source, not one per endpoint");
     }
 
     /// A layer that counts the events the throttle lets through to it.
@@ -7658,20 +8040,27 @@ mod tests {
                 .unwrap();
         };
 
-        // No config, no option -> defaults to enable (not Always).
+        // Unconfigured nodes, including empty mobile shell overrides, stay private.
         assert_eq!(
             startup_network_policy(root, &opts("")).unwrap(),
-            StartupNetworkPolicy::Direct
+            StartupNetworkPolicy::TorAlways
         );
+        assert_eq!(startup_network_policy(root, &opts("  ")).unwrap(), StartupNetworkPolicy::TorAlways);
+
+        write_config(serde_json::json!({ "tor": "enable" }));
+        assert_eq!(startup_network_policy(root, &opts("")).unwrap(), StartupNetworkPolicy::TorEnabled);
+        write_config(serde_json::json!({ "tor": "off" }));
+        assert_eq!(startup_network_policy(root, &opts("")).unwrap(), StartupNetworkPolicy::TorDisabled);
 
         // An explicit option wins over config.
         assert_eq!(
-            startup_network_policy(root, &opts("always")).unwrap(),
+            startup_network_policy(root, &opts(" ALWAYS ")).unwrap(),
             StartupNetworkPolicy::TorAlways
         );
 
         // Config chooses Always when no option is given.
         write_config(serde_json::json!({ "tor": "always" }));
+        assert_eq!(startup_network_policy(root, &opts("on")).unwrap(), StartupNetworkPolicy::TorEnabled);
         assert_eq!(
             startup_network_policy(root, &opts("")).unwrap(),
             StartupNetworkPolicy::TorAlways
@@ -7735,9 +8124,11 @@ mod tests {
         let root = dir.path();
         let opts = NodeOptions::new(root, "talk.epix");
 
-        let (launch, policy) = prepare_startup_launch_with(&opts, |_policy| {}).unwrap();
+        let (launch, policy) = prepare_startup_launch_with(&opts, |policy| {
+            assert!(policy.defers_chain_resolution());
+        }).unwrap();
 
-        assert_eq!(policy, StartupNetworkPolicy::Direct);
+        assert_eq!(policy, StartupNetworkPolicy::TorAlways);
         let LaunchTarget::Deferred { display } = launch else {
             panic!("an uncached launch name must be deferred");
         };
@@ -7833,6 +8224,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_clone_waits_for_a_ready_i2p_transport_when_tor_fails() {
+        use std::sync::atomic::Ordering;
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let resolver = clone_discovery_tests::resolver(&dir, &state);
+        resolver.tor_expected.store(true, Ordering::Relaxed);
+        resolver.tor_always.store(true, Ordering::Relaxed);
+        let address = DASHBOARD_XITE_ADDRESS;
+        state.set_tor_status(false, "Failed").await;
+        state.set_i2p_status(serde_json::json!({"phase":"Starting…"})).await;
+        state.begin_clone(address);
+        let waiting = resolver.wait_for_route(Some(address));
+        tokio::pin!(waiting);
+        assert!(timeout(Duration::from_millis(100), &mut waiting).await.is_err());
+        let status = state.clone_status(address);
+        assert_eq!(status["reason"], "private_bootstrapping");
+        assert_eq!(status["attempt"], 1);
+        assert!(status["next_retry_at"].is_null());
+
+        // A download-only I2P session has no published inbound address.
+        state.set_i2p_transport(Arc::new(OfflineTransport)).await;
+        state.set_i2p_status(serde_json::json!({"phase":"Ready"})).await;
+        assert!(timeout(Duration::from_secs(3), &mut waiting).await.unwrap());
+        state.end_clone(address);
+
+        // I2P cannot carry a chain RPC. Only a working Tor exit can
+        // release the name lookup, even with an I2P peer route.
+        assert!(resolver.await_tor_for_resolve("dashboard.epix").await.is_err());
+        for phase in ["Bootstrapping", "Recovering"] {
+            state.set_tor_status(false, phase).await;
+            assert!(timeout(Duration::from_secs(1), resolver.wait_for_route(Some(address)))
+                .await.unwrap());
+            assert!(timeout(Duration::from_millis(50), resolver.wait_for_route(None)).await.is_err());
+        }
+        state.set_i2p_status(serde_json::json!({"phase":"Failed: router stopped"})).await;
+        state.set_tor_status(true, "Always").await;
+        assert!(resolver.wait_for_route(Some(address)).await);
+        assert!(resolver.await_tor_for_resolve("dashboard.epix").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn private_clone_rejects_direct_routes_and_stale_i2p_status() {
+        use std::sync::atomic::Ordering;
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let resolver = clone_discovery_tests::resolver(&dir, &state);
+        resolver.tor_expected.store(true, Ordering::Relaxed);
+        resolver.tor_always.store(true, Ordering::Relaxed);
+        state.set_transport(Arc::new(TcpTransport)).await;
+        state.set_tor_status(false, "Failed").await;
+        // A stale status without a matching I2P transport cannot open the gate.
+        for phase in ["Off", "Failed: reseed failed", "Ready"] {
+            state.set_i2p_status(serde_json::json!({"phase":phase})).await;
+            let wait = resolver.wait_for_route(Some(DASHBOARD_XITE_ADDRESS));
+            assert!(!timeout(Duration::from_secs(1), wait).await.unwrap(), "{phase}");
+        }
+    }
+
+    #[tokio::test]
     async fn clone_retry_local_core_finishes_during_tor_startup_unless_always_required() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use tokio::time::{timeout, Duration};
@@ -7876,7 +8330,8 @@ mod tests {
         resolver.tor_always.store(true, Ordering::Relaxed);
         state.set_tor_status(false, "Failed").await;
         let result = resolver.clone_or_resume(&address, &address, &path, true, true).await;
-        assert!(result.unwrap_err().contains("Always mode"));
+        assert!(result.unwrap_err().contains("Private mode"));
+        assert_eq!(state.clone_status(&address)["reason"], "private_unavailable");
         assert!(!state.is_cloning(&address), "failed transport startup must release the attempt");
     }
 
@@ -7921,6 +8376,35 @@ mod tests {
         race.peer_count = 1;
         let error = race.into_result().unwrap_err();
         assert!(!error.contains("verif"), "no reply says nothing about signature validity: {error}");
+    }
+
+    #[tokio::test]
+    async fn clone_counts_an_early_index_without_announcing_page_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = DASHBOARD_XITE_ADDRESS;
+        let mut xite = Xite::new(
+            validated_xite_address(address, "test").unwrap(),
+            XiteStorage::new(dir.path()),
+        );
+        xite.content = Some(serde_json::json!({"files": {
+            "index.html": {"size": 4, "sha512": XiteStorage::hash_bytes(b"page")},
+            "style.css": {"size": 3, "sha512": XiteStorage::hash_bytes(b"css")},
+        }}));
+        let mut events = state.subscribe_events();
+        let emit = clone_file_progress(&xite, Some(&state), address, 2).unwrap();
+        emit("index.html", 1);
+        let early: serde_json::Value = serde_json::from_str(&events.try_recv().unwrap().payload).unwrap();
+        assert_eq!(early["cmd"], "setSiteInfo");
+        assert!(early["params"]["event"].is_null());
+        assert_eq!(early["params"]["started_task_num"], 2);
+        assert_eq!(early["params"]["tasks"], 1);
+        assert_eq!(early["params"]["bad_files"], 1);
+        assert_eq!(early["params"]["peers_serving"], 1);
+        emit("style.css", 2);
+        let last: serde_json::Value = serde_json::from_str(&events.try_recv().unwrap().payload).unwrap();
+        assert_eq!(last["params"]["event"], serde_json::json!(["file_done", "style.css"]));
+        assert_eq!(last["params"]["tasks"], 0);
     }
 
     #[tokio::test]
@@ -8052,7 +8536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_transport_blocks_restored_peer_before_any_network_dial() {
+    async fn offline_and_private_boot_block_restored_peers_before_any_direct_dial() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingTransport(Arc<AtomicUsize>);
@@ -8090,16 +8574,19 @@ mod tests {
         state.add_peers(DASH, [peer.clone()]).await;
 
         let dials = Arc::new(AtomicUsize::new(0));
-        let selected =
-            transport_for_network_policy(true, Arc::new(CountingTransport(dials.clone())));
-        state.set_transport(selected).await;
-
-        let result = state.edx_get_trackers(peer).await;
-        assert!(!matches!(result, Some(Ok(_))));
+        for policy in [StartupNetworkPolicy::Offline, StartupNetworkPolicy::TorAlways] {
+            let direct = Arc::new(CountingTransport(dials.clone()));
+            state.set_transport(transport_for_network_policy(policy, direct)).await;
+            let transport = state.transport().await.unwrap();
+            assert!(transport.dial(&peer).await.is_err());
+            assert!(transport.dial_lane(&peer, 1).await.is_err());
+            let result = state.edx_get_trackers(peer.clone()).await;
+            assert!(!matches!(result, Some(Ok(_))));
+        }
         assert_eq!(
             dials.load(Ordering::SeqCst),
             0,
-            "offline policy must reject before the configured network transport"
+            "private and offline startup must reject before the direct transport"
         );
     }
 

@@ -735,6 +735,83 @@ async fn document_navigation(
     (status, headers, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn with_sidebar(state: &Arc<AppState>) -> axum::Router {
+    use epix_ui::{CommandRegistry, MediaBundle, PluginMedia};
+
+    let media = MediaBundle {
+        plugins: vec![PluginMedia {
+            name: "Sidebar".into(),
+            ..Default::default()
+        }],
+    };
+    UiServer::with_registry_and_media(state.clone(), CommandRegistry::with_defaults(), media).router()
+}
+
+#[tokio::test]
+async fn file_list_navigation_uses_the_canonical_xite_and_only_the_node_listing() {
+    let (_directory, state, _) = fixture().await;
+    let router = with_sidebar(&state);
+    let (key, ajax) = state.wrapper_keys(ADDRESS).await;
+    for host in ["127.0.0.1:42222", "dashboard.epix"] {
+        let (status, headers, html) = document_navigation(&router, host, "/list/dashboard.epix").await;
+        assert_eq!(status, 200);
+        assert_eq!(headers["x-frame-options"], "DENY");
+        assert!(headers["cache-control"].to_str().unwrap().contains("no-store"));
+        assert!(headers["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
+        assert!(html.contains(&format!("address = \"{ADDRESS}\"")));
+        assert!(html.contains(&format!("wrapper_key = \"{key}\"")));
+        assert!(!html.contains(&ajax));
+        assert!(html.contains("iframe_src = \"about:blank\""));
+        assert!(html.contains("data-file-manager data-dashboard="));
+        assert!(html.contains("quote&amp;#39; onclick=&amp;#39;fixture.txt"));
+        assert!(!html.contains("quote' onclick="));
+        assert!(html.contains("docs%23draft%27s"));
+    }
+}
+
+#[tokio::test]
+async fn file_list_fallbacks_do_not_receive_wrapper_keys() {
+    let (_directory, state, plain) = fixture().await;
+    let router = with_sidebar(&state);
+    let (key, ajax) = state.wrapper_keys(ADDRESS).await;
+    let host = "127.0.0.1:42222";
+    let uri = format!("/list/{ADDRESS}");
+    let check = |body: &str| {
+        assert!(!body.contains("data-file-manager"));
+        assert!(!body.contains(&key));
+        assert!(!body.contains(&ajax));
+    };
+    for (mode, dest, origin) in [
+        ("navigate", "iframe", None),
+        ("navigate", "document", Some("null")),
+        ("same-origin", "empty", None),
+        ("cors", "empty", Some("http://127.0.0.1:42222")),
+    ] {
+        let mut req = axum::extract::Request::builder()
+            .uri(&uri)
+            .header("host", host)
+            .header("referer", format!("http://{host}/"))
+            .header("sec-fetch-mode", mode)
+            .header("sec-fetch-dest", dest);
+        if let Some(value) = origin {
+            req = req.header("origin", value);
+        }
+        let response = router.clone().oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        check(std::str::from_utf8(&body).unwrap());
+    }
+    check(&request(&router, host, &uri).await.1);
+    check(&document_navigation(&plain, host, &uri).await.2);
+    state.set_plugin_enabled("Sidebar", false).await;
+    check(&document_navigation(&router, host, &uri).await.2);
+    state.set_plugin_enabled("Sidebar", true).await;
+    state.config_set("ui_restrict", json!(true)).await;
+    let (status, _, body) = document_navigation(&router, host, &uri).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("part#one.txt"));
+    check(&body);
+}
+
 #[tokio::test]
 async fn evx_panel_program_links_never_navigate_into_the_wrapper() {
     let mut evx = baseline_evx();

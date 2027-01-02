@@ -31,6 +31,7 @@ pub mod ios_listener;
 pub mod local_feed;
 mod nmh_auth;
 mod nmh_status;
+pub mod node_client;
 mod page_path;
 pub mod paths;
 pub mod pool;
@@ -138,6 +139,9 @@ pub struct UiServer {
     bound_listener: Option<std::net::TcpListener>,
 }
 
+#[derive(Clone, Copy)]
+struct BrowserProxy;
+
 impl UiServer {
     pub fn new(state: Arc<AppState>) -> Self {
         Self::with_registry(state, CommandRegistry::with_defaults())
@@ -188,6 +192,12 @@ impl UiServer {
     /// Native launcher handle. Registration happens before any browser starts.
     pub fn addon_broker(&self) -> addon_broker::AddonBroker {
         self.ctx.addon_broker.clone()
+    }
+
+    /// Only the desktop profile's proxy listener gets this marker. A normal
+    /// browser visiting the node's UI port can send the same Host and Origin.
+    pub fn browser_router(&self) -> Router {
+        self.router().layer(axum::Extension(BrowserProxy))
     }
 
     pub fn router(&self) -> Router {
@@ -549,13 +559,15 @@ Add it to the ui_host config key, or access the UI                  by IP."
             .into_response();
     }
 
+    let proxied = req.extensions().get::<BrowserProxy>().is_some();
     if is_operator_path(req.uri().path()) {
-        if let Some(response) = operator_origin_gate(&ctx, req.headers(), req.uri().path(), req.method(), &host_raw).await {
+        let gate = operator_origin_gate(&ctx, req.headers(), req.uri().path(), req.method(), &host_raw, proxied);
+        if let Some(response) = gate.await {
             return response;
         }
     }
 
-    if let Some(response) = content_host_node_route(&ctx, req.method(), req.uri().path(), &host_raw).await {
+    if let Some(response) = content_host_node_route(&ctx, req.method(), req.uri().path(), &host_raw, proxied).await {
         return response;
     }
 
@@ -627,6 +639,66 @@ fn is_operator_path(path: &str) -> bool {
     matches!(path, "/Config" | "/Config/") || path.starts_with(file_revert::PREFIX)
 }
 
+/// The query key a node page is opened with when a xite host hands the
+/// navigation over to the node origin. The page's corner button then goes
+/// back to the homepage on its own host ([`FIXBUTTON_RETURN_JS`]).
+///
+/// Its plain link is to the node origin's copy of the homepage. There the
+/// node cannot tell which browser is asking, so a dashboard reached that way
+/// has to warn about the browser's routing, also in Epix Browser with
+/// everything set to private.
+const PROXY_RETURN_KEY: &str = "home";
+
+/// The value that goes with [`PROXY_RETURN_KEY`]: random, one per run. A
+/// link someone else wrote must not carry it: it would point the button at
+/// a xite host in a browser that has no way to reach one. So it is shown
+/// only where such a writer cannot read it ([`shown_return_mark`]). It
+/// guards nothing else. `None` without a random source: then no page
+/// returns to a xite host.
+fn proxy_return_mark() -> Option<&'static str> {
+    static MARK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MARK.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok().map(|()| hex::encode(bytes))
+    })
+    .as_deref()
+}
+
+/// The return mark, on a node that may show it: one whose UI only this
+/// machine reaches. That is a loopback listener that is not a restricted
+/// gateway and has no extra host names for a reverse proxy (`ui_host`).
+/// Anywhere else a visitor could read the mark off a page and put it in a
+/// link. Xite script cannot read it. It runs on a content host or on an
+/// opaque origin: node pages are moved or refused there
+/// ([`content_host_node_route`]), one served on any other host is
+/// cross-origin to it with no CORS grant, and the redirect that carries the
+/// mark leaves its origin.
+async fn shown_return_mark(state: &AppState) -> Option<&'static str> {
+    let published = state
+        .config_get("ui_host")
+        .await
+        .is_some_and(|hosts| hosts.as_str().is_some_and(|hosts| !hosts.trim().is_empty()));
+    if state.ui_is_loopback().await && !state.ui_restrict().await && !published {
+        proxy_return_mark()
+    } else {
+        None
+    }
+}
+
+/// Move a navigation from a xite host to the same node page on the node
+/// origin, where xite script cannot read it.
+///
+/// `proxied`: the request came in on the browser profile's proxy listener
+/// ([`UiServer::browser_router`]), so this browser does route xite hosts.
+/// Only then does the page learn that it can go back to one. The node's own
+/// port answers a xite Host from any browser.
+async fn node_page_redirect(ctx: &Ctx, path: &str, proxied: bool) -> Response {
+    let port = ctx.state.ui_port().await;
+    let mark = if proxied { shown_return_mark(&ctx.state).await } else { None };
+    let returns = mark.map(|mark| format!("?{PROXY_RETURN_KEY}={mark}")).unwrap_or_default();
+    Redirect::temporary(&format!("http://127.0.0.1:{port}{path}{returns}")).into_response()
+}
+
 /// A same-origin xite request is not a node-operator request: proxy hosts have
 /// their own origin. Move operator navigation to the node origin, and refuse
 /// writes on xite hosts even when a caller knows the node's CSRF token.
@@ -636,16 +708,18 @@ async fn operator_origin_gate(
     path: &str,
     method: &axum::http::Method,
     host: &str,
+    proxied: bool,
 ) -> Option<Response> {
     if ctx.state.ui_restrict().await {
         return Some((StatusCode::FORBIDDEN, "Node controls are disabled on this gateway").into_response());
     }
     if is_proxy_host(strip_port(host)) {
-        return Some(if matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD) {
-            let target = if path.starts_with(file_revert::PREFIX) { path } else { "/Config" };
-            Redirect::temporary(&format!("http://127.0.0.1:{}{target}", ctx.state.ui_port().await)).into_response()
-        } else {
+        return Some(if !matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD) {
             (StatusCode::FORBIDDEN, "Open node controls on the node's own origin").into_response()
+        } else if path.starts_with(file_revert::PREFIX) {
+            Redirect::temporary(&format!("http://127.0.0.1:{}{path}", ctx.state.ui_port().await)).into_response()
+        } else {
+            node_page_redirect(ctx, "/Config", proxied).await
         });
     }
     // Always protect the token, even if general cross-xite CORS checks are off.
@@ -678,6 +752,7 @@ async fn content_host_node_route(
     method: &axum::http::Method,
     path: &str,
     host: &str,
+    proxied: bool,
 ) -> Option<Response> {
     content_host_xite(strip_port(host))?;
     if !is_global_path(path) || is_operator_path(path) {
@@ -697,9 +772,9 @@ async fn content_host_node_route(
         return None;
     }
     if read && matches!(path, "/Plugins" | "/Plugins/" | "/Stats" | "/Stats/" | "/Backup" | "/Backup/") {
-        return Some(
-            Redirect::temporary(&format!("http://127.0.0.1:{}{path}", ctx.state.ui_port().await)).into_response(),
-        );
+        // To the bare form: the node origin would redirect the slash form
+        // once more, and that redirect drops the query.
+        return Some(node_page_redirect(ctx, path.trim_end_matches('/'), proxied).await);
     }
     Some((StatusCode::FORBIDDEN, "Open node pages on the node's own origin").into_response())
 }
@@ -1958,10 +2033,8 @@ async fn render_wrapper(
         .and_then(|c| c.get("postmessage_nonce_security"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // A one-time wrapper nonce (released on the inner file request) and a random
-    // CSP script nonce for the wrapper's own inline scripts.
+    // One-time nonce released on the inner file request.
     let nonce = ctx.state.issue_wrapper_nonce();
-    let script_nonce = ctx.state.issue_wrapper_nonce();
     // Forward the request's query string into the iframe src so client-routed
     // xites keep working: EpixTalk links use `<base target="_top">`, the top
     // window lands on `/{address}/?Topic:...`, and the inner page reads the
@@ -2037,7 +2110,9 @@ async fn render_wrapper(
     // every visitor); the wrapper skips the dead-end prompt when it knows.
     let ui_restrict = ctx.state.ui_restrict().await;
     let themeclass = ctx.state.theme_class().await;
-    let lang = ctx.state.ui_language().await;
+    // The wrapper also needs this root when content.json arrives over the
+    // WebSocket. The iframe may be served from a separate content host.
+    let xite_root = if proxy_mode { "/".to_string() } else { format!("/{requested}/") };
     // Wrapper page hints from the root content.json (UiRequest parity):
     // `background-color` (with a per-theme variant) styles the page behind
     // the iframe, `viewport` and `favicon` become head tags.
@@ -2062,9 +2137,9 @@ async fn render_wrapper(
                 ));
             }
             if let Some(favicon) = hint("favicon") {
-                let root = if proxy_mode { "/".to_string() } else { format!("/{requested}/") };
                 meta.push_str(&format!(
-                    "<link rel=\"icon\" href=\"{root}{}\">",
+                    "<link rel=\"icon\" href=\"{}{}\">",
+                    html_escape(&xite_root),
                     html_escape(favicon)
                 ));
             }
@@ -2073,19 +2148,17 @@ async fn render_wrapper(
     };
     let vars: Vec<(&str, String)> = vec![
         ("title", html_escape(&title)),
-        ("rev", WRAPPER_MEDIA_REV.clone()),
+        ("file_manager_view", String::new()),
         ("meta_tags", meta_tags),
         ("body_style", body_style),
         ("themeclass", html_escape(&themeclass)),
-        ("script_nonce", script_nonce.clone()),
-        ("evx_compiler", evx_compiler_hash().into()),
         ("homepage", html_escape(&homepage)),
+        ("xite_root", script_string(&xite_root)),
         ("site_file_server", script_string(&site_file_server)),
         ("file_url", script_string(&file_url)),
         ("file_inner_path", script_string(&inner_path)),
         ("query_string", script_string(&query_string)),
         ("address", script_string(&wrapper_identity)),
-        ("xid_xite_address", crate::state::XID_XITE_ADDRESS.into()),
         ("wrapper_nonce", nonce),
         ("wrapper_key", wrapper_key),
         ("ajax_key", ajax_key),
@@ -2097,9 +2170,20 @@ async fn render_wrapper(
         ("sandbox_permissions", sandbox_permissions.into()),
         ("wake_lock_allowlist", wake_lock_allowlist.into()),
         ("ui_restrict", if ui_restrict { "true" } else { "false" }.into()),
-        ("server_url", String::new()),
-        ("lang", html_escape(&lang)),
     ];
+    wrapper_response(&ctx, vars).await
+}
+
+async fn wrapper_response(ctx: &Ctx, mut vars: Vec<(&str, String)>) -> Response {
+    let script_nonce = ctx.state.issue_wrapper_nonce();
+    vars.extend([
+        ("script_nonce", script_nonce.clone()),
+        ("rev", WRAPPER_MEDIA_REV.clone()),
+        ("evx_compiler", evx_compiler_hash().into()),
+        ("xid_xite_address", crate::state::XID_XITE_ADDRESS.into()),
+        ("server_url", String::new()),
+        ("lang", html_escape(&ctx.state.ui_language().await)),
+    ]);
     let mut html = render(WRAPPER_HTML, &vars);
     // NoNewSites gateway: every page carries the read-only banner.
     if ctx.state.no_new_xites().await {
@@ -2165,7 +2249,7 @@ async fn serve_plugins_page(State(ctx): State<Ctx>) -> Response {
     let theme = ctx.state.theme_class().await;
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_plugins_page(&states, &homepage, &theme, ctx.state.ui_csrf_token()),
+        render_plugins_page(&states, PageHome::of(&ctx.state, &homepage).await, &theme, ctx.state.ui_csrf_token()),
     )
         .into_response()
 }
@@ -2208,7 +2292,7 @@ fn plugin_description(name: &str) -> &'static str {
 /// no-JS fallback where each click applies directly.
 fn render_plugins_page(
     states: &[(String, bool, bool)],
-    homepage: &str,
+    home: PageHome<'_>,
     theme: &str,
     csrf: &str,
 ) -> String {
@@ -2251,7 +2335,7 @@ fn render_plugins_page(
          </div>{PLUGINS_PAGE_JS}",
         csrf = esc(csrf),
     );
-    page_shell("Plugins", "Plugins", "", &body, homepage, theme)
+    page_shell("Plugins", "Plugins", "", &body, home, theme)
 }
 
 /// Client script for the plugin manager: stage toggle clicks, show the
@@ -2483,7 +2567,7 @@ fn render_restarting_page(theme: &str, data_move: bool, managed_browser: bool) -
              When the EpixNet tray is ready, close this browser window and open Epix Browser from the tray. \
              This window uses the previous folder's browser profile.</p>\
              <p class='sub'>Browser profiles and wallet extension storage remain in their original folder. \
-             The original node data is also kept as a backup.</p>", "", theme);
+             The original node data is also kept as a backup.</p>", PageHome::default(), theme);
     }
     let body = "<meta http-equiv='refresh' content='6;url=/Config'>\
         <p class='sub'>EpixNet is restarting. This page returns to the settings when the node is back - \
@@ -2499,7 +2583,7 @@ fn render_restarting_page(theme: &str, data_move: bool, managed_browser: bool) -
         }).catch(function(){});\
         },1000);\
         })();</script>";
-    page_shell("Restarting", "Restarting EpixNet", "", body, "", theme)
+    page_shell("Restarting", "Restarting EpixNet", "", body, PageHome::default(), theme)
 }
 
 /// Percent-encode a query-parameter value or one URL path segment.
@@ -2551,6 +2635,7 @@ async fn serve_stats_page(State(ctx): State<Ctx>) -> Response {
         .replace("<table>", "<div class='overflow'><table>")
         .replace("</table>", "</table></div>");
     let homepage = ctx.state.homepage().await.unwrap_or_default();
+    let home = PageHome::of(&ctx.state, &homepage).await;
     let theme = ctx.state.theme_class().await;
     let styled = format!(
         "<style>\
@@ -2566,7 +2651,7 @@ async fn serve_stats_page(State(ctx): State<Ctx>) -> Response {
          </style>\
          <div class='stats-wrap'>{body}</div>"
     );
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], page_shell("Stats", "Stats", "", &styled, &homepage, &theme))
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], page_shell("Stats", "Stats", "", &styled, home, &theme))
         .into_response()
 }
 
@@ -2731,7 +2816,8 @@ async fn serve_file_manager(
     let Some(mut entries) = ctx.state.list_dir(&address, &inner).await else {
         return (StatusCode::NOT_FOUND, "unknown xite or path").into_response();
     };
-    if !ctx.state.ui_restrict().await && ctx.state.xite_owned(&address).await {
+    let restricted = ctx.state.ui_restrict().await;
+    if !restricted && ctx.state.xite_owned(&address).await {
         for entry in &mut entries {
             if entry["is_dir"].as_bool() == Some(false) {
                 let name = entry["name"].as_str().unwrap_or("");
@@ -2751,7 +2837,6 @@ async fn serve_file_manager(
     // gateway) node, like the revert links above.
     let content = ctx.state.content(&address).await;
     let evx = if query.evx.as_deref() == Some("1") {
-        let restricted = ctx.state.ui_restrict().await;
         let grant = if restricted { None } else { ctx.state.evx_grant_summary(&address) };
         // The root is bounded by the xite's own size limit, the guard it was
         // stored under; a read failure (no root on disk) is no declaration.
@@ -2786,11 +2871,74 @@ async fn serve_file_manager(
     } else {
         EvxBlock::None
     };
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_file_manager(&address, &inner, &entries, &theme, evx),
-    )
-        .into_response()
+    // /list is also a public metadata endpoint. A fetch, embedded page or
+    // restricted gateway must never get a chrome socket key from this route.
+    let interactive = loopback_content::top_navigation(&headers)
+        && !headers.contains_key(CONTENT_HOST_MARKER)
+        && !headers.contains_key(header::ORIGIN)
+        && ctx.media.plugins.iter().any(|plugin| plugin.name == "Sidebar")
+        && !restricted
+        && ctx.state.plugin_enabled("Sidebar").await;
+    let listing = render_file_manager(&address, &inner, &entries, &theme, evx, interactive);
+    let mut response = if interactive {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        file_manager_wrapper(&ctx, host, &address, &theme, &listing).await
+    } else {
+        ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], listing).into_response()
+    };
+    response.headers_mut().append(
+        header::VARY, header::HeaderValue::from_static("Sec-Fetch-Mode, Sec-Fetch-Dest, Origin"),
+    );
+    response
+}
+
+/// Reuse the real sidebar and its address-bound WebSocket. Entering the
+/// file manager never visits the Xite, resolves a new name or starts a clone.
+async fn file_manager_wrapper(
+    ctx: &Ctx,
+    host: &str,
+    address: &str,
+    theme: &str,
+    listing: &str,
+) -> Response {
+    ctx.state.allow_ws_origin(host);
+    let (wrapper_key, _) = ctx.state.wrapper_keys(address).await;
+    let proxy = is_proxy_host(strip_port(host));
+    let url = |target: &str| {
+        if proxy {
+            if let Some(origin) = cross_xite_origin(target) {
+                return format!("//{origin}");
+            }
+        }
+        format!("/{}", url_encode(target))
+    };
+    let dashboard = ctx.state.homepage().await
+        .map(|home| format!("{}/", url(&home))).unwrap_or_else(|| "/".into());
+    let view = format!(
+        "data-file-manager data-dashboard='{}' data-listing='{}'",
+        attr_escape(&dashboard), attr_escape(listing),
+    );
+    let mut vars = vec![
+        ("title", format!("Files: {}", html_escape(address))),
+        ("file_manager_view", view),
+        ("homepage", html_escape(&url(address))),
+        ("themeclass", html_escape(theme)),
+        ("address", script_string(address)),
+        ("wrapper_key", wrapper_key),
+        ("file_url", "about:blank".into()),
+        ("permissions", "[]".into()),
+        ("postmessage_nonce_security", "true".into()),
+        ("show_loadingscreen", "false".into()),
+        ("is_homepage", "false".into()),
+        ("ui_restrict", "false".into()),
+    ];
+    // No Xite frame, AJAX credentials, custom page hints or loading screen.
+    for key in ["meta_tags", "body_style", "xite_root", "site_file_server",
+        "file_inner_path", "query_string", "wrapper_nonce", "ajax_key",
+        "resolving_host", "sandbox_permissions", "wake_lock_allowlist"] {
+        vars.push((key, String::new()));
+    }
+    wrapper_response(ctx, vars).await
 }
 
 /// What the file manager shows about EVX above the listing.
@@ -2805,7 +2953,9 @@ enum EvxBlock {
 }
 
 /// Render the file browser for a xite directory.
-fn render_file_manager(address: &str, inner: &str, entries: &[Value], theme: &str, evx: EvxBlock) -> String {
+fn render_file_manager(
+    address: &str, inner: &str, entries: &[Value], theme: &str, evx: EvxBlock, framed: bool,
+) -> String {
     let esc = attr_escape;
     // Escape URL segments independently so literal '#', '%', quotes and
     // non-ASCII filenames survive navigation without becoming markup.
@@ -2898,8 +3048,17 @@ fn render_file_manager(address: &str, inner: &str, entries: &[Value], theme: &st
           .evx-link{{margin:0 0 12px;font-size:13px}}</style>\
          {evx}<div class='files'>{rows}</div>"
     );
-    // From the file browser, the fixbutton returns to the xite being browsed.
-    page_shell("Files", &heading, "", &body, address, theme)
+    if framed {
+        // Keep folder, revert and file links in the main tab. Only the
+        // surrounding wrapper owns a fixbutton.
+        format!(
+            "<!doctype html><html><head><meta charset='utf-8'><base target='_top'>\
+             <style>{PAGE_CSS}</style></head><body class='{theme}'>\
+             <h1>{heading}</h1><div class='content'>{body}</div></body></html>"
+        )
+    } else {
+        page_shell("Files", &heading, "", &body, PageHome::plain(address), theme)
+    }
 }
 
 /// Design tokens + shared styles for the server-rendered admin pages, adapted
@@ -3013,7 +3172,7 @@ fn page_shell(
     heading: &str,
     subtitle: &str,
     body: &str,
-    homepage: &str,
+    home: PageHome<'_>,
     theme: &str,
 ) -> String {
     let sub = if subtitle.is_empty() {
@@ -3022,30 +3181,88 @@ fn page_shell(
         format!("<p class='sub'>{subtitle}</p>")
     };
     let markup = format!("<h1>{heading}</h1><div class='content'>{sub}{body}</div>");
-    page_frame(title, &markup, homepage, theme, "")
+    page_frame(title, &markup, home, theme, "")
+}
+
+/// Where the corner button of a standalone node page goes back to.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PageHome<'a> {
+    /// The xite, as the reference its path starts with. Empty: no button.
+    xite: &'a str,
+    /// This run's return mark, when the page may show it.
+    mark: Option<&'static str>,
+}
+
+impl<'a> PageHome<'a> {
+    /// Back to `xite` on the node's own origin, and nowhere else.
+    pub(crate) fn plain(xite: &'a str) -> Self {
+        Self { xite, mark: None }
+    }
+
+    /// Back to the node's homepage. A visitor who came from a xite host goes
+    /// back to the homepage's own host, on a node that may offer that
+    /// ([`shown_return_mark`]).
+    pub(crate) async fn of(state: &AppState, homepage: &'a str) -> Self {
+        Self { xite: homepage, mark: shown_return_mark(state).await }
+    }
 }
 
 /// Shared head, theme and dashboard shortcut for standalone node pages.
-fn page_frame(title: &str, markup: &str, homepage: &str, theme: &str, css: &str) -> String {
+fn page_frame(title: &str, markup: &str, home: PageHome<'_>, theme: &str, css: &str) -> String {
+    let homepage = home.xite;
     // The corner fixbutton (like the wrapper's): click to return to the
     // dashboard. Hidden when there is no homepage xite to go back to.
     let fixbutton = if homepage.is_empty() {
         String::new()
     } else {
-        format!("<a class='fixbutton' draggable='false' href='/{homepage}/' title='Back to the dashboard'></a>")
+        // The same xite on its own host, for a visitor who came from one
+        // and shows the mark for it. Only a reference that can be a host
+        // gets it.
+        let proxy_home = cross_xite_origin(homepage)
+            .zip(home.mark)
+            .map(|(origin, mark)| format!(" data-proxy-home='//{origin}/' data-proxy-mark='{mark}'"))
+            .unwrap_or_default();
+        format!(
+            "<a class='fixbutton' draggable='false' href='/{homepage}/'{proxy_home} title='Back to the dashboard'></a>"
+        )
     };
     // Rubber-band drag: on these standalone pages the fixbutton is not a sidebar
     // handle, so a drag attempt gives way a little then springs back.
-    let script = if homepage.is_empty() { "" } else { FIXBUTTON_DRAG_JS };
+    let (returns, drag) = if homepage.is_empty() { ("", "") } else { (FIXBUTTON_RETURN_JS, FIXBUTTON_DRAG_JS) };
     format!(
         "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title>\
          <meta name='viewport' content='width=device-width, initial-scale=1'>\
          <link rel='icon' type='image/x-icon' href='/uimedia/img/favicon.ico'>\
          <link rel='apple-touch-icon' href='/uimedia/img/apple-touch-icon.png'>\
          <style>{PAGE_CSS}{css}</style></head><body class='{theme}'>\
-         {fixbutton}{markup}{script}</body></html>"
+         {fixbutton}{markup}{returns}{drag}</body></html>"
     )
 }
+
+/// Where the fixbutton of a standalone page goes back to. A visitor a xite
+/// host sent here returns to that xite's own host: the address then carries
+/// [`PROXY_RETURN_KEY`] with this run's mark ([`proxy_return_mark`]), which
+/// the button holds too. So does every later node page in the same tab: the
+/// tab remembers that it came that way, because a form post or a link
+/// between node pages drops the query, and so does the page a node restart
+/// returns to. Only this script sets that memory, and only for the right
+/// mark. Only a page at the node's own address acts on any of it: that is
+/// where the redirect leads, and a page read through a reverse proxy is
+/// somewhere else. The query is taken out of the address, whatever its
+/// value, so that a reload or a bookmark of the page does not carry it.
+/// Anyone else keeps the plain link.
+const FIXBUTTON_RETURN_JS: &str = "<script>(function(){\
+var b=document.querySelector('.fixbutton');if(!b)return;\
+var home=b.getAttribute('data-proxy-home'),mark=b.getAttribute('data-proxy-mark');\
+var key='epix-return-home',via=false,cut=false;\
+var q=location.search.slice(1).split('&').filter(function(p){\
+if(p.indexOf('home=')!==0)return true;\
+cut=true;via=via||(!!mark&&p==='home='+mark);return false;});\
+if(cut)try{history.replaceState(null,'',location.pathname+(q.length?'?'+q.join('&'):'')+location.hash);}catch(e){}\
+if(!home||!mark||location.hostname!=='127.0.0.1')return;\
+try{if(via)sessionStorage.setItem(key,'1');else via=sessionStorage.getItem(key)==='1';}catch(e){}\
+if(via)b.href=home;\
+})();</script>";
 
 /// A drag on the standalone-page fixbutton follows the pointer a little (damped
 /// and capped) then springs back with a slight overshoot, so it's clear the
@@ -3368,6 +3585,30 @@ async fn serve_file(
         // NoNewSites: don't start a clone for a file request either.
         return (StatusCode::FORBIDDEN, "Adding new xites is disabled on this node")
             .into_response();
+    }
+    // Never let an unpinned, malformed or stale profile link fall through to
+    // a normal file or range read of the current revision. Only a direct
+    // address-bar navigation may fetch a missing picture without a session.
+    if address == state::PUBLIC_IMAGE_STORE
+        && path.starts_with("data/users/")
+        && path.ends_with("/avatar.png")
+    {
+        let selected = selected_file_navigation(&method, &headers)
+            && headers.get("sec-fetch-mode").is_some_and(|v| v == "navigate")
+            && headers.get("sec-fetch-dest").is_some_and(|v| v == "document")
+            && headers.get("sec-fetch-site").is_some_and(|v| v == "none")
+            && ctx.state.ui_is_loopback().await
+            && !ctx.state.ui_restrict().await;
+        let query = strip_wrapper_nonce(raw_query.as_deref().unwrap_or(""));
+        let policy = [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, "sandbox"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ];
+        return match command::public_file::profile_image(&ctx.state, &path, &query, selected).await {
+            Some(bytes) => (policy, [(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+            None => (StatusCode::NOT_FOUND, policy, "not found").into_response(),
+        };
     }
     // An html document is the page itself: while its xite's core set (every
     // file the root content.json declares) is still downloading, hold it back
@@ -4073,6 +4314,7 @@ fn valid_page_id(page: &str) -> bool {
 async fn ws_upgrade(
     State(ctx): State<Ctx>,
     Query(q): Query<WsQuery>,
+    proxy: Option<axum::Extension<BrowserProxy>>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -4127,7 +4369,8 @@ async fn ws_upgrade(
         None => (None, false),
     };
     let page = q.page.filter(|page| valid_page_id(page));
-    ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper, page))
+    let browser_proxy = proxy.is_some() && is_proxy_host(strip_port(host));
+    ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper, page, browser_proxy))
 }
 
 /// One item pumped from the shared event broadcast to a connection's queue.
@@ -4139,19 +4382,83 @@ enum Pumped {
     Lagged,
 }
 
+/// Routing a merged event can wait on a root promotion. Keep one ordered
+/// stream of notifications while the socket continues accepting commands
+/// and sending replies, including the wrapper's keepalive.
+fn notifications(
+    session: &WsSession,
+    events: tokio::sync::mpsc::UnboundedReceiver<Pumped>,
+) -> impl futures_util::Stream<Item = String> + '_ {
+    futures_util::stream::unfold(events, move |mut queue| async move {
+        while let Some(item) = queue.recv().await {
+            match item {
+                Pumped::Event(event) => {
+                    if let Some(payload) = notification_payload(session, event).await {
+                        return Some((payload, queue));
+                    }
+                }
+                // Repair any closing "updated" event lost before the pump.
+                Pumped::Lagged => session.state.push_missed_update_results(session.id).await,
+            }
+        }
+        None
+    })
+}
+
+async fn notification_payload(session: &WsSession, ev: state::UiEvent) -> Option<String> {
+    if ev.exclude == Some(session.id) {
+        return None;
+    }
+    let state = &session.state;
+    let bound = session.xite.as_deref();
+    if let Some(only) = ev.only {
+        if only != session.id {
+            return None;
+        }
+        if let (Some(target), Some(xite)) = (&ev.target, bound) {
+            if target != xite && merger_receives(state, bound, target).await {
+                return Some(merger_payload(state, bound, ev.payload).await);
+            }
+        }
+        return Some(ev.payload);
+    }
+    let channel = ev.channel.as_deref();
+    if channel.is_some_and(|ch| !session.in_channel(ch)) {
+        return None;
+    }
+    if let Some(target) = ev.target.as_deref() {
+        if bound != Some(target) && !channel.is_some_and(|ch| session.in_allsite(ch)) {
+            if !merger_receives(state, bound, target).await {
+                return None;
+            }
+            return Some(merger_payload(state, bound, ev.payload).await);
+        }
+    }
+    if channel == Some("serverChanged") && session.direct_desktop() {
+        let mut event = serde_json::from_str::<Value>(&ev.payload).ok()?;
+        if event["cmd"] == "setServerInfo" {
+            session.scope_browser_info(&mut event["params"]);
+        }
+        return Some(event.to_string());
+    }
+    Some(ev.payload)
+}
+
 async fn handle_ws(
     socket: WebSocket,
     ctx: Ctx,
     xite: Option<String>,
     wrapper: bool,
     page: Option<String>,
+    browser_proxy: bool,
 ) {
     use futures_util::{SinkExt, StreamExt};
-    let session = if wrapper {
+    let mut session = if wrapper {
         WsSession::new_wrapper(ctx.state.clone(), xite)
     } else {
         WsSession::new(ctx.state.clone(), xite)
     };
+    session.browser_proxy = browser_proxy;
     let session = std::sync::Arc::new(session);
     // Don't read the broadcast directly in the select loop below: while
     // `sink.send` waits on a slow socket (a backgrounded tab that stops
@@ -4161,7 +4468,7 @@ async fn handle_ws(
     // connection's own unbounded queue can't fall behind, so nothing is
     // dropped (EpixNet writes to each websocket's own queue the same way).
     let mut broadcast_rx = ctx.state.subscribe_events();
-    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Pumped>();
+    let (event_tx, events) = tokio::sync::mpsc::unbounded_channel::<Pumped>();
     let bound_xite = session.xite.clone();
     let pump = tokio::spawn(async move {
         loop {
@@ -4194,6 +4501,8 @@ async fn handle_ws(
             ctx.state.deliver_payload_to(session.id, payload);
         }
     }
+    let events = notifications(&session, events);
+    tokio::pin!(events);
     let (mut sink, mut stream) = socket.split();
     // Replies from concurrently-running command handlers (the sink has one
     // writer: this loop).
@@ -4227,95 +4536,17 @@ async fn handle_ws(
                     _ => break, // stream closed or errored
                 }
             }
-            // A finished command's response.
+            // Both sources use one writer. A pending route lookup remains
+            // in the stream when an incoming command wins this select.
             Some(reply) = replies.recv() => {
                 if sink.send(Message::Text(reply.into())).await.is_err() {
                     break;
                 }
             }
-            // Server -> xite pushed events (setSiteInfo, setAnnouncerInfo, …).
-            event = events.recv() => {
-                match event {
-                    Some(Pumped::Event(ev)) => {
-                        // Per-connection routing first: an event caused by this
-                        // connection's own command is never echoed back to it
-                        // (EpixNet's `ws != self` - the page already knows what
-                        // it did, and the echo re-renders it mid-interaction),
-                        // and a single-recipient event reaches only its
-                        // addressee (EpixNet's `self.cmd`).
-                        if ev.exclude == Some(session.id) {
-                            continue;
-                        }
-                        if let Some(only) = ev.only {
-                            if only != session.id {
-                                continue;
-                            }
-                            let merged = match (&ev.target, session.xite.as_deref()) {
-                                (Some(addr), Some(xite)) if addr != xite => {
-                                    merger_receives(&ctx.state, Some(xite), addr).await
-                                }
-                                _ => false,
-                            };
-                            let payload = if merged {
-                                merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
-                            } else {
-                                ev.payload
-                            };
-                            if sink.send(Message::Text(payload.into())).await.is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                        // Deliver only if the connection joined the event's
-                        // channel (ungated events always pass) and it is for this
-                        // connection's xite (untargeted events always pass).
-                        let channel_ok = match &ev.channel {
-                            None => true,
-                            Some(ch) => session.in_channel(ch),
-                        };
-                        // None: not for this connection. Some(true): a merged
-                        // xite's event on its merger's page.
-                        let delivery = match (&ev.target, &ev.channel) {
-                            (None, _) => Some(false),
-                            // Bound xite matches, or the connection joined this
-                            // channel for all xites (channelJoinAllsite), or the
-                            // event is for a xite merged into this connection's
-                            // merger xite (EpixNet forwards merged xites' events
-                            // to their merger's sockets - Git Epix's repo pages
-                            // track their repo xite's download this way).
-                            (Some(addr), channel) => {
-                                if session.xite.as_deref() == Some(addr.as_str())
-                                    || channel.as_deref().is_some_and(|ch| session.in_allsite(ch))
-                                {
-                                    Some(false)
-                                } else if merger_receives(&ctx.state, session.xite.as_deref(), addr).await {
-                                    Some(true)
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        let Some(merged) = delivery.filter(|_| channel_ok) else {
-                            continue;
-                        };
-                        let payload = if merged {
-                            merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
-                        } else {
-                            ev.payload
-                        };
-                        if sink.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    // Events were dropped before reaching this connection's
-                    // queue. Re-send the closing `updated` event for every
-                    // finished xite: if the drop swallowed one, its row's
-                    // "Updating..." pill would never clear (a harmless extra
-                    // "Updated!" flash otherwise).
-                    Some(Pumped::Lagged) => {
-                        ctx.state.push_missed_update_results(session.id).await;
-                    }
-                    None => break, // pump ended (state shutting down)
+            event = events.next() => {
+                let Some(payload) = event else { break };
+                if sink.send(Message::Text(payload.into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -4442,7 +4673,8 @@ async fn ui_password_gate(
     // page below answers before it. A xite's content host gets neither: the
     // logout form carries the node CSRF token.
     let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if let Some(response) = content_host_node_route(&ctx, request.method(), request.uri().path(), host).await {
+    let proxied = request.extensions().get::<BrowserProxy>().is_some();
+    if let Some(response) = content_host_node_route(&ctx, request.method(), request.uri().path(), host, proxied).await {
         return response;
     }
     if ctx.state.ui_password().await.is_none() {
@@ -4544,7 +4776,7 @@ async fn serve_logout_confirm(State(ctx): State<Ctx>) -> Response {
     );
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        page_shell("Log out", "Log out", "", &body, "", &theme),
+        page_shell("Log out", "Log out", "", &body, PageHome::default(), &theme),
     )
         .into_response()
 }
@@ -4744,6 +4976,67 @@ mod csrf_token_tests {
         assert!(!s.ui_csrf_valid(&wrong));
         // Distinct per node (per run).
         assert_ne!(AppState::new("test").ui_csrf_token(), token);
+    }
+}
+
+#[cfg(test)]
+mod page_frame_tests {
+    use super::{page_frame, proxy_return_mark, shown_return_mark, PageHome};
+    use super::{AppState, FIXBUTTON_RETURN_JS, PROXY_RETURN_KEY};
+
+    #[test]
+    fn a_node_page_can_return_to_the_homepage_on_its_own_host() {
+        // One mark per run, and not a guessable one.
+        let mark = proxy_return_mark().expect("a random source");
+        assert!(mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit()), "{mark}");
+        assert_eq!(proxy_return_mark(), Some(mark));
+        let marked = |xite| PageHome { xite, mark: Some(mark) };
+        // A name is its own host.
+        let page = page_frame("Stats", "", marked("dashboard.epix"), "", "");
+        let held = format!("href='/dashboard.epix/' data-proxy-home='//dashboard.epix/' data-proxy-mark='{mark}'");
+        assert!(page.contains(&held), "{page}");
+        // A bare address is a host only as its dotted alias.
+        let address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        let page = page_frame("Stats", "", marked(address), "", "");
+        assert!(page.contains(&format!("href='/{address}/' data-proxy-home='//{address}.epix/'")), "{page}");
+        // The script acts on the query the redirect adds, with the mark the
+        // button holds, and on nothing else.
+        assert!(page.contains(FIXBUTTON_RETURN_JS));
+        assert!(FIXBUTTON_RETURN_JS.contains(&format!("p==='{PROXY_RETURN_KEY}='+mark")));
+
+        // Anything that cannot be a host keeps only the plain link, and so
+        // does a page that may not show the mark.
+        for home in [marked("dashboard.epix/data"), PageHome::plain("dashboard.epix/data")] {
+            let page = page_frame("Files", "", home, "", "");
+            assert!(page.contains("href='/dashboard.epix/data/' title="), "{page}");
+            assert!(!page.contains("data-proxy-home='") && !page.contains("data-proxy-mark='"), "{page}");
+        }
+        let page = page_frame("Files", "", PageHome::plain("dashboard.epix"), "", "");
+        assert!(page.contains("href='/dashboard.epix/' title="), "{page}");
+        // No homepage: no button, and nothing to redirect.
+        let page = page_frame("Stats", "", PageHome::default(), "", "");
+        assert!(!page.contains("class='fixbutton'") && !page.contains(FIXBUTTON_RETURN_JS));
+    }
+
+    /// Anyone who can read a page of the node can read the mark off it. So
+    /// only a node that nobody else reaches shows it.
+    #[tokio::test]
+    async fn only_a_loopback_only_node_shows_the_return_mark() {
+        let state = AppState::new("return-mark");
+        assert_eq!(shown_return_mark(&state).await, None, "the listener is not known to be local yet");
+        state.set_ui_loopback(true).await;
+        assert_eq!(shown_return_mark(&state).await, proxy_return_mark());
+        assert!(PageHome::of(&state, "dashboard.epix").await.mark.is_some());
+        state.config_set("ui_restrict", serde_json::json!(true)).await;
+        assert_eq!(shown_return_mark(&state).await, None, "a restricted gateway");
+        state.config_set("ui_restrict", serde_json::json!(false)).await;
+        state.config_set("ui_host", serde_json::json!("gw.example")).await;
+        assert_eq!(shown_return_mark(&state).await, None, "published through a reverse proxy");
+        state.config_set("ui_host", serde_json::json!(" \n")).await;
+        assert_eq!(shown_return_mark(&state).await, proxy_return_mark());
+        state.set_ui_loopback(false).await;
+        assert_eq!(shown_return_mark(&state).await, None, "a LAN or public bind");
+        assert!(PageHome::of(&state, "dashboard.epix").await.mark.is_none());
     }
 }
 

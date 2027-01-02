@@ -87,9 +87,38 @@ impl Rate {
     }
 }
 
+/// A bounded summary of the peer's last bitfield. Claims describe where to
+/// ask for bytes, never which bytes the local verifier has accepted.
+struct Availability {
+    reported: u64,
+    have: u64,
+    map: String,
+}
+
+impl Availability {
+    fn from_bits(bits: &GroupBits, size: u64, reported: u64) -> Self {
+        let groups = group_count(size);
+        let cells = groups.min(100);
+        let mut runs = bits.ranges().iter().peekable();
+        let map = (0..cells).map(|i| {
+            let cell = i * groups / cells..(i + 1) * groups / cells;
+            while runs.peek().is_some_and(|r| r.end <= cell.start) {
+                runs.next();
+            }
+            match runs.peek() {
+                Some(r) if r.start <= cell.start && r.end >= cell.end => 'h',
+                Some(r) if r.start < cell.end => 'p',
+                _ => '.',
+            }
+        }).collect();
+        Self { reported, have: have_bytes(bits, size), map }
+    }
+}
+
 /// One peer's contribution to a file, as the scheduler saw it.
 #[derive(Default)]
 struct PeerXfer {
+    availability: Option<Availability>,
     class: Option<Class>,
     /// Verified bytes this peer delivered.
     bytes: u64,
@@ -241,7 +270,8 @@ impl FileXfer {
     /// readout to the peers actually in the session.
     fn prune(&mut self, now: u64) {
         self.peers.retain(|_, p| {
-            p.inflight > 0 || now.saturating_sub(p.last_at) < PEER_IDLE_DROP
+            let seen = p.availability.as_ref().map_or(p.last_at, |a| a.reported.max(p.last_at));
+            p.inflight > 0 || now.saturating_sub(seen) < PEER_IDLE_DROP
         });
     }
 
@@ -262,7 +292,11 @@ impl FileXfer {
                     "inflight": p.inflight,
                     "inflight_bytes": p.inflight_bytes,
                     "last_ms": p.last_ms,
-                    "idle": now.saturating_sub(p.last_at),
+                    "idle": if p.last_at == 0 { Value::Null } else { json!(now.saturating_sub(p.last_at)) },
+                    "availability": p.availability.as_ref().map(|a| json!({
+                        "have": a.have, "size": self.size, "map": a.map,
+                        "age": now.saturating_sub(a.reported),
+                    })),
                 })
             })
             .collect();
@@ -390,6 +424,24 @@ impl Xfer {
     pub fn read_head(&self, id: ObjId) -> Option<u64> {
         let files = self.files.lock().expect("xfer");
         files.get(&id).map(|f| f.last_served_end).filter(|end| *end > 0)
+    }
+
+    /// Use the same bitfields that guided the scheduler. Polling the stats
+    /// panel must not initiate peer discovery or fetch file data.
+    pub(crate) fn note_availability(
+        &self, id: ObjId, address: &str, size: u64, peers: &[epix_edx::sched::PeerHandle], now: u64,
+    ) {
+        let summaries: Vec<_> = peers.iter().map(|peer| {
+            (&peer.label, peer.class, Availability::from_bits(&peer.bits, size, now))
+        }).collect();
+        self.with(id, address, "", size, now, |file| {
+            file.prune(now);
+            for (label, class, summary) in summaries {
+                let row = file.peers.entry(label.to_owned()).or_default();
+                row.class = Some(class);
+                row.availability = Some(summary);
+            }
+        });
     }
 
     /// A peer session was opened for this object: `dialed` peers tried,
@@ -710,6 +762,29 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_groups_count_a_short_tail_and_expire_without_a_transfer() {
+        use epix_blob::bitfield::GROUP_BYTES;
+        let mut bits = GroupBits::new();
+        bits.add(0..1);
+        bits.add(2..3);
+        let size = 2 * GROUP_BYTES + 7;
+        let mut file = FileXfer::new("site", "clip", size, 1000);
+        file.peers.entry("peer".to_owned()).or_default().availability =
+            Some(Availability::from_bits(&bits, size, 1000));
+        let snapshot = file.snapshot(1005, Some(0));
+        let row = &snapshot["peers"][0];
+        assert_eq!(row["availability"], json!({
+            "map": "h.h", "have": GROUP_BYTES + 7, "age": 5, "size": size
+        }));
+        assert_eq!(row["bytes"], 0);
+        assert_eq!(snapshot["have"], 0);
+        let folded = Availability::from_bits(&bits, 200 * GROUP_BYTES, 1000);
+        assert_eq!(folded.map.len(), 100);
+        assert!(folded.map.starts_with("pp."));
+        assert_eq!(file.snapshot(1000 + PEER_IDLE_DROP, None)["peers"], json!([]));
+    }
 
     #[test]
     fn rate_averages_over_the_window_and_decays_to_zero() {

@@ -128,6 +128,19 @@ async fn setup_end_to_end(
     assert!(bundle["dsa_pk"].is_string());
     assert!(bundle["dsa_sig"].is_string());
     assert!(epix_pairwise_engine::bundle::verify_bundle(&bundle));
+    // The dedicated recipient credential is created without the identity
+    // ever opening a client. Its key is independent of the message prekeys.
+    let file = format!("data-key{alice}.json");
+    let path = format!("data/users/alice.epix/{file}");
+    let credential = read_json(&state, &directory, &path).await.unwrap();
+    let seed = epix_envelope::IdentitySecret::new(
+        state.derive_consumer_seed(epix_crypt::sealed::XID_RECIPIENT_DOMAIN, &alice).await,
+    );
+    assert_eq!(
+        epix_pairwise_engine::bundle::recipient::verify(&bundle, &credential),
+        Some(epix_crypt::sealed::public_key(&seed.seed).as_str())
+    );
+    assert!(read_json(&state, &mail_xite, &path).await.is_none());
     // A bundle names no xite and lives in the directory only.
     assert!(read_json(&state, &mail_xite, "data/users/alice.epix/data.json").await.is_none());
     assert!(mail_storage.list_files().unwrap().iter().all(|path| !path.starts_with("data/")));
@@ -136,6 +149,7 @@ async fn setup_end_to_end(
     assert_eq!(content["cert_auth_type"], "xid");
     assert!(content["signs"][&alice].is_string(), "signed as alice: {content}");
     assert!(content["files"]["data.json"]["sha512"].is_string());
+    assert!(content["files"][&file]["sha512"].is_string());
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
     assert_eq!(info["identity"]["xid"], "alice.epix");
     assert_eq!(info["identity"]["setup"]["state"], "published");

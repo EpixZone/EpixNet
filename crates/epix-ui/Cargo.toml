@@ -31,7 +31,7 @@ epix-transport = { path = "../epix-transport" }
 epix-propagation = { path = "../epix-propagation" }
 epix-worker = { path = "../epix-worker" }
 zeroize = "1"
-chacha20poly1305 = "0.11"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 epix-crypt = { path = "../epix-crypt" }
 epix-chain = { path = "../epix-chain" }
 # The BitTorrent engine the /bt/stream endpoint drives. Optional: pulled in only
@@ -55,7 +55,7 @@ blake3 = "1"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tower = { version = "0.5", features = ["util", "make"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "fs", "time"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
@@ -66,7 +66,8 @@ maxminddb = { version = "0.32", features = ["mmap"] }
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 tar = "0.4.46"
-zip = { version = "9.0.5", default-features = false, features = ["deflate", "aes-crypto"] }
+# The streaming visitor used for directory exports requires an exact version.
+zip = { version = "=9.1.2", default-features = false, features = ["deflate", "aes-crypto"] }
 getrandom = { version = "0.4" }
 tempfile = "3"
 # Also verifies v3 onion address checksums for the tracker.
@@ -80,7 +81,7 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 epix-fs = { path = "../epix-fs" }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_SystemServices"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_IO", "Win32_System_Threading", "Win32_System_SystemServices"] }
 
 [features]
 # Test support: an offline chain stand-in and an identity helper that lets
@@ -104,6 +105,8 @@ bittorrent = ["dep:epix-bt"]
 # "Use Tor bridges" toggle (and the matching serverInfo flag); the actual
 # transport lives in epix-tor. Forwarded from epix-node's `bridges` feature.
 bridges = []
+# Reflect the embedded node's first-run router choice in Config.
+i2p-autostart = []
 
 [dev-dependencies]
 epix-reticulum = { path = "../epix-reticulum" }

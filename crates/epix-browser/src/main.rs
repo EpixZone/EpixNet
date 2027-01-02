@@ -27,6 +27,7 @@ mod ipc;
 #[cfg(target_os = "linux")]
 mod linux_sandbox;
 mod portable;
+mod profile_lock;
 use epix_browser_net::proxy;
 mod shutdown;
 mod splash_view;
@@ -52,51 +53,31 @@ use std::time::Duration;
 
 use epix_core::ports::{bind_loopback_listener, DEFAULT_BROWSER_PROXY_PORT, DEFAULT_I2P_PROXY_PORT};
 
-/// The "route clearnet through Tor" setting (persisted by the native host in
-/// `<data_root>/browser-settings.json`), read at launch to build the file PAC.
-/// `None` when unset - the caller applies the default (on).
-fn tor_clearnet_setting(data_root: &Path) -> Option<bool> {
-    std::fs::read(data_root.join("browser-settings.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("tor_clearnet").and_then(|t| t.as_bool()))
-}
-
-/// What `write_profile` needs to write the managed profile again. The tray
-/// keeps it so a browser reopened without a node restart starts on the current
-/// clearnet route.
+/// Listener addresses owned by this run. Reapply them on a tray reopen.
 #[derive(Clone)]
 pub struct ProfileRoutes {
-    data_root: PathBuf,
     proxy_addr: SocketAddr,
     socks_addr: SocketAddr,
     eepsite_addr: SocketAddr,
     display: String,
     secure: bool,
-    tor_on: bool,
     ext_capable: bool,
 }
 
 impl ProfileRoutes {
-    /// Rewrite the PAC and prefs with the saved "route clearnet through Tor"
-    /// choice. Firefox reads the file PAC when it starts, and the wallet's live
-    /// routing takes over only once its background page has started. Without
-    /// this, a browser reopened after the user turned Tor routing on would send
-    /// its first clearnet requests on the route chosen when the node booted.
-    pub fn refresh(&self, profile: &Path) {
-        let tor_clearnet = self.tor_on && tor_clearnet_setting(&self.data_root).unwrap_or(true);
-        if let Err(e) = write_profile(
+    pub fn refresh(&self, profile: &Path) -> Result<(), String> {
+        // A background restart has no child handle for an existing window.
+        profile_lock::require_available(profile)?;
+        write_profile(
             profile,
             self.proxy_addr,
             self.socks_addr,
             self.eepsite_addr,
             &self.display,
             self.secure,
-            tor_clearnet,
             self.ext_capable,
-        ) {
-            eprintln!("· could not refresh the browser profile routes: {e}");
-        }
+        )
+        .map_err(|error| format!("Could not refresh proxy settings: {error}"))
     }
 }
 
@@ -125,13 +106,21 @@ fn print_help() {
     println!("epix-browser {}", env!("EPIX_VERSION"));
     println!("Usage: epix-browser [options] [xite address | name.epix | epix://link]");
     println!("       epix-browser --quit");
+    println!("       epix-browser [--data-dir <folder>] --print-data-dir");
+    println!("       epix-browser [--data-dir <folder>] --resolve <name.epix>");
+    println!("       epix-browser [--data-dir <folder>] --export-xite <xite> <file.zip>");
+    println!("       epix-browser [--data-dir <folder>] --export-xite <xite> --directory <folder>");
     println!();
     println!("Options:");
-    use epix_ui::paths::{data_dir_help, help_option, help_table};
+    use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
+    let [resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys, settings and the browser profile"),
+            print_data_dir_help(),
+            resolve_help,
+            export_help,
             help_option(
                 "--background",
                 &["Start the node and tray without opening a window."],
@@ -173,6 +162,34 @@ fn main() {
             Err(error) => { eprintln!("{error}"); std::process::exit(1); }
         }
         return;
+    }
+    // A script asks the running node for an address or an archive. This
+    // starts nothing: the answer comes from the node that already owns the
+    // data folder. It is read first, so that the option beside
+    // --print-data-dir is an error, as it is for epix-server.
+    let script = epix_node::script::take_request(&raw_args);
+    if !matches!(script, Ok(None)) {
+        let usage = |error: String| (2, format!("{error}. Use epix-browser --help for usage."));
+        let outcome = match (&data_dir, script) {
+            (Err(error), _) => Err(usage(error.clone())),
+            (Ok(_), Err(error)) => Err(usage(error)),
+            (Ok(_), Ok(request)) => answer_script(request),
+        };
+        std::process::exit(report_script(outcome));
+    }
+    // A script asks where the data is. Answer before anything is started or
+    // written: no log file, no login item and no portable registration.
+    if epix_ui::paths::wants_data_dir(&args) {
+        let code = match data_dir {
+            Ok(_) => answer_data_dir(),
+            Err(error) => {
+                #[cfg(windows)]
+                attach_parent_console();
+                eprintln!("{error}. Use epix-browser --help for usage.");
+                2
+            }
+        };
+        std::process::exit(code);
     }
     // Must run before anything prints: as a windows-subsystem app we have no
     // console; adopt the parent's (dev runs from a terminal) or log to a file.
@@ -283,7 +300,6 @@ fn main() {
         }
     };
 
-    let handle = rt.handle().clone();
     let outcome = startup::run(&rt, !background, move |progress| {
         // This closure runs on main before its future is spawned or polled.
         let window_size = if background {
@@ -291,28 +307,13 @@ fn main() {
         } else {
             browser_process::gamescope_window_size()
         };
-        async move {
-            let (ready, child) = boot(&raw_arg, background, progress, window_size).await?;
-            Ok(tray::TrayContext {
-                ready,
-                child,
-                rt: handle,
-                open_rx,
-            })
-        }
+        async move { boot(&raw_arg, background, progress, window_size, open_rx).await }
     });
     match outcome {
         Ok(startup::Outcome::Finished) => {}
-        Ok(startup::Outcome::WithoutTray { child, firefox }) => match child {
-            Some(child) => {
-                tray::wait_for_browser(child, &firefox);
-                println!("· browser closed - shutting down the node");
-            }
-            None => {
-                eprintln!("· running headless (no tray, no window); the node keeps serving");
-                tray::park();
-            }
-        },
+        Ok(startup::Outcome::WithoutTray { mut child, firefox, open_rx }) => {
+            tray::wait_without_tray(&mut child, &firefox, &open_rx);
+        }
         Err(error) => {
             eprintln!("could not start EpixNet: {error}");
             std::process::exit(1);
@@ -334,6 +335,109 @@ fn show_error_dialog(message: &str) {
     }
 }
 
+/// Print the data folder for a script and return the exit code.
+#[cfg(not(windows))]
+fn answer_data_dir() -> i32 {
+    epix_ui::paths::print_data_dir()
+}
+
+/// Print the data folder for a script and return the exit code. An output
+/// that already leads somewhere gets the line first, before any console is
+/// adopted: cmd.exe redirects (`> file`, `|`, `for /f`) without marking the
+/// std handles as given, and AttachConsole would point them at the terminal.
+/// With no such output, or one that cannot be written, the terminal shows it.
+#[cfg(windows)]
+fn answer_data_dir() -> i32 {
+    if stdout_is_open() && epix_ui::paths::write_launch_data_dir().is_ok() {
+        return 0;
+    }
+    attach_parent_console();
+    epix_ui::paths::print_data_dir()
+}
+
+/// Ask the running node on a small runtime of its own. The failure carries
+/// the exit code with its message.
+fn answer_script(
+    request: Option<epix_node::script::Request>,
+) -> Result<Option<String>, (i32, String)> {
+    let Some(request) = request else { return Ok(None) };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| (1, format!("Cannot start the async runtime: {error}.")))?;
+    runtime
+        .block_on(epix_node::script::answer(request, &epix_node::data_root()))
+        .map_err(|error| (1, format!("{error}.")))
+}
+
+/// Print a script's answer or its error and return the exit code. On Windows
+/// an output that already leads somewhere is used as it is, and the terminal
+/// is adopted only for an output that leads nowhere (see `answer_data_dir`).
+fn report_script(outcome: Result<Option<String>, (i32, String)>) -> i32 {
+    let print = |line: &str| epix_node::script::write_line(&mut std::io::stdout().lock(), line);
+    match outcome {
+        Ok(None) => 0,
+        Ok(Some(line)) => {
+            #[cfg(windows)]
+            {
+                if stdout_is_open() && print(&line).is_ok() {
+                    return 0;
+                }
+                attach_parent_console();
+            }
+            match print(&line) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Cannot print the answer: {error}");
+                    1
+                }
+            }
+        }
+        Err((code, message)) => {
+            #[cfg(windows)]
+            if !std_handle_is_open(windows_sys::Win32::System::Console::STD_ERROR_HANDLE) {
+                attach_parent_console();
+            }
+            eprintln!("{message}");
+            code
+        }
+    }
+}
+
+/// Whether the standard output is a file, a pipe or a console. A launcher
+/// started from a terminal without a redirect has none until it adopts the
+/// terminal, and Rust then drops what is printed without an error.
+#[cfg(windows)]
+fn stdout_is_open() -> bool {
+    std_handle_is_open(windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE)
+}
+
+/// Whether a standard handle leads to a file, a pipe or a console.
+#[cfg(windows)]
+fn std_handle_is_open(which: windows_sys::Win32::System::Console::STD_HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+    use windows_sys::Win32::System::Console::GetStdHandle;
+    // SAFETY: both calls take a constant or a handle by value and only query.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let handle = unsafe { GetStdHandle(which) };
+    !handle.is_null()
+        && handle != INVALID_HANDLE_VALUE
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        && unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN
+}
+
+/// Adopt the console of the terminal that started the launcher, if there is
+/// one. AttachConsole also wires up the std handles unless the parent passed
+/// them explicitly (a pipe from another program wins).
+#[cfg(windows)]
+fn attach_parent_console() -> bool {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: plain FFI call with a constant argument; no pointers involved.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+}
+
 /// The launcher has no console of its own on Windows (GUI subsystem, so no
 /// terminal window pops up behind the browser). Printed output still has to
 /// land somewhere: attach to the parent process's console when there is one
@@ -343,14 +447,8 @@ fn show_error_dialog(message: &str) {
 #[cfg(windows)]
 fn attach_console_or_log(data_root: &Path) {
     use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::System::Console::{
-        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-    };
-    // Launched from a terminal: adopt its console. AttachConsole also wires up
-    // the std handles unless they were explicitly redirected (`> file` wins).
-    // SAFETY: plain FFI call with a constant argument; no pointers involved.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    if attach_parent_console() {
         return;
     }
     // Desktop launch (shortcut / epix:// / autostart): log to a file.
@@ -381,15 +479,15 @@ fn attach_console_or_log(data_root: &Path) {
 }
 
 /// Boot the node, write the managed profile, install the extension, and launch
-/// Firefox (non-blocking) unless `background`. Returns the running state the
-/// tray watches plus the browser process (`None` in background mode - the tray
-/// opens the browser on demand). Errors reach the startup window and the log.
+/// Firefox unless `background`. A quit request while waiting for the previous
+/// browser cancels startup before the node starts or the profile is written.
 async fn boot(
     raw_arg: &str,
     background: bool,
     progress: startup::Progress,
     window_size: Option<browser_process::BrowserWindowSize>,
-) -> Result<(Ready, Option<browser_process::BrowserChild>), String> {
+    mut open_rx: std::sync::mpsc::Receiver<ipc::Request>,
+) -> Result<Option<tray::TrayContext>, String> {
     let target = epix_node::parse_target(raw_arg);
     progress.report(startup::Stage::Preparing);
     // Armed before the node starts its network loops. It ends once the first
@@ -402,6 +500,15 @@ async fn boot(
     let data_root = data_lease.root().to_path_buf();
     // Use the final data root after relocation, before starting any listener.
     let requested_ui_addr = browser_ui_addr(&epix_node::ui_bind(&data_root)?)?;
+    let profile = data_root.join("firefox-profile");
+    // Config restarts deliberately leave the browser connected to the node.
+    // A fresh foreground launch must wait before rewriting a live profile.
+    if !background
+        && profile_lock::wait_for_release(&profile, &progress, &mut open_rx, Duration::from_secs(60))
+            .await? == profile_lock::Status::Quit
+    {
+        return Ok(None);
+    }
     ipc::confirm_data_root(&data_root)?;
 
     let firefox = find_firefox().ok_or_else(|| {
@@ -424,7 +531,7 @@ async fn boot(
     // Boot the node and serve the plain UI on loopback.
     println!("· starting the Epix node …");
     // Tor mode: EPIX_TOR is an explicit override; empty defers to the Config
-    // page's persisted choice (the node resolves it at boot, default enable).
+    // page's persisted choice (the node resolves it at boot, default always).
     let tor_mode = std::env::var("EPIX_TOR").ok().filter(|s| !s.is_empty()).unwrap_or_default();
     let opts = epix_node::NodeOptions {
         data_root: data_root.clone(),
@@ -449,7 +556,7 @@ async fn boot(
     // The proxy serves the same router (with the transparent-proxy host rewrite)
     // over TLS + plain http. Build it before the plain server consumes `server`.
     let proxy_app =
-        tower::ServiceExt::<axum::extract::Request>::map_request(server.router(), epix_ui::rewrite_proxy_host);
+        tower::ServiceExt::<axum::extract::Request>::map_request(server.browser_router(), epix_ui::rewrite_proxy_host);
     tokio::spawn(async move {
         let _ = server.serve(ui_addr).await;
     });
@@ -482,28 +589,22 @@ async fn boot(
     let socks_port = running.state.tor_socks_port().await
         .ok_or_else(|| "The local node did not reserve its Tor proxy.".to_string())?;
     let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
-    // The effective Tor mode the node booted with: the EPIX_TOR override when
-    // set, else the Config page's persisted choice (default enable). Must match
-    // the node's resolution so disabling Tor keeps explicit direct browsing.
-    let tor_mode = if tor_mode.is_empty() {
+    // The tray needs the node mode. Only an explicit browser opt-out allows
+    // direct browsing, even if the node's Tor listener is refusing traffic.
+    let tor_mode = if tor_mode.trim().is_empty() {
         running
             .state
             .config_get("tor")
             .await
             .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "enable".to_string())
+            .unwrap_or_else(|| "always".to_string())
     } else {
         tor_mode
     };
-    // Route clearnet through Tor by default (opt-out), but only when Tor is on -
-    // The owned SOCKS listener refuses traffic when Tor is off. An explicit
-    // saved setting overrides the clearnet preference default.
-    let tor_on = tor_mode != "disable";
-    let tor_clearnet = tor_on && tor_clearnet_setting(&data_root).unwrap_or(true);
-    if tor_clearnet {
-        println!("· routing clearnet through Tor (clearnet is slower, and needs ~40s until Tor is up)");
-    }
-
+    let tor_on = !matches!(
+        tor_mode.trim().to_ascii_lowercase().as_str(),
+        "disable" | "disabled" | "off" | "false"
+    );
     // A bare bech32 launch target becomes its dotted alias `<addr>.epix` for
     // everything the browser sees (homepage pref, start URL): browsers
     // special-case single-label hosts, and the node collapses the alias back
@@ -512,9 +613,13 @@ async fn boot(
     // Write the managed profile (CA injected so https://*.epix is trusted), then
     // install the theme + wallet extension into it.
     progress.report(startup::Stage::Profile);
-    let (profile, secure, addon_credentials) = setup_profile(
-        &data_root, proxy_addr, socks_addr, eepsite_addr, &display, tor_clearnet, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
+    if !background {
+        profile_lock::require_available(&profile)?;
+    }
+    let (secure, addon_credentials) = setup_profile(
+        &profile, proxy_addr, socks_addr, eepsite_addr, &display, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
     ).await?;
+    running.state.set_browser_host(epix_ui::state::BrowserHost::Desktop { tor_on });
     ensure_search_policy(&firefox);
     progress.report(startup::Stage::Wallet);
     install_addons(&profile, &firefox, ext_capable);
@@ -572,13 +677,11 @@ async fn boot(
     let ready = Ready {
         state: running.state.clone(),
         routes: ProfileRoutes {
-            data_root,
             proxy_addr,
             socks_addr,
             eepsite_addr,
             display: display.clone(),
             secure,
-            tor_on,
             ext_capable,
         },
         display,
@@ -591,7 +694,12 @@ async fn boot(
         tor_on,
         i2p_on,
     };
-    Ok((ready, child))
+    Ok(Some(tray::TrayContext {
+        ready,
+        child,
+        rt: tokio::runtime::Handle::current(),
+        open_rx,
+    }))
 }
 
 /// A live browser must not be killed just because startup presentation could
@@ -676,44 +784,40 @@ fn spawn_eepsite_proxy(listener: tokio::net::TcpListener, state: Arc<epix_ui::Ap
     });
 }
 
-/// Write the managed Firefox profile and install the local CA. Returns the
-/// profile path and whether `https://*.epix` is trusted; a CA-install failure
-/// falls back to http (re-writing the profile without secure origins). A failure
-/// to write the profile at all is fatal.
+/// Prepare Firefox and return its trust status and launch credentials.
+/// If CA installation fails, rewrite the profile to use HTTP.
 #[allow(clippy::too_many_arguments)]
 async fn setup_profile(
-    data_root: &Path,
+    profile: &Path,
     proxy_addr: SocketAddr,
     socks_addr: SocketAddr,
     eepsite_addr: SocketAddr,
     display: &str,
-    tor_clearnet: bool,
     ext_capable: bool,
     firefox: &Path,
     ca: &LocalCa,
     addon_broker: &epix_ui::addon_broker::AddonBroker,
     ui_addr: SocketAddr,
-) -> Result<(PathBuf, bool, epix_ui::addon_broker::AddonLaunchCredentials), String> {
-    let profile = data_root.join("firefox-profile");
+) -> Result<(bool, epix_ui::addon_broker::AddonLaunchCredentials), String> {
     if let Err(e) =
-        write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, true, tor_clearnet, ext_capable)
+        write_profile(profile, proxy_addr, socks_addr, eepsite_addr, display, true, ext_capable)
     {
         return Err(format!("Could not prepare the browser profile: {e}"));
     }
-    let credentials = addon_broker.register_profile(&profile, ui_addr).await?;
-    addons::preflight(firefox, &profile, credentials.profile_id())?;
-    let secure = match install_ca(&profile, firefox, ca) {
-        Ok(()) => ensure_ca_imported(&profile, firefox, ca, &credentials),
+    let credentials = addon_broker.register_profile(profile, ui_addr).await?;
+    addons::preflight(firefox, profile, credentials.profile_id())?;
+    let secure = match install_ca(profile, firefox, ca) {
+        Ok(()) => ensure_ca_imported(profile, firefox, ca, &credentials),
         Err(e) => {
             eprintln!("· note: could not install the local CA ({e}); falling back to http");
             false
         }
     };
     if !secure {
-        let _ =
-            write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, false, tor_clearnet, ext_capable);
+        write_profile(profile, proxy_addr, socks_addr, eepsite_addr, display, false, ext_capable)
+            .map_err(|e| format!("Could not prepare the browser profile: {e}"))?;
     }
-    Ok((profile, secure, credentials))
+    Ok((secure, credentials))
 }
 
 /// Whether the profile's NSS DB (`cert9.db`) holds this exact CA cert. NSS
@@ -1462,21 +1566,13 @@ fn write_profile(
     eepsite_addr: SocketAddr,
     display: &str,
     secure: bool,
-    tor_clearnet: bool,
     ext_capable: bool,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(profile)?;
 
-    // The file PAC supplies the launch-time fallback route: `.epix` -> the node's
-    // browser proxy; clearnet -> the node's Tor SOCKS listener when the user has
-    // turned on "route clearnet through Tor", else DIRECT. The wallet's
-    // `proxy.onRequest` listener re-decides general clearnet for each new request,
-    // so changing the toggle does not require a browser relaunch.
-    let clearnet = if tor_clearnet {
-        format!("return \"SOCKS5 {socks_addr}\";")
-    } else {
-        "return \"DIRECT\";".to_string()
-    };
+    // Always start on Tor. The browser's request filter is the only place
+    // that can honor a live, explicit opt-out. A stale DIRECT fallback must
+    // never outlive a switch back to Tor or a failed extension startup.
     let pac_path = profile.join("epix.pac");
     let pac = format!(
         "function FindProxyForURL(url, host) {{\n\
@@ -1495,12 +1591,7 @@ fn write_profile(
          \x20 var octets = host.split(\".\");\n\
          \x20 var loopbackV4 = octets.length === 4 && octets[0] === \"127\" && octets.every(function(part) {{ return /^[0-9]{{1,3}}$/.test(part) && Number(part) <= 255; }});\n\
          \x20 if (loopbackV4 || host === \"::1\" || host === \"[::1]\" || /(^|\\.)localhost\\.?$/i.test(host)) {{ return \"DIRECT\"; }}\n\
-         \x20 // The EPIX chain's own infrastructure (rpc/api/evmrpc.epix.zone) always\n\
-         \x20 // goes direct: it is the wallet's essential backend, and the endpoints\n\
-         \x20 // refuse Tor exits, so routing chain RPC through Tor would break the\n\
-         \x20 // wallet. Tor-clearnet stays for general browsing.\n\
-         \x20 if (shExpMatch(host, \"*.epix.zone\")) {{ return \"DIRECT\"; }}\n\
-         \x20 {clearnet}\n\
+         \x20 return \"SOCKS5 {socks_addr}\";\n\
          }}\n"
     );
     std::fs::write(&pac_path, &pac)?;
@@ -1512,11 +1603,15 @@ fn write_profile(
     // proxy error. no_proxies_on is pinned empty: if it ever picks up
     // `<local>` (WinINet import, enterprise template), Firefox bypasses the
     // proxy for every dotless host BEFORE consulting the PAC.
+    let socks_port = socks_addr.port();
     let proxy_prefs = format!(
-        "user_pref(\"network.proxy.type\", 2);\n\
+        "user_pref(\"epix.routing.socks_port\", {socks_port});\n\
+         user_pref(\"network.proxy.type\", 2);\n\
          user_pref(\"network.proxy.autoconfig_url\", \"{pac_url}\");\n\
          user_pref(\"network.proxy.allow_hijacking_localhost\", false);\n\
          user_pref(\"network.proxy.socks_remote_dns\", true);\n\
+         user_pref(\"network.proxy.socks5_remote_dns\", true);\n\
+         user_pref(\"network.proxy.allow_bypass\", false);\n\
          user_pref(\"network.proxy.failover_direct\", false);\n\
          user_pref(\"network.proxy.failover_timeout\", 10);\n\
          user_pref(\"network.proxy.no_proxies_on\", \"\");\n"
@@ -1558,7 +1653,24 @@ fn write_profile(
 
     let prefs = format!(
         r#"// Managed by epix-browser - regenerated on launch.
-{proxy_prefs}{https_prefs}// A dotted host like dashboard.epix navigates; plain terms search with the
+{proxy_prefs}{https_prefs}// The public route is TCP over SOCKS. Do not let pages or extensions
+// start separate ICE, QUIC or speculative DNS traffic across live switches.
+user_pref("media.peerconnection.enabled", false);
+user_pref("media.peerconnection.ice.proxy_only", true);
+user_pref("media.peerconnection.ice.no_host", true);
+user_pref("network.http.http3.enable", false);
+user_pref("network.webtransport.enabled", false);
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("network.connectivity-service.enabled", false);
+user_pref("network.dns.blockDotOnion", true);
+user_pref("network.dns.disablePrefetch", true);
+user_pref("network.dns.disablePrefetchFromHTTPS", true);
+user_pref("network.prefetch-next", false);
+user_pref("network.predictor.enabled", false);
+user_pref("network.http.speculative-parallel-limit", 0);
+user_pref("browser.urlbar.speculativeConnect.enabled", false);
+user_pref("network.trr.mode", 5);
+// A dotted host like dashboard.epix navigates; plain terms search with the
 // default engine (DuckDuckGo via the SearchEngines policy), like the mobile
 // apps. keyword.enabled is set back to true explicitly: earlier builds wrote
 // false, and Firefox persists user.js values into prefs.js, so merely
@@ -1673,17 +1785,15 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn reopening_the_browser_rewrites_the_clearnet_route() {
+    fn browser_reopen_never_leaves_a_direct_fallback() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("firefox-profile");
         let routes = ProfileRoutes {
-            data_root: root.path().to_path_buf(),
             proxy_addr: "127.0.0.1:43112".parse().unwrap(),
             socks_addr: "127.0.0.1:43111".parse().unwrap(),
             eepsite_addr: "127.0.0.1:43113".parse().unwrap(),
             display: "dashboard.epix".into(),
             secure: true,
-            tor_on: true,
             ext_capable: true,
         };
         let save = |on: bool| {
@@ -1695,22 +1805,13 @@ mod startup_tests {
             pac.lines().map(str::trim).rfind(|line| line.starts_with("return")).unwrap().to_string()
         };
 
-        // The node booted with clearnet going direct.
-        save(false);
-        routes.refresh(&profile);
-        assert_eq!(clearnet(), "return \"DIRECT\";");
-
-        // The user turns Tor routing on in the wallet, closes the window and
-        // reopens it from the tray. The new browser must start on Tor.
-        save(true);
-        routes.refresh(&profile);
-        assert_eq!(clearnet(), "return \"SOCKS5 127.0.0.1:43111\";");
-        assert!(profile.join("user.js").exists());
-
-        // With Tor off for this run the SOCKS listener refuses traffic, so the
-        // saved choice must not select it.
-        ProfileRoutes { tor_on: false, ..routes.clone() }.refresh(&profile);
-        assert_eq!(clearnet(), "return \"DIRECT\";");
+        for opt_in in [false, true] {
+            save(opt_in);
+            routes.refresh(&profile).unwrap();
+            assert_eq!(clearnet(), "return \"SOCKS5 127.0.0.1:43111\";");
+            let prefs = std::fs::read_to_string(profile.join("user.js")).unwrap();
+            assert!(prefs.contains(r#""epix.routing.socks_port", 43111"#));
+        }
     }
 
     #[cfg(unix)]

@@ -1,5 +1,5 @@
 //! Explicit recovery of an owned file from its current signed declaration.
-use super::{attr_escape, page_shell, url_encode, AppState, Ctx};
+use super::{attr_escape, page_shell, url_encode, AppState, Ctx, PageHome};
 use axum::{
     extract::{Form, Path, State},
     http::{header, StatusCode},
@@ -74,7 +74,7 @@ async fn page(
     (
         status,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        page_shell("Revert file", "Revert file", "", &body, address, &theme),
+        page_shell("Revert file", "Revert file", "", &body, PageHome::plain(address), &theme),
     )
         .into_response()
 }

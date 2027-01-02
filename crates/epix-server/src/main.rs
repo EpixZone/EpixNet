@@ -59,13 +59,21 @@ fn print_help() {
     println!("epix-server {}", env!("EPIX_VERSION"));
     println!("Usage: epix-server [options] [xite address | name.epix | epix://link]");
     println!("       epix-server [--data-dir <folder>] <action> [args...]");
+    println!("       epix-server [--data-dir <folder>] --print-data-dir");
+    println!("       epix-server [--data-dir <folder>] --resolve <name.epix>");
+    println!("       epix-server [--data-dir <folder>] --export-xite <xite> <file.zip>");
+    println!("       epix-server [--data-dir <folder>] --export-xite <xite> --directory <folder>");
     println!();
     println!("Options:");
-    use epix_ui::paths::{data_dir_help, help_option, help_table};
+    use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
+    let [resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys and settings"),
+            print_data_dir_help(),
+            resolve_help,
+            export_help,
             help_option(
                 "--browser epix|system",
                 &[
@@ -87,12 +95,36 @@ fn print_help() {
     println!("  EPIX_DATA_DIR   Data folder, the same as --data-dir.");
     println!("  EPIX_UI_ADDR    Dashboard address. Default 127.0.0.1:42222.");
     println!("  EPIX_HEADLESS   1 serves the network without opening a browser.");
-    println!("  EPIX_TOR        Node Tor mode: enable, disable or always.");
+    println!("  EPIX_TOR        Peer routing: always (private via Tor or I2P), enable or disable (direct IP allowed).");
     println!("  EPIX_BROWSER    epix or system, like --browser.");
     println!("A saved open_browser=false setting also stops automatic opening.");
 }
 
+/// Whether the command line is a launch: no action, no help and no version.
+fn is_launch(args: &[std::ffi::OsString]) -> bool {
+    let first = args.first().and_then(|arg| arg.to_str());
+    !first.is_some_and(|arg| {
+        actions::is_action(arg) || matches!(arg, "-h" | "--help" | "help" | "-V" | "--version")
+    })
+}
+
 async fn run(args: Vec<std::ffi::OsString>) {
+    // A script asks the running node for an address or an archive. This
+    // starts no node and takes no lock, so it works beside the running app.
+    // It is read before the arguments are required to be Unicode: the file
+    // to write is a path, and a path need not be.
+    if is_launch(&args) {
+        match epix_node::script::take_request(&args) {
+            Ok(None) => {}
+            Ok(Some(request)) => {
+                std::process::exit(epix_node::script::run(request, &platform::data_root()).await)
+            }
+            Err(error) => {
+                eprintln!("{error}. Use epix-server --help for usage.");
+                std::process::exit(2);
+            }
+        }
+    }
     // CLI actions (siteCreate, siteSign, peerPing, ...) run and exit; the
     // action name is the first argument, Python-CLI style. Anything else is
     // a xite target and starts the node. argv[0] is skipped, never trusted.
@@ -138,6 +170,22 @@ async fn run(args: Vec<std::ffi::OsString>) {
         builder.create(&root).await.expect("create data root");
         let code = actions::run(action, &cli[1..], &root, env!("EPIX_VERSION")).await;
         std::process::exit(code);
+    }
+    // A script asks where the data is. Answer before a node, a browser or a
+    // data folder exists. An action keeps the option as its own argument.
+    if epix_ui::paths::wants_data_dir(&cli) {
+        // The rest must be a launch this program accepts. A mistyped option
+        // is an error here too, never a folder for some other launch.
+        let launch: Vec<String> = cli
+            .iter()
+            .filter(|arg| *arg != epix_ui::paths::PRINT_DATA_DIR_OPTION)
+            .cloned()
+            .collect();
+        if let Err(error) = launch::Arguments::parse(&launch, DEFAULT_DASHBOARD) {
+            eprintln!("{error}. Use epix-server --help for usage.");
+            std::process::exit(2);
+        }
+        std::process::exit(epix_ui::paths::print_data_dir());
     }
 
     // Accept a raw `epix1…` address, a `.epix` name, or an `epix://…` deep link
@@ -200,7 +248,7 @@ async fn run(args: Vec<std::ffi::OsString>) {
     let root = data_lease.root().to_path_buf();
 
     // EPIX_TOR is an explicit override; empty defers to the Config page's
-    // persisted choice (the node resolves it at boot, default enable).
+    // persisted choice (the node resolves it at boot, default always).
     let tor_mode = std::env::var("EPIX_TOR")
         .ok()
         .filter(|s| !s.is_empty())

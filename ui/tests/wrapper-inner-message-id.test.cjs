@@ -63,11 +63,21 @@ test("a xite cannot access the wrapper’s developer or wallet signing commands"
   const f = fixture(), replies = [];
   f.wrapper.sendInner = message => replies.push(message);
   for (const cmd of ["siteSignHybrid", "siteSignerList", "siteSignerChange", "siteSignerSign",
-    "siteSignerReview", "siteSignerAddress", "siteSignerPrepare", "siteSignerComplete"]) {
+    "siteSignerReview", "siteSignerAddress", "siteSignerPrepare", "siteSignerComplete", "creatorSign", "creatorPrepare",
+    "purchasePrepare", "purchaseRegister", "purchaseSync"]) {
     const id = replies.length + 1;
     f.post({cmd, id, params: {action: "add", signer: ADDR}});
     assert.equal(replies.at(-1).to, id);
     assert.match(replies.at(-1).result.error, /not available to a page/);
+  }
+  assert.deepEqual(f.wire, []);
+});
+
+test("a page cannot nest an elevated purchase command in a batch request", () => {
+  const f = fixture();
+  f.wrapper.sendInner = () => {};
+  for (const cmd of ["multi", "multiCmd", "multiCall", "batch"]) {
+    f.post({cmd, id: 2, params: [{cmd: "purchaseRegister", id: CHROME_ID_BASE}]});
   }
   assert.deepEqual(f.wire, []);
 });

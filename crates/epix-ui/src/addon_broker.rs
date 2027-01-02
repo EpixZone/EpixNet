@@ -1128,6 +1128,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_profile_and_data_folder_moved_by_hand_register_again() {
+        let fixture = tempfile::tempdir().unwrap();
+        let temp = fixture.path().canonicalize().unwrap();
+        let (root, profile) = (temp.join("root"), temp.join("profile"));
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::create_dir(&profile).unwrap();
+        let address = "127.0.0.1:43110".parse().unwrap();
+        let first = AddonBroker::new(AppState::with_data_dir("test", &root))
+            .register_profile(&profile, address)
+            .await
+            .unwrap()
+            .profile_id()
+            .to_string();
+
+        // A move to another drive creates every folder anew. The private
+        // ones come back with the permissions of the folder they land in.
+        let (moved_root, moved_profile) = (temp.join("moved root"), temp.join("moved profile"));
+        crate::data_relocation::copy_by_hand(&root, &moved_root);
+        crate::data_relocation::copy_by_hand(&profile, &moved_profile);
+        let second = AddonBroker::new(AppState::with_data_dir("test", &moved_root))
+            .register_profile(&moved_profile, address)
+            .await
+            .unwrap();
+        assert_eq!(second.profile_id(), first);
+    }
+
+    #[tokio::test]
     async fn route_accepts_complete_inventory_at_field_limits() {
         use axum::{body::Body, http::Request as HttpRequest};
         use tower::ServiceExt;

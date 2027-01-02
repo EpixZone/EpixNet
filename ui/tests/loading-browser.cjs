@@ -38,7 +38,14 @@ const errors = [],
 let wrapperRequests = 0,
   fileRequests = 0,
   ready = false,
+  connected = false,
   nonce = 1;
+const serverInfo = {
+  tor_status: "Bootstrapping",
+  tor_bootstrap_percent: 0,
+  ip_external: false,
+  i2p_status: "Ready",
+};
 let info = {
   address,
   peers: 0,
@@ -51,9 +58,9 @@ let info = {
   started_task_num: 0,
   peers_serving: 0,
   clone_status: {
-    state: "discovering",
+    state: "waiting",
     attempt: 1,
-    reason: null,
+    reason: "tor_bootstrapping",
     next_retry_at: null,
   },
 };
@@ -62,11 +69,14 @@ function source(name) {
     path.join(repo, "ui", name === "wrapper.html" ? name : "media/" + name)
   );
 }
-function publish(delta) {
-  info = { ...info, ...delta };
+function push(cmd, params) {
   for (const ws of clients)
     if (ws.readyState === 1)
-      ws.send(JSON.stringify({ cmd: "setSiteInfo", params: info }));
+      ws.send(JSON.stringify({ cmd, params }));
+}
+function publish(delta) {
+  info = { ...info, ...delta };
+  push("setSiteInfo", info);
 }
 const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
@@ -94,6 +104,10 @@ const server = http.createServer((req, res) => {
     }
     return;
   }
+  if (pathname === `/${address}/img/icon.png`) {
+    res.writeHead(200, { "Content-Type": "image/png" }).end(source("img/fixbutton-right-down.png"));
+    return;
+  }
   if (pathname === `/${address}/index.html`) {
     fileRequests++;
     if (ready) {
@@ -103,7 +117,9 @@ const server = http.createServer((req, res) => {
           "Cache-Control": "no-store",
         })
         .end(
-          '<!doctype html><html><head><title>Rare xite</title></head><body><h1 id="xite-ready">The rare xite is ready</h1></body></html>'
+          '<!doctype html><html><head><title>Rare xite</title></head><body><h1 id="xite-ready">The rare xite is ready</h1>' +
+          '<script>parent.postMessage({cmd:"innerReady",id:1,wrapper_nonce:new URLSearchParams(location.search).get("wrapper_nonce")},"*")</script>' +
+          '<img src="slow.png"></body></html>'
         );
     } else {
       res
@@ -133,6 +149,7 @@ const server = http.createServer((req, res) => {
       is_homepage: "false",
       ui_restrict: "false",
       site_file_server: "",
+      xite_root: `/${address}/`,
       file_url: `/${address}/index.html`,
       query_string: "?wrapper_nonce=waiting",
       address,
@@ -142,7 +159,7 @@ const server = http.createServer((req, res) => {
       postmessage_nonce_security: "false",
       file_inner_path: "index.html",
       permissions: "[]",
-      show_loadingscreen: "true",
+      show_loadingscreen: String(!ready),
       server_url: `http://127.0.0.1:${server.address().port}`,
       script_nonce: "reviewnonce",
       sandbox_permissions: "",
@@ -178,13 +195,9 @@ wss.on("connection", (ws) => {
     if (msg.cmd === "siteInfo") result = info;
     if (msg.cmd === "announcerInfo")
       result = { address, stats: { tracker: { status: "announced" } } };
-    if (msg.cmd === "serverInfo")
-      result = {
-        tor_status: "Disabled",
-        ip_external: false,
-        i2p_status: "Ready",
-      };
-    if (msg.cmd === "notificationCount") result = { count: 0 };
+    if (msg.cmd === "serverInfo") result = serverInfo;
+    if (msg.cmd === "notificationCount") result = { count: info.initial_sync ? 3 : 0 };
+    if (msg.cmd === "connectionStatus") result = { connected };
     if (msg.cmd === "serverGetWrapperNonce") result = "review" + nonce++;
     if (msg.cmd === "ping") result = "pong";
     if (msg.id !== undefined)
@@ -203,13 +216,18 @@ wss.on("connection", (ws) => {
       viewport: { width: 1280, height: 900 },
     });
     page.on("pageerror", (e) => errors.push(e.message));
+    // A fast waiting document can announce itself before the wrapper script
+    // has arrived. Its one message must survive until the real page is ready.
+    await page.route("**/uimedia/all.js?*", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await route.continue();
+    });
     // Wait on the document's own ready state: the driver's load tracking can
     // miss the event while the waiting frame answers 503.
     await page.goto(`http://127.0.0.1:${server.address().port}/${address}/`, {
       waitUntil: "domcontentloaded",
     });
     await waitFor(page, () => document.readyState === "complete", null, { polling: 250 });
-    await page.waitForTimeout(400);
     async function shot(stage) {
       await page.screenshot({
         path: path.join(out, `${label}-${stage}.png`),
@@ -217,7 +235,26 @@ wss.on("connection", (ws) => {
       });
       return page.locator("body").innerText();
     }
-    const results = { label, initial: await shot("searching") };
+    const tor = page.locator(".loading-tor");
+    const progress = tor.getByRole("progressbar", { name: "Connecting to Tor" });
+    await progress.waitFor({ state: "visible" });
+    assert.equal(await progress.getAttribute("value"), null);
+    assert.equal(await page.locator("#sync-status").isVisible(), false);
+    serverInfo.tor_bootstrap_percent = 67;
+    push("setTorProgress", 67);
+    await waitFor(page, () => document.querySelector(".loading-tor progress")?.value === 67);
+    assert.equal(await tor.locator("span").innerText(), "67%");
+    const results = { label, bootstrap: await shot("bootstrapping") };
+    serverInfo.tor_status = "Always";
+    serverInfo.tor_bootstrap_percent = null;
+    push("setServerInfo", serverInfo);
+    await tor.waitFor({ state: "hidden" });
+    publish({
+      event: ["clone_status", "discovering"],
+      clone_status: { state: "discovering", attempt: 1, reason: null, next_retry_at: null },
+    });
+    await waitFor(page, () => document.querySelector(".loading-retry-status")?.dataset.state === "discovering");
+    results.initial = await shot("searching");
     const wrapperCountBeforeRetry = wrapperRequests;
     const documentBeforeRetry = await page.evaluate(() => {
       window.automaticRetryDocument = "same-wrapper";
@@ -258,8 +295,8 @@ wss.on("connection", (ws) => {
       event: ["file_added", "index.html"],
       settings: { size: 9000, permissions: [], own: false },
       content: { title: "Rare xite" },
-      tasks: 4,
-      bad_files: 4,
+      tasks: 6,
+      bad_files: 6,
       started_task_num: 6,
       peers: 2,
       peers_serving: 1,
@@ -271,8 +308,26 @@ wss.on("connection", (ws) => {
       },
     });
     await page.waitForTimeout(250);
+    // The index arrived first. The node reports its count without sending
+    // file_done for the page while required assets are still missing.
+    publish({ event: null, tasks: 5, bad_files: 5 });
+    await waitFor(page, () => document.querySelector(".transfer-count")?.textContent === "1 of 6 files");
+    assert.equal(await page.locator(".loadingscreen").isVisible(), true);
+    assert.equal(fileRequests, 1);
+    // A concurrent update has the live file count. Ignore peer counts,
+    // unrelated totals and late snapshots with a lower count.
+    publish({ update_phase: "checking", progress: { done: 5, total: 6 } });
+    publish({ update_phase: "updating", progress: { done: 4, total: 5 } });
+    publish({ update_phase: "updating", progress: { done: 2, total: 6 } });
+    await waitFor(page, () => document.querySelector(".transfer-count")?.textContent === "2 of 6 files");
+    publish({ update_phase: "updating", progress: { done: 1, total: 6 } });
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator(".transfer-count").innerText(), "2 of 6 files");
+    assert.equal(fileRequests, 1);
     publish({
       event: ["file_done", "index.html"],
+      update_phase: null,
+      progress: null,
       tasks: 3,
       bad_files: 3,
       clone_status: {
@@ -337,11 +392,17 @@ wss.on("connection", (ws) => {
         })
         .map((el) => el.className)
     );
+    // An incidental image can hold back the iframe load event even after
+    // the document introduced itself. The wrapper should already be usable.
+    let image;
+    await page.route("**/slow.png", route => { image = route; }, { times: 1 });
     ready = true;
     publish({
       event: ["file_done", "style.css"],
-      tasks: 0,
-      bad_files: 0,
+      content: { title: "Rare xite", favicon: "img/icon.png" },
+      // The node can finish before the last worker count arrives.
+      tasks: 3,
+      bad_files: 3,
       clone_status: {
         state: "complete",
         attempt: 3,
@@ -357,7 +418,14 @@ wss.on("connection", (ws) => {
       .locator("#xite-ready")
       .textContent({ timeout: 5000 })
       .catch(() => null);
+    assert.ok(image, "the image is still pending");
+    assert.equal(await page.locator(".progressbar").isVisible(), false);
+    assert.equal(await page.locator(".loadingscreen").count(), 0);
+    await image.abort();
     results.completed = await shot("completed");
+    results.icons = await page.locator('head link[rel="icon"]').evaluateAll(
+      links => links.map(link => new URL(link.href).pathname)
+    );
     results.overlayDismissed =
       (await page.locator(".loadingscreen").count()) === 0;
     results.retryCommands = commands.filter((c) => c.cmd === "networkRetry");
@@ -386,8 +454,57 @@ wss.on("connection", (ws) => {
       assert.equal(results.reducedMotion.length, 0);
       assert.ok(results.completedFrame);
       assert.equal(results.overlayDismissed, true);
+      assert.equal(results.wrapperRequests, 1);
+      assert.deepEqual(results.icons, [`/${address}/img/icon.png`]);
       assert.deepEqual(errors, []);
     }
+
+    // Reopen the saved page. Leave file work outstanding through the entire
+    // connection sequence to ensure it cannot hold the dialog open.
+    info = {
+      ...info, event: null, clone_status: null, initial_sync: true, next_size_limit: info.size_limit,
+      settings: { ...info.settings, serving: true },
+      sync_step: "connecting", sync_status: "waiting", tasks: 6,
+    };
+    await page.goto(`http://127.0.0.1:${server.address().port}/${address}/`);
+    const panel = page.locator("#sync-status");
+    const signal = page.locator(".fixbutton-signal");
+    const frame = page.locator("#inner-iframe");
+    await panel.waitFor({ state: "visible" });
+    const waitingHeight = (await frame.boundingBox()).height;
+    push("setSyncStep", { address, step: "verifying" });
+    await page.locator('#sync-status[data-step="verifying"]').waitFor();
+    await signal.waitFor({ state: "visible" });
+    assert.equal(await signal.getAttribute("data-state"), "connecting");
+    assert.equal(await signal.evaluate(el => getComputedStyle(el).pointerEvents), "none");
+    const unread = page.locator(".fixbutton-badge");
+    assert.equal(await unread.innerText(), "3");
+    const countBox = await unread.boundingBox();
+    assert.ok(countBox.y + countBox.height <= (await signal.boundingBox()).y);
+    await shot("connecting-phone");
+    connected = true;
+    push("setSyncStep", { address, step: "checking" });
+    await page.locator('#sync-status[data-step="complete"]').waitFor();
+    assert.equal(await panel.locator(".sync-count").innerText(), "100%");
+    assert.equal(await panel.locator("i.done").count(), 3);
+    assert.equal(await signal.isVisible(), false);
+    await shot("connected");
+    publish({ sync_step: "receiving", sync_status: "updating", tasks: 5 });
+    await panel.waitFor({ state: "hidden", timeout: 3000 });
+    assert.equal(await signal.isVisible(), false);
+    assert.ok((await frame.boundingBox()).height > waitingHeight);
+    assert.equal(await unread.innerText(), "3");
+    await shot("connected-phone");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    connected = false;
+    await signal.waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await signal.getAttribute("data-state"), "offline");
+    assert.equal(await panel.isVisible(), false);
+    await shot("disconnected-desktop");
+    connected = true;
+    await signal.waitFor({ state: "hidden", timeout: 10000 });
+    assert.equal(await panel.isVisible(), false);
+    assert.deepEqual(errors, []);
   } finally {
     if (browser) await browser.close();
     for (const ws of clients) ws.terminate();

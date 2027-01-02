@@ -30,9 +30,9 @@ pub use identity_snapshot::{
 };
 pub use leaf::verify_and_parse_leaf;
 pub use lightclient::{
-    advance_trusted_set, Advance, LightClientConfig, DEFAULT_BOOTSTRAP_QUORUM,
-    DEFAULT_BOOTSTRAP_SOURCES, DEFAULT_CHAIN_ID, DEFAULT_CMT_RPC_URL,
-    DEFAULT_TRUSTING_PERIOD_SECS,
+    advance_trusted_set, Advance, AdvanceError, LightClientConfig, TrustCause,
+    DEFAULT_BOOTSTRAP_QUORUM, DEFAULT_BOOTSTRAP_SOURCES, DEFAULT_CHAIN_ID, DEFAULT_CMT_RPC_URL,
+    DEFAULT_TRUSTING_PERIOD_SECS, PROBE_TIMEOUT,
 };
 pub use resolver::{XidResolver, DEFAULT_RPC_URL};
 pub use types::{DomainSnapshot, Identity};
@@ -461,7 +461,8 @@ static XID_SKEW_SECS: AtomicI64 = AtomicI64::new(120);
 /// Max pin age (seconds) before finality fails closed (weak subjectivity).
 /// Default 7 days — must be < the chain's unbonding period.
 static XID_WS_PERIOD_SECS: AtomicI64 = AtomicI64::new(7 * 24 * 3600);
-/// Required fraction of pinned voting power, in basis points (default 80%).
+/// Required fraction of pinned voting power, in basis points (default: more
+/// than two thirds, [`finality::DEFAULT_MIN_POWER_BPS`]).
 static XID_MIN_POWER_BPS: AtomicU32 = AtomicU32::new(finality::DEFAULT_MIN_POWER_BPS);
 
 /// Install (or clear) the pinned validator set the client verifies finality
@@ -848,6 +849,29 @@ pub mod lc_status {
         pub phase: String,
         /// The most recent failure; cleared by [`mark_success`].
         pub last_error: Option<String>,
+        /// What kind of failure the last attempt ended in
+        /// ([`crate::TrustCause::as_str`]), so a screen can say
+        /// what the wait is about without reading `last_error`. `None` after
+        /// a success. During the next attempt the previous cause is kept,
+        /// with two exceptions: a missing route is dropped once a route
+        /// exists, and a clock failure once a bootstrap has passed its clock
+        /// checks.
+        pub cause: Option<String>,
+        /// This machine's clock minus the chain's, in seconds, as the last
+        /// measurement found it: a block time that the validators signed,
+        /// for a height that enough independent sources report as (nearly)
+        /// their newest. It includes the age of that block and the time the
+        /// fetch took (well under a minute), so only a large value means a
+        /// wrong clock. `None` until one is measured, and when the sources
+        /// did not confirm the height as current. Never an input to any
+        /// check.
+        pub clock_offset_secs: Option<i64>,
+        /// Whether `clock_offset_secs` only bounds a slow clock from below.
+        /// True when it was taken against the date of the stored pin and not
+        /// against a current block: the clock is behind by that much plus
+        /// the time since the pin last advanced, which this node cannot
+        /// know.
+        pub clock_offset_floor: bool,
         /// Bootstrap sources that answered the last `/status` probe, once one
         /// has run.
         pub sources_reachable: Option<u32>,
@@ -863,6 +887,9 @@ pub mod lc_status {
             RwLock::new(LightClientStatus {
                 phase: "idle".to_string(),
                 last_error: None,
+                cause: None,
+                clock_offset_secs: None,
+                clock_offset_floor: false,
                 sources_reachable: None,
                 sources_total: None,
                 last_attempt_unix: 0,
@@ -904,11 +931,53 @@ pub mod lc_status {
         update(|status| status.last_error = error);
     }
 
+    pub fn set_cause(cause: Option<&str>) {
+        update(|status| status.cause = cause.map(str::to_string));
+    }
+
+    /// Drop the cause of the last failure if it is `cause`: what it described
+    /// has just been seen to be over.
+    pub fn clear_cause_if(cause: &str) {
+        update(|status| {
+            if status.cause.as_deref() == Some(cause) {
+                status.cause = None;
+            }
+        });
+    }
+
+    /// Record a measurement against a current block, or that there is none.
+    pub fn set_clock_offset_secs(offset: Option<i64>) {
+        update(|status| {
+            status.clock_offset_secs = offset;
+            status.clock_offset_floor = false;
+        });
+    }
+
+    /// Record an offset that only bounds a slow clock from below (see
+    /// [`LightClientStatus::clock_offset_floor`]).
+    pub fn set_clock_offset_floor_secs(offset: i64) {
+        update(|status| {
+            status.clock_offset_secs = Some(offset);
+            status.clock_offset_floor = true;
+        });
+    }
+
+    /// The last probe is no longer a description of the network (the route
+    /// changed, or no probe could be sent at all).
+    pub fn clear_sources() {
+        update(|status| {
+            status.sources_reachable = None;
+            status.sources_total = None;
+        });
+    }
+
     pub fn set_next_retry_unix(at: i64) {
         update(|status| status.next_retry_unix = at);
     }
 
-    /// Stamp the start of an attempt.
+    /// Stamp the start of an attempt. The cause of the previous failure is
+    /// kept until this one ends, so a reader between two attempts still sees
+    /// why the last one failed.
     pub fn mark_attempt() {
         let now = crate::now_unix();
         update(|status| status.last_attempt_unix = now);
@@ -922,7 +991,37 @@ pub mod lc_status {
         update(|status| {
             status.last_success_unix = now;
             status.last_error = None;
+            status.cause = None;
         });
+    }
+
+    /// A measured clock offset this far ahead explains name proofs that are
+    /// refused for their age: it is the resolver's own allowance
+    /// (`XID_SKEW_SECS`). The offset includes the age of the measured block,
+    /// and so does the resolver's check, so nothing below it is blamed.
+    const CLOCK_FAST_SECS: i64 = 120;
+
+    /// Whether this machine's clock is what stands between the user and a
+    /// name: `Some("slow")`, `Some("fast")` or `None`.
+    ///
+    /// It is said only on evidence: the last attempt failed a clock check
+    /// (`cause` is `clock`), or `proofs_rejected` (a pin is in force and
+    /// name proofs are being refused) while the measured offset is as far
+    /// ahead as the resolver allows. An offset alone says nothing: with a
+    /// working lookup nobody needs to be told about their clock.
+    ///
+    /// A slow clock is named only on the typed cause. The light client
+    /// refuses a signed time ahead of the clock before the resolver would,
+    /// so every offset it accepted is one the resolver accepts too. A fast
+    /// clock needs the large offset under either kind of evidence: a clock
+    /// failure with a small one is a failure the clock has since got past.
+    pub fn clock_verdict(status: &LightClientStatus, proofs_rejected: bool) -> Option<&'static str> {
+        let offset = status.clock_offset_secs?;
+        let failed_on_clock = status.cause.as_deref() == Some("clock");
+        if failed_on_clock && offset < 0 {
+            return Some("slow");
+        }
+        ((failed_on_clock || proofs_rejected) && offset >= CLOCK_FAST_SECS).then_some("fast")
     }
 
     /// The status as JSON with exactly the struct's fields (snake_case), for
@@ -932,23 +1031,33 @@ pub mod lc_status {
     }
 }
 
-/// The signal the light-client loop sleeps on between attempts, so a
-/// "network is back" report (the shells' connectivity callback, the wrapper's
-/// Retry button) ends its backoff at once instead of after up to an hour.
+/// The signal everything parked on trust sleeps on (a name lookup, the
+/// homepage verifier), so a "network is back" report or a newly anchored pin
+/// ends the wait at once. Only `notify_waiters` is sent here: each of those
+/// waiters also re-checks on a short timer, so one that is not waiting at
+/// that instant loses nothing.
 pub fn light_client_wake() -> &'static tokio::sync::Notify {
     static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
     &WAKE
 }
 
-/// Wake the light-client loop. Both calls are needed: `notify_waiters`
-/// reaches a loop that is sleeping on `notified()` right now, and
-/// `notify_one` leaves a permit for one that is mid-attempt and will only
-/// start waiting later, so the wake is never lost. The cost is at most one
-/// extra retry when both land on the same waiter.
+/// The signal the light-client loop itself sleeps on between attempts, so a
+/// "network is back" report (the shells' connectivity callback, the wrapper's
+/// Retry button, the chain route opening) ends its backoff at once instead of
+/// after up to an hour. It is the loop's own: a permit left here while the
+/// loop is in the middle of an attempt cannot be taken by a waiting page, as
+/// it could when both shared [`light_client_wake`].
+pub fn light_client_kick() -> &'static tokio::sync::Notify {
+    static KICK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &KICK
+}
+
+/// Wake the light-client loop and everything parked on trust. The loop gets a
+/// permit (`notify_one`), so a wake sent while it is mid-attempt is seen when
+/// it next sleeps; the cost is at most one extra retry.
 pub fn wake_light_client() {
-    let wake = light_client_wake();
-    wake.notify_waiters();
-    wake.notify_one();
+    light_client_kick().notify_one();
+    light_client_wake().notify_waiters();
 }
 
 #[cfg(test)]
@@ -974,6 +1083,9 @@ mod lc_status_tests {
         let mut expected = [
             "phase",
             "last_error",
+            "cause",
+            "clock_offset_secs",
+            "clock_offset_floor",
             "sources_reachable",
             "sources_total",
             "last_attempt_unix",
@@ -987,6 +1099,18 @@ mod lc_status_tests {
         assert_eq!(snapshot["sources_reachable"], 2);
         assert_eq!(snapshot["sources_total"], 4);
         assert_eq!(snapshot["next_retry_unix"], 99);
+        lc_status::set_cause(Some("clock"));
+        lc_status::set_clock_offset_secs(Some(-180));
+        assert_eq!(lc_status::snapshot()["cause"], "clock");
+        assert_eq!(lc_status::snapshot()["clock_offset_secs"], -180);
+        assert_eq!(lc_status::snapshot()["clock_offset_floor"], false);
+        // An offset against the stored pin is a lower bound, until the next
+        // measurement against a current block.
+        lc_status::set_clock_offset_floor_secs(-3000);
+        assert_eq!(lc_status::snapshot()["clock_offset_secs"], -3000);
+        assert_eq!(lc_status::snapshot()["clock_offset_floor"], true);
+        lc_status::set_clock_offset_secs(Some(-180));
+        assert_eq!(lc_status::snapshot()["clock_offset_floor"], false);
         assert!(snapshot["last_attempt_unix"].as_i64().unwrap() > 0);
         assert_eq!(snapshot["last_success_unix"], 0);
 
@@ -995,28 +1119,104 @@ mod lc_status_tests {
         let status = lc_status::get();
         assert_eq!(status.phase, "anchored");
         assert!(status.last_error.is_none(), "a success disproves the last error");
+        assert!(status.cause.is_none(), "and its cause");
+        assert_eq!(status.clock_offset_secs, Some(-180), "a measurement outlives the attempt");
         assert!(status.last_success_unix >= status.last_attempt_unix);
         assert_eq!(status.next_retry_unix, 99, "success leaves the retry schedule alone");
 
+        lc_status::set_cause(Some("route"));
+        lc_status::clear_cause_if("clock");
+        assert_eq!(lc_status::get().cause.as_deref(), Some("route"), "another cause stays");
+        lc_status::clear_cause_if("route");
+        assert!(lc_status::get().cause.is_none());
+
+        lc_status::set_sources(1, 4);
+        lc_status::clear_sources();
+        let status = lc_status::get();
+        assert!(status.sources_reachable.is_none() && status.sources_total.is_none());
+        lc_status::set_clock_offset_secs(None);
         lc_status::set_phase("idle");
     }
 
+    /// The loop's wake is one process-wide permit. The two tests that send
+    /// and take it would otherwise use up each other's.
+    static KICK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
-    async fn wake_reaches_a_waiter_whether_or_not_it_is_waiting_yet() {
+    async fn wake_reaches_the_loop_whether_or_not_it_is_waiting_yet() {
+        let _kick = KICK_TEST_LOCK.lock().await;
         // Not waiting yet: the permit from notify_one is picked up later.
         wake_light_client();
-        tokio::time::timeout(std::time::Duration::from_secs(2), light_client_wake().notified())
+        tokio::time::timeout(std::time::Duration::from_secs(2), light_client_kick().notified())
             .await
             .expect("a wake sent before the wait must still be seen");
 
-        // Already waiting (or about to): either notify_waiters or the permit
-        // reaches it, so the outcome does not depend on the interleaving.
-        let waiter = tokio::spawn(async { light_client_wake().notified().await });
+        // Already waiting: the permit reaches it.
+        let waiter = tokio::spawn(async { light_client_kick().notified().await });
+        tokio::task::yield_now().await;
         wake_light_client();
         tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
             .await
             .expect("a waiting loop must be woken")
             .unwrap();
+    }
+
+    #[test]
+    fn the_clock_is_blamed_only_on_evidence() {
+        let reading = |cause: Option<&str>, offset: Option<i64>| lc_status::LightClientStatus {
+            phase: "failed".to_string(),
+            last_error: None,
+            cause: cause.map(str::to_string),
+            clock_offset_secs: offset,
+            clock_offset_floor: false,
+            sources_reachable: None,
+            sources_total: None,
+            last_attempt_unix: 0,
+            last_success_unix: 0,
+            next_retry_unix: 0,
+        };
+        let verdict = lc_status::clock_verdict;
+        // A failed clock check names the direction.
+        assert_eq!(verdict(&reading(Some("clock"), Some(-180)), false), Some("slow"));
+        assert_eq!(verdict(&reading(Some("clock"), Some(7200)), false), Some("fast"));
+        // A clock failure next to a small, newer measurement is over.
+        assert_eq!(verdict(&reading(Some("clock"), Some(10)), false), None);
+        assert_eq!(verdict(&reading(Some("clock"), Some(10)), true), None);
+        // No measurement, no verdict, whatever failed.
+        assert_eq!(verdict(&reading(Some("clock"), None), true), None);
+        // Anchored with rejected proofs: only an offset past the bounds.
+        assert_eq!(verdict(&reading(None, Some(300)), true), Some("fast"));
+        assert_eq!(verdict(&reading(None, Some(120)), true), Some("fast"));
+        assert_eq!(verdict(&reading(None, Some(119)), true), None);
+        // A slow clock fails the light client's own check first, so behind
+        // an anchored pin an offset the light client accepted is not blamed.
+        assert_eq!(verdict(&reading(None, Some(-60)), true), None);
+        assert_eq!(verdict(&reading(None, Some(-90)), true), None);
+        // A wrong clock with a working lookup is nobody's business.
+        assert_eq!(verdict(&reading(None, Some(300)), false), None);
+        // Another failure is not the clock's, whatever the offset.
+        assert_eq!(verdict(&reading(Some("sources"), Some(300)), false), None);
+    }
+
+    /// A page parked on trust must not be able to take the wake meant for
+    /// the loop: the loop's permit survives any number of parked waiters.
+    #[tokio::test]
+    async fn a_parked_waiter_cannot_take_the_loops_wake() {
+        let _kick = KICK_TEST_LOCK.lock().await;
+        let parked = tokio::spawn(async { light_client_wake().notified().await });
+        tokio::task::yield_now().await;
+        wake_light_client();
+        tokio::time::timeout(std::time::Duration::from_secs(2), parked)
+            .await
+            .expect("a parked waiter is woken too")
+            .unwrap();
+        // The waiter parks again, as a lookup does after each check.
+        let again = tokio::spawn(async { light_client_wake().notified().await });
+        tokio::task::yield_now().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), light_client_kick().notified())
+            .await
+            .expect("the loop's own permit is still there");
+        again.abort();
     }
 }
 

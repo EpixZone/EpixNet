@@ -10,6 +10,25 @@ long-press the Epix icon, then choose **Extensions**. Enter the package's xite
 URL, review its publisher, extension identity and permissions, then approve the native install
 prompt. Closing or cancelling the review does not approve an installation.
 
+## Mozilla Add-ons on Android
+
+In **Extensions**, choose **Browse Mozilla Add-ons**, or visit
+[addons.mozilla.org](https://addons.mozilla.org/android/) in an EpixNet tab.
+On a compatible extension's page, tap **Add to Firefox**. Review the source,
+extension ID, version and permissions, then choose **Allow** or **Cancel**.
+You can open, disable or remove the extension from **Extensions**.
+
+Only a tap on a package link on Mozilla's site starts this flow. EpixNet uses
+the browser's current network route and checks the Mozilla signature. The
+same restrictions on extension permissions apply. Themes and extensions
+without an explicit ID are unsupported. Other sites' downloads still use
+the Android file picker.
+
+Mozilla installations have separate approval records. They cannot replace
+an installed extension or use **Update from xite**. To install another
+version from Mozilla, remove the current version first. Removal can erase
+the extension's settings.
+
 ## Publishing and updating
 
 Publish the unchanged Mozilla-signed XPI under the xite's signed `files` or
@@ -47,6 +66,14 @@ user approves. The manager rejects reserved Epix extension IDs and packages
 requesting native messaging, extension management, experimental APIs or
 GeckoView's privileged addon APIs. It does not attach the wallet's native
 message handlers to third-party extensions.
+
+The managed browser owns routing for extensions and pages. New installs
+and updates cannot request `proxy`, `dns`, `privacy` or `browserSettings`,
+even as optional permissions. Desktop Firefox disables incompatible
+extensions and revokes blocked optional grants. Android disables conflicting
+extensions before opening tabs. The browser retains their data. During
+an Android upgrade Gecko can start a legacy background extension before
+the app receives the installed extension list.
 
 Host permissions still have the browser's normal scope. In particular,
 permission for the local node's loopback origin can cover several xites served
@@ -142,7 +169,9 @@ cargo test --locked -p epix-ui --lib addon
 cargo test --locked -p epix-runtime addon
 cargo test --locked -p epix-browser addon
 node --test packaging/firefox-addons/tests/*.test.mjs
+node --test crates/epix-browser/tests/pac-routing.test.cjs
 python3 shells/android/tests/run-addon-policy-regressions.py
+python3 shells/android/tests/run-proxy-routing-regressions.py
 ```
 
 Native acceptance must also use the actual packaged Firefox and full Android
@@ -152,3 +181,12 @@ packages; manual updates with unchanged and expanded permissions; cancellation
 and expiry; interrupted install/removal; restart; and existing wallet profile
 preservation. Test the release configuration as well as debug diagnostics.
 Source-level tests and generated bindings do not replace these engine checks.
+
+For desktop routing checks, use a disposable profile and a local SOCKS5 test
+listener. Resolve the test hosts to a second loopback listener in the test
+profile so it records any direct attempts. Exercise a script, a request
+from that script to a simulated wallet API, a WebSocket and a background
+extension fetch. The SOCKS listener should receive the hostnames. Refuse
+one request and confirm that the direct listener sees nothing. A direct
+request should reach that listener only after an explicit opt-out. Reenable
+Tor and check a new request without restarting Firefox.

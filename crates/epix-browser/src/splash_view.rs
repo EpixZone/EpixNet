@@ -24,7 +24,7 @@ pub struct SplashView {
 }
 
 impl SplashView {
-    pub fn new(target: &EventLoopWindowTarget<()>) -> Result<Self, String> {
+    pub fn new<T>(target: &EventLoopWindowTarget<T>) -> Result<Self, String> {
         let window = WindowBuilder::new()
             .with_title("Starting EpixNet")
             .with_inner_size(LogicalSize::new(460.0, 320.0))

@@ -772,6 +772,11 @@ fn verify_content_rules(
         }
     }
     verify_file_metadata(content)?;
+    if content.get("file_tree").is_some() {
+        let root = ctx.loaded_content("content.json")
+            .ok_or_else(|| VerifyError("Missing file tree owner".into()))?;
+        crate::file_tree::verify_header(&root, inner_path, content).map_err(VerifyError)?;
+    }
     // A merge file (`files_merged`, verified per-record, no whole-file hash)
     // may NEVER also appear as a hashed file - that would re-arm the
     // last-writer-wins overwrite this class exists to prevent. Universal
@@ -874,17 +879,26 @@ fn verify_content_rules(
             ));
         }
     }
-    if let Some(pat) = rules.get("files_allowed").and_then(|v| v.as_str()) {
-        for path in content.get("files").and_then(|v| v.as_object()).into_iter().flat_map(|m| m.keys()) {
-            if !regex_full_match(pat, path) {
-                return err(format!("File not allowed: {path}"));
-            }
+    // A single include can govern thousands of files. Compile its pattern
+    // once per populated section while still checking every declared path.
+    for (node, rule, label) in [
+        ("files", "files_allowed", "File"),
+        ("files_optional", "files_allowed_optional", "Optional file"),
+    ] {
+        // This exact set is checked above as reserved index names. The
+        // parent's optional pattern still applies to every payload leaf.
+        if node == "files_optional" && content["file_tree"] == 1 {
+            continue;
         }
-    }
-    if let Some(pat) = rules.get("files_allowed_optional").and_then(|v| v.as_str()) {
-        for path in content.get("files_optional").and_then(|v| v.as_object()).into_iter().flat_map(|m| m.keys()) {
-            if !regex_full_match(pat, path) {
-                return err(format!("Optional file not allowed: {path}"));
+        let Some(pattern) = rules.get(rule).and_then(Value::as_str) else { continue };
+        let Some(files) = content.get(node).and_then(Value::as_object) else { continue };
+        if files.is_empty() {
+            continue;
+        }
+        let allowed = full_match_pattern(pattern);
+        for path in files.keys() {
+            if !allowed.as_ref().is_some_and(|re| re.is_match(path)) {
+                return err(format!("{label} not allowed: {path}"));
             }
         }
     }
@@ -946,32 +960,42 @@ pub(crate) fn verify_file_metadata(content: &Value) -> Result<(), VerifyError> {
         let Some(files) = value.as_object() else {
             return err(format!("Invalid {node}: expected an object"));
         };
-        for (path, value) in files {
-            let Some(metadata) = value.as_object() else {
-                return err(format!("Invalid {node} entry {path}: expected an object"));
-            };
-            // Every consumer uses the same exact decoder. Integral floats from
-            // legacy signers remain valid without bypassing availability or
-            // aggregate-size checks.
-            let size_ok = metadata
-                .get("size")
-                .and_then(exact_nonnegative_size)
-                .is_some();
-            if !size_ok {
-                return err(format!(
-                    "Invalid {node} entry {path}: size must be a nonnegative integer"
-                ));
-            }
-            if !metadata.get("sha512").is_some_and(is_lower_hash_hex) {
-                return err(format!(
-                    "Invalid {node} entry {path}: sha512 must be 64 lowercase hexadecimal characters"
-                ));
-            }
-            if metadata.get("b3").is_some_and(|value| !is_hash_hex(value)) {
-                return err(format!(
-                    "Invalid {node} entry {path}: b3 must be 64 hexadecimal characters"
-                ));
-            }
+        verify_hashed_entries(node, files)?;
+    }
+    Ok(())
+}
+
+/// Check flat declarations and authenticated leaves without re-encoding
+/// either representation or materializing a second copy of the directory.
+pub fn verify_hashed_entries<'a>(
+    node: &str,
+    files: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Result<(), VerifyError> {
+    for (path, value) in files {
+        let Some(metadata) = value.as_object() else {
+            return err(format!("Invalid {node} entry {path}: expected an object"));
+        };
+        // Every consumer uses the same exact decoder. Integral floats from
+        // legacy signers remain valid without bypassing availability or
+        // aggregate-size checks.
+        let size_ok = metadata
+            .get("size")
+            .and_then(exact_nonnegative_size)
+            .is_some();
+        if !size_ok {
+            return err(format!(
+                "Invalid {node} entry {path}: size must be a nonnegative integer"
+            ));
+        }
+        if !metadata.get("sha512").is_some_and(is_lower_hash_hex) {
+            return err(format!(
+                "Invalid {node} entry {path}: sha512 must be 64 lowercase hexadecimal characters"
+            ));
+        }
+        if metadata.get("b3").is_some_and(|value| !is_hash_hex(value)) {
+            return err(format!(
+                "Invalid {node} entry {path}: b3 must be 64 hexadecimal characters"
+            ));
         }
     }
     Ok(())
@@ -1489,8 +1513,13 @@ pub fn is_merge_manifest_alias(path: &str) -> bool {
 /// Anchored full-string regex match (`^pat$`), as EpixNet's `SafeRe.match` with
 /// the `^…$` wrapping used at the call sites.
 pub fn regex_full_match(pattern: &str, text: &str) -> bool {
-    let anchored = format!("^(?:{pattern})$");
-    regex::Regex::new(&anchored).map(|re| re.is_match(text)).unwrap_or(false)
+    full_match_pattern(pattern).is_some_and(|re| re.is_match(text))
+}
+
+/// Compile an include rule once for a whole directory, with the same
+/// anchoring as a single `regex_full_match` lookup.
+pub fn full_match_pattern(pattern: &str) -> Option<regex::Regex> {
+    regex::Regex::new(&format!("^(?:{pattern})$")).ok()
 }
 
 /// Regex match anchored at the start only - Python `re.match` semantics, which
@@ -1525,6 +1554,36 @@ mod tests {
         fn loaded_content(&self, inner_path: &str) -> Option<Value> {
             self.files.get(inner_path).cloned()
         }
+    }
+
+    #[test]
+    fn include_patterns_check_every_file_and_reject_malformed_rules() {
+        let path = "folder/content.json";
+        let root = json!({"includes": {(path): {
+            "files_allowed": "index[.]txt", "files_allowed_optional": "[^/]+[.]pdf"
+        }}});
+        let mut ctx = DiskCtx { files: [("content.json".to_owned(), root)].into() };
+        let entry = json!({"sha512": "0".repeat(64), "size": 1});
+        let mut child = json!({
+            "files": {"index.txt": entry},
+            "files_optional": {"a.pdf": entry, "b.pdf": entry}
+        });
+        verify_content_rules(path, &child, 1, &ctx).unwrap();
+        for (node, name, message) in [
+            ("files", "other-index.txt", "File not allowed"),
+            ("files_optional", "z.pdf.js", "Optional file not allowed"),
+            ("files_optional", "z/a.pdf", "Optional file not allowed"),
+        ] {
+            child[node][name] = entry.clone();
+            let error = verify_content_rules(path, &child, 1, &ctx).unwrap_err();
+            assert_eq!(error.0, format!("{message}: {name}"));
+            child[node].as_object_mut().unwrap().remove(name);
+        }
+        let root = ctx.files.get_mut("content.json").unwrap();
+        root["includes"][path]["files_allowed_optional"] = json!("(");
+        assert!(verify_content_rules(path, &child, 1, &ctx).is_err());
+        child["files_optional"] = json!({});
+        verify_content_rules(path, &child, 1, &ctx).unwrap();
     }
 
     #[test]

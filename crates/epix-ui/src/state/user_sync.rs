@@ -3,7 +3,7 @@
 
 use super::{
     canonical_address, read_regular_xite_file_bounded, xid_directory::directory_address, AppState,
-    PeerAddr, XiteStorage,
+    PeerAddr, XiteStorage, PUBLIC_IMAGE_STORE,
 };
 use epix_content::{
     user_sync::{manifest_user, opted_in, valid_user, LOOKUP_LIMIT, MANIFEST_BYTES, RULES, USERS},
@@ -107,6 +107,10 @@ impl AppState {
                 .map(|id| id.xid())
                 .collect();
         }
+        // Selecting an xID does not subscribe the reader to its picture.
+        if self.user_sync_target(address).await.as_deref() == Some(PUBLIC_IMAGE_STORE) {
+            return Vec::new();
+        }
         let Some(id) = self.identity_for(address).await else {
             return Vec::new();
         };
@@ -141,12 +145,117 @@ impl AppState {
                 .iter()
                 .any(|id| id.xid() == name);
         }
+        // Serving a requested picture never opts in to pushes, including
+        // from another device using the node's default identity.
+        if self.user_sync_target(address).await.as_deref() == Some(PUBLIC_IMAGE_STORE) {
+            return false;
+        }
         let Some((user, _)) = path[USERS.len()..].split_once('/') else {
             return false;
         };
         self.identity_for(address)
             .await
             .is_some_and(|id| id.xid() == user || id.auth_address == user)
+    }
+
+    pub(crate) async fn public_file_root(&self, address: &str) -> Option<Value> {
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        self.user_sync_generation(address).await.ok()?;
+        self.verified_manifest_content_locked(address, ROOT)
+    }
+
+    /// Match an active registration by its signed address or local name.
+    /// A copied tree under another raw address is not the public store.
+    async fn image_seed(&self, address: &str) -> Option<(XiteStorage, bool)> {
+        if self.user_sync_target(address).await.as_deref() != Some(PUBLIC_IMAGE_STORE) {
+            return None;
+        }
+        let (key, generation) = self.live_registration(PUBLIC_IMAGE_STORE).await?;
+        if address != PUBLIC_IMAGE_STORE && address != key {
+            return None;
+        }
+        let xites = self.xites.read().await;
+        let entry = xites.get(&key)?;
+        let root = entry.content.as_ref()?;
+        if !entry.settings.serving
+            || entry.membership_generation != generation
+            || root["address"] != PUBLIC_IMAGE_STORE
+            || !opted_in(root)
+            || root["public_file"]["filename"] != "avatar.png"
+            || self
+                .verified_manifest_content_locked(PUBLIC_IMAGE_STORE, ROOT)
+                .as_ref()
+                != Some(root)
+        {
+            return None;
+        }
+        Some((entry.storage.clone(), entry.settings.own))
+    }
+
+    fn holds_image(&self, storage: &XiteStorage, path: &str) -> bool {
+        let Some(name) = xid::manifest_name(path) else {
+            return false;
+        };
+        let Some(doc) = self.verified_manifest_content_locked(PUBLIC_IMAGE_STORE, path) else {
+            return false;
+        };
+        let Some(size) = doc["files"]["avatar.png"]["size"].as_u64() else {
+            return false;
+        };
+        let file = format!("{USERS}{name}/avatar.png");
+        (1..=256 * 1024).contains(&size)
+            && storage.regular_file_size(&file).ok().flatten() == Some(size)
+    }
+
+    /// GetSigned may serve a held picture's exact manifest. The normal
+    /// signature check still runs and EDX serves the PNG by its object ID.
+    pub async fn serves_user_manifest(&self, address: &str, path: &str) -> bool {
+        if self.accepts_user_manifest(address, path).await {
+            return true;
+        }
+        if xid::manifest_name(path).is_none() {
+            return false;
+        }
+        self.image_seed(address)
+            .await
+            .is_some_and(|(storage, _)| self.holds_image(&storage, path))
+    }
+
+    /// Readers keep private directories out of discovery. The owner can
+    /// bootstrap an empty picture store. A reader needs a held image.
+    pub async fn advertise_user_store(&self, address: &str) -> bool {
+        let selective = self.selective_user_sync(address).await;
+        if !selective && address != PUBLIC_IMAGE_STORE {
+            return true;
+        }
+        let Some((storage, owner)) = self.image_seed(address).await else {
+            return false;
+        };
+        if owner || !selective {
+            return true;
+        }
+        // Normally one lookup and one stat. Skip missing files without
+        // holding the shared authority index across filesystem operations.
+        let mut after = USERS.to_owned();
+        loop {
+            let next = {
+                let index = self
+                    .verified_manifest_chains
+                    .read()
+                    .expect("verified_manifest_chains");
+                index.get(PUBLIC_IMAGE_STORE).and_then(|paths| {
+                    paths
+                        .range::<str, _>((Excluded(after.as_str()), Excluded("data/users0")))
+                        .find(|(path, _)| xid::manifest_name(path).is_some())
+                        .map(|(path, _)| path.clone())
+                })
+            };
+            let Some(path) = next else { return false };
+            if self.holds_image(&storage, &path) {
+                return true;
+            }
+            after = path;
+        }
     }
 
     async fn user_sync_generation(&self, address: &str) -> Result<u64, String> {

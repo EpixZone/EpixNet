@@ -351,6 +351,36 @@ a {
 }
 
 
+/* The signal follows the draggable home icon. Leave the unread count and
+   the original circular tap target alone. */
+.fixbutton-signal {
+	position: absolute;
+	right: -7px;
+	bottom: -6px;
+	z-index: 1000;
+	pointer-events: none;
+	width: 24px;
+	height: 17px;
+	box-sizing: border-box;
+	border-radius: 99px;
+	box-shadow: 0 0 0 1.5px var(--epix-surface), 0 1px 4px #0003;
+	color: #fff;
+	background: #68707d;
+}
+.fixbutton-signal:not([hidden]) { display: grid; place-items: center; }
+.fixbutton-signal[data-state="connecting"] { background: #975a08; }
+.fixbutton-signal[data-state="connecting"] rect:nth-child(n+3),
+.fixbutton-signal[data-state="offline"] rect { opacity: .34; }
+.fixbutton-signal[data-state="offline"]::after {
+	content: "";
+	position: absolute;
+	width: 16px;
+	height: 2px;
+	border-radius: 2px;
+	background: currentColor;
+	transform: rotate(-32deg);
+}
+
 /* Progress bar: slim flat accent line */
 
 .progressbar {
@@ -528,12 +558,24 @@ a {
     .notifications:has(.evx-session-consent, .evx-console-source-prompt) .notification { margin-left: auto; }
     .notification:has(.evx-session-consent, .evx-console-source-prompt) { width: 580px !important; }
 }
-.notification .message:has(.evx-session-consent, .evx-console-source-prompt) {
+.notification .message:has(.evx-session-consent, .evx-console-source-prompt, .creator-review) {
     max-height: max(140px, calc(100dvh - 152px));
     overflow-y: auto;
     overscroll-behavior: contain;
     padding-right: 4px;
 }
+
+.creator-review { overflow-wrap: anywhere; }
+.creator-review > b { font-size: 16px; }
+.creator-review p { margin: 6px 0 10px; }
+.creator-review div { margin-top: 6px; color: var(--epix-text-mid); font-size: 13px; }
+.creator-review bdi {
+	display: block;
+	color: var(--epix-text);
+	font: 12px/1.5 var(--epix-font-mono);
+	user-select: text;
+}
+.creator-review details { margin-top: 10px; border-top: 1px solid var(--epix-border); }
 
 /* Interactive terminal approval lives in the wrapper, above the Xite. */
 .evx-approval {
@@ -601,12 +643,14 @@ a {
 .evx-advanced > span:nth-child(5) { grid-column: span 2; }
 .evx-advanced:has(span:nth-child(4):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .evx-review p { margin: 4px 0 8px; }
+.creator-review summary,
 .evx-review summary {
 	padding: 10px 0;
 	color: var(--epix-link);
 	font-weight: 600;
 	cursor: pointer;
 }
+.creator-review summary:focus-visible,
 .evx-review summary:focus-visible { outline: 2px solid var(--epix-focus); outline-offset: -2px; }
 .evx-permissions { border-block: 1px solid var(--epix-border); padding: 12px 0 5px; }
 .evx-permissions > b { display: block; font-size: 14px; }
@@ -1119,6 +1163,13 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 .infopanel.unfolded .message .line {
 	overflow: visible;
 	white-space: normal;
+}
+
+.infopanel.unfolded .message .line-2 {
+	overflow-y: auto;
+	max-height: 32vh;
+	overflow-wrap: anywhere;
+	white-space: pre-line;
 }
 
 .body-sidebar .infopanel {
@@ -1769,4 +1820,130 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 	.transfer-fill,
 	.loadingscreen.done,
 	.loadingscreen.ready .console { transition: none; }
+}
+
+/* First network check on a saved Xite. Keep controls and dialogs above it. */
+#sync-status {
+	position: fixed;
+	z-index: 90;
+	right: 96px;
+	top: 12px;
+	box-sizing: border-box;
+	width: min(320px, calc(100% - 24px));
+	padding: 12px 46px 12px 16px;
+	background: var(--epix-surface);
+	border: 1px solid var(--epix-border);
+	border-radius: var(--epix-radius-lg);
+	box-shadow: var(--epix-shadow);
+	font: 13px/1.35 var(--epix-font-sans);
+	color: var(--epix-text);
+}
+
+.sync-heading, .sync-track, .loading-tor label {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.sync-heading strong { font-weight: 600; font-size: 14px; }
+.sync-detail, .sync-count { color: var(--epix-text-mid); font-size: 12px; }
+.sync-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sync-track { gap: 4px; margin: 8px 0; }
+.sync-track i {
+	flex: 1;
+	height: 4px;
+	border-radius: 4px;
+	background: var(--epix-border);
+	overflow: hidden;
+}
+.sync-track i.done { background: var(--epix-teal); }
+.sync-track i.active { background: var(--epix-accent); }
+#sync-status[data-step="complete"] .sync-count { font-weight: 700; }
+#sync-status[data-step="complete"] .sync-track i { background: #098554; }
+@media (prefers-reduced-motion: no-preference) {
+	#sync-status[data-step="complete"] {
+		transform-origin: right center;
+		animation: sync-collapse 180ms ease-in 820ms forwards;
+	}
+	.fixbutton-signal:not([hidden]) { animation: signal-appear 160ms ease-out; }
+	@keyframes sync-collapse {
+		to { opacity: 0; transform: translateX(12px) scale(.82); }
+	}
+	@keyframes signal-appear {
+		from { opacity: 0; transform: scale(.65); }
+	}
+}
+#sync-status[data-step="offline"] .active,
+#sync-status[data-step="retry"] .active { background: var(--epix-warning); }
+.notification.prerequisite-download {
+	display: block;
+	padding-right: 44px;
+	overflow-wrap: anywhere;
+}
+.prerequisite-download bdi {
+	display: block;
+	font-size: 16px;
+	font-weight: 600;
+}
+.prerequisite-download .sync-heading {
+	color: var(--epix-text-mid);
+	margin-bottom: 2px;
+	flex-wrap: wrap;
+}
+.prerequisite-download progress {
+	appearance: none;
+	width: 100%;
+	height: 6px;
+	margin: 7px 0;
+	border: 0;
+	border-radius: 3px;
+	overflow: hidden;
+	background: var(--epix-border);
+	accent-color: var(--epix-accent);
+}
+.prerequisite-download progress::-webkit-progress-bar { background: var(--epix-border); }
+.prerequisite-download progress::-webkit-progress-value { background: var(--epix-accent); border-radius: 3px; }
+.prerequisite-download progress::-moz-progress-bar { background: var(--epix-accent); border-radius: 3px; }
+.prerequisite-download .sync-detail { text-wrap: balance; }
+.prerequisite-download progress:not([hidden]) { display: block; }
+.prerequisite-download [hidden] { display: none; }
+.prerequisite-download .counts { font-variant-numeric: tabular-nums; }
+.prerequisite-download button,
+#sync-status button {
+	position: absolute;
+	top: 0;
+	right: 0;
+	width: 44px;
+	height: 44px;
+	font: 22px/1 var(--epix-font-sans);
+	color: var(--epix-text-mid);
+	background: transparent;
+	cursor: pointer;
+	border: 0;
+	border-radius: var(--epix-radius-md);
+}
+.prerequisite-download button:focus-visible, #sync-status button:focus-visible { outline: 2px solid var(--epix-focus); }
+.prerequisite-download button:hover, #sync-status button:hover { color: var(--epix-text); }
+.loading-tor { margin: 12px 0; font-size: 13px; }
+.loading-tor progress { width: 100%; height: 8px; accent-color: var(--epix-teal); }
+@media screen and (max-width: 760px) {
+	/* Keep the Xite’s own bottom navigation and download strip usable. */
+	#sync-status {
+		top: auto;
+		right: 0;
+		bottom: 0;
+		width: 100%;
+		border: 0;
+		border-top: 1px solid var(--epix-border);
+		border-radius: 0;
+		box-shadow: none;
+		padding: 10px 50px calc(10px + env(safe-area-inset-bottom, 0px)) 16px;
+	}
+	#sync-status:not([hidden]) ~ #inner-iframe {
+		height: calc(100% - var(--sync-height, 76px));
+	}
+}
+@media print {
+	#sync-status { display: none; }
 }

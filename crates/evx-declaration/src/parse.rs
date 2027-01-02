@@ -242,6 +242,13 @@ fn parse_program(
         &mut destinations,
     )?;
 
+    if capabilities.contains(&Capability::PurchasesFulfill)
+        && (allow_run_once || capabilities.len() != 1)
+    {
+        reasons.push(
+            "purchases.fulfill requires a scheduled program with no other capabilities".into(),
+        );
+    }
     let limits = parse_limits(path, program.get("limits"), &mut reasons)?;
 
     if reasons.is_empty() {

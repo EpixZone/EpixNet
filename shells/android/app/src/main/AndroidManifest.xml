@@ -62,6 +62,14 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="epix" />
             </intent-filter>
+
+            <!-- Keep HTTPS shares separate from the unrestricted epix:// scheme. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="*.content.epix" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

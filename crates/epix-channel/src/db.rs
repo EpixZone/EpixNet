@@ -3699,7 +3699,7 @@ pub(crate) mod fixtures {
     /// Every table, index and trigger of a file a v0.7.0 node leaves, as
     /// read from such a file. The cutover runs over these definitions on
     /// every node that is upgraded, not over today's.
-    const RELEASED_SCHEMA: &str = include_str!("fixtures/released_v0_7_0.sql");
+    const RELEASED_SCHEMA: &str = include_str!("fixtures/released_v0_7_0.sqlite-schema");
 
     /// A file as a released node leaves it: schema 8, one identity, a thread
     /// with two own messages, sessions to two peer devices and to a sibling

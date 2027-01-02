@@ -340,6 +340,9 @@ impl AppState {
             .lock()
             .unwrap()
             .retain(|key, _| !remove.contains(key));
+        for key in &target.cache_keys {
+            self.cancel_publish_retries(key);
+        }
         self.clone_retry_wakes
             .lock()
             .unwrap()
@@ -394,6 +397,9 @@ impl AppState {
                 xites.remove(key);
             }
         }
+        if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+            fetcher.set_xite_peer_limit(&target.canonical, 0);
+        }
         {
             let mut rules = self.pool_rules.write().await;
             for key in &target.keys {
@@ -404,6 +410,7 @@ impl AppState {
         self.private_channel_changes.send_replace(());
         self.optional_requests.changed.send_replace(());
         self.replace_verified_object_paths(&target.canonical, Vec::new());
+        self.forget_seeding(&target.canonical);
         self.replace_verified_manifest_chains(&target.canonical, HashMap::new());
         self.replace_verified_manifest_contents(&target.canonical, &[]);
         let mut warnings = Vec::new();

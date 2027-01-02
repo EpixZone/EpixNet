@@ -39,10 +39,22 @@ mod portcheck;
 #[cfg(all(test, feature = "inbound-seeding", target_os = "linux"))]
 mod upnp_lab;
 
+// Hello reads the process-wide advert when each connection is accepted.
+// Keep version-setting fixtures isolated until their assertions finish.
+#[cfg(test)]
+static TEST_ADVERT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Re-export of the Tor routing mode so callers configure it without a direct
 /// `epix-tor` dependency. Only present with the `tor` feature.
 #[cfg(feature = "tor")]
 pub use epix_tor::TorMode;
+
+/// The private route before Arti is ready. Use this for any work scheduled
+/// before runtime startup as well as for standalone runtime callers.
+#[cfg(feature = "tor")]
+pub fn pending_tor_transport() -> Arc<dyn epix_transport::Transport> {
+    Arc::new(epix_tor::MixedTransport::new(None, TorMode::Always))
+}
 
 /// How often the loops run.
 #[derive(Clone, Debug)]
@@ -220,23 +232,27 @@ impl NodeRuntime {
             self.shutdown.clone(),
             self.config.chart_interval,
         )));
-        self.state.configure_native_mesh(cfg!(feature = "mesh"), self.config.offline, {
+        #[cfg(feature = "tor")]
+        let tor_always = self.config.tor_mode == TorMode::Always;
+        #[cfg(not(feature = "tor"))]
+        let tor_always = false;
+        // A stored mesh preference must not open a TCP hub or listener in
+        // private mode, including through the live mobile radio controls.
+        self.state.configure_native_mesh(cfg!(feature = "mesh"), self.config.offline || tor_always, {
             #[cfg(feature = "mesh")] { self.config.mesh_enabled }
             #[cfg(not(feature = "mesh"))] { false }
         });
         if self.config.offline {
             return Ok(());
         }
-        // Tor-Always mode closes clearnet: every outbound dial must go through
-        // Tor. But the node installs a plain TCP transport at startup and
-        // tor_loop only swaps in the Tor-routed transport once Arti finishes
-        // bootstrapping (~10-40s). Each peer-dialing loop below waits for that
-        // (await_tor_routed) in Always mode, so none of them dials over clearnet
-        // during the bootstrap window and leaks the real IP. A no-op otherwise.
+        // Arm before any listener or outbound peer session can serve data.
+        self.state.hold_cached_files_until_sync().await;
+        // The loops wait for the routed transport. Reject early manual and
+        // on-demand dials too, even if an embedder supplied a TCP transport.
         #[cfg(feature = "tor")]
-        let tor_always = self.config.tor_mode == epix_tor::TorMode::Always;
-        #[cfg(not(feature = "tor"))]
-        let tor_always = false;
+        if tor_always {
+            self.state.set_transport(pending_tor_transport()).await;
+        }
         // Bind before starting port consumers so every advertisement, onion
         // service and router mapping uses the same port, including port 0.
         #[cfg(feature = "inbound-seeding")]
@@ -284,12 +300,26 @@ impl NodeRuntime {
             self.shutdown.clone(),
             self.config.announce_interval,
         )));
-        self.handles.push(spawn_after_startup_hold(&self.shutdown, resync_loop(
-            self.state.clone(),
-            tor_always,
-            self.shutdown.clone(),
-            self.config.resync_interval,
-        )));
+        let coordinator = self.state.register_update_coordinator();
+        let updates = resync_loop(
+            self.state.clone(), tor_always, self.shutdown.clone(), self.config.resync_interval,
+        );
+        self.handles.push(spawn_after_startup_hold(&self.shutdown, async move {
+            let _coordinator = coordinator;
+            updates.await;
+        }));
+        // Author retries belong to the node. No tab, wallet or signing key
+        // is needed to deliver an already signed revision after a restart.
+        let publisher = self.state.clone();
+        let shutdown = self.shutdown.clone();
+        self.handles.push(spawn_after_startup_hold(&self.shutdown, async move {
+            if await_peer_route(&publisher, tor_always, &shutdown).await {
+                tokio::select! {
+                    _ = shutdown.notified() => {}
+                    _ = publisher.publish_retry_loop() => {}
+                }
+            }
+        }));
         // Client half of store-and-forward propagation: poll peers for update
         // hints and resync the hinted xites right away, so a published post
         // appears in seconds instead of waiting for the full resync tick.
@@ -299,6 +329,14 @@ impl NodeRuntime {
             self.shutdown.clone(),
             self.config.propagation_interval,
         )));
+        self.handles.push(spawn_after_startup_hold(&self.shutdown, live_view_loop(
+            self.state.clone(),
+            tor_always,
+            self.shutdown.clone(),
+        )));
+        self.handles.push(spawn_after_startup_hold(
+            &self.shutdown, self.state.clone().monitor_live_peers(self.shutdown.clone()),
+        ));
         self.handles.push(spawn_after_startup_hold(&self.shutdown, connection_loop(
             self.state.clone(),
             tor_always,
@@ -318,11 +356,9 @@ impl NodeRuntime {
         // (works for rare xites and if the trackers go down). Also installs the
         // PeerFinder hook so on-demand clones can query the DHT.
         //
-        // In Tor-Always mode the DHT runs OVER Tor: it waits for the onion
-        // service, dials every contact through the Tor transport, and claims
-        // only its onion address - so it never leaves from (or claims) the real
-        // IP. Outside Always mode the DHT runs over clearnet as before. See
-        // dht_loop. (`tor_always` is computed above, shared with the peer loops.)
+        // The DHT can start on either private network. A phone
+        // without an inbound service can still find peers without advertising
+        // itself as a listener.
         self.handles.push(spawn_after_startup_hold(&self.shutdown, dht_loop(
             self.state.clone(),
             self.dht.clone(),
@@ -391,6 +427,12 @@ impl NodeRuntime {
         #[cfg(feature = "i2p")]
         if epix_i2p::I2pMode::parse(&self.config.i2p_mode) != epix_i2p::I2pMode::Disable {
             if let Some(dir) = self.data_dir.clone() {
+                // A concurrent clone can now distinguish a pending I2P router
+                // from a disabled one even if Tor fails immediately.
+                self.state.set_i2p_status(serde_json::json!({
+                    "mode": self.config.i2p_mode,
+                    "phase": epix_i2p::I2pPhase::Starting.label(),
+                })).await;
                 self.handles.push(spawn_after_startup_hold(&self.shutdown, i2p_loop(
                     self.state.clone(),
                     dir.join("i2p"),
@@ -419,12 +461,15 @@ impl NodeRuntime {
             )));
         }
         // In-process Tor: bootstrap Arti, set the peer transport (onion dials,
-        // or all traffic in Always mode), host an onion service that feeds the
+        // plus IP destinations in Private mode), host an onion service that feeds the
         // same inbound handler, and run the SOCKS listener for the browser
         // shells. All best-effort and off the startup path.
         #[cfg(feature = "tor")]
         if self.config.tor_mode != epix_tor::TorMode::Disable {
             if let Some(dir) = self.data_dir.clone() {
+                // The browser reads status before the startup hold is released.
+                // A pending Tor startup must never look like a direct-route opt-out.
+                self.state.set_tor_status(false, "Bootstrapping").await;
                 self.handles.push(spawn_after_startup_hold(&self.shutdown, tor_loop(
                     self.state.clone(),
                     dir,
@@ -461,7 +506,7 @@ impl NodeRuntime {
         // quiet - answering a stranger's discovery request would disclose which
         // xites we serve.
         #[cfg(feature = "local-discovery")]
-        if self.config.local_discovery {
+        if self.config.local_discovery && !tor_always {
             self.handles.push(spawn_after_startup_hold(&self.shutdown, local::local_discovery_loop(
                 self.state.clone(),
                 tcp_port.unwrap_or(0),
@@ -517,30 +562,40 @@ where
     })
 }
 
-/// Re-announce every xite to the trackers (recording per-tracker stats).
-/// Announces once immediately (so peers populate right after startup without
-/// blocking the server bind), then every `period`.
-/// In Tor-Always mode, park until the Tor-routed transport is live before a
-/// peer-dialing loop does any outbound dial. `tor_status().0` flips true only
-/// AFTER tor_loop swaps in the Tor transport (set_transport precedes
-/// set_tor_status), so it is an exact "Tor routing is live" signal - waiting on
-/// it keeps a loop off the plain clearnet transport installed at startup, which
-/// would otherwise leak the real IP during the ~10-40s Tor bootstrap window.
-/// A no-op in every other mode. Returns false if shutdown fired while waiting
-/// (the caller should stop). It never falls through to clearnet: if Tor never
-/// comes up the caller simply never dials - the correct consequence of Always
-/// mode closing clearnet.
-async fn await_tor_routed(state: &AppState, tor_always: bool, shutdown: &Notify) -> bool {
-    if !tor_always {
+/// Wait for the routed transport before probing peers in private mode.
+/// Charging failed attempts against saved peers during bootstrap would
+/// delay the first real check. Stop waiting if the runtime shuts down.
+async fn await_peer_route(state: &AppState, private: bool, shutdown: &Notify) -> bool {
+    if !private {
         return true;
     }
+    let stopped = shutdown.notified();
+    tokio::pin!(stopped);
     loop {
-        if state.tor_status().await.0 {
+        // Subscribe before sampling. A ready route wakes all the workers
+        // without making the first one consume the signal for the rest.
+        let changed = state.peer_routes_changed().notified();
+        let routes = state.private_peer_routes().await;
+        if routes.onion || routes.i2p {
             return true;
         }
         tokio::select! {
-            _ = shutdown.notified() => return false,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = &mut stopped => return false,
+            _ = changed => {}
+        }
+    }
+}
+
+#[cfg(feature = "bittorrent")]
+async fn announce_bittorrent_trackers(state: &AppState) {
+    let Some(trackers) = state.config_get("bt_trackers").await else { return };
+    let Some(urls) = trackers.as_array() else { return };
+    for url in urls.iter().filter_map(serde_json::Value::as_str) {
+        for address in state.xite_addresses().await {
+            let Ok(peers) = epix_discovery::announce_bittorrent(url, &address, 0).await else { continue };
+            if !peers.is_empty() {
+                state.add_peers(&address, peers).await;
+            }
         }
     }
 }
@@ -582,16 +637,8 @@ async fn announce_loop(
         // AnnounceBitTorrent: also announce to any configured HTTP(S) BT
         // trackers and fold their peers in.
         #[cfg(feature = "bittorrent")]
-        if let Some(bt) = state.config_get("bt_trackers").await.and_then(|v| v.as_array().cloned()) {
-            for url in bt.iter().filter_map(|v| v.as_str()) {
-                for address in state.xite_addresses().await {
-                    if let Ok(peers) = epix_discovery::announce_bittorrent(url, &address, 0).await {
-                        if !peers.is_empty() {
-                            state.add_peers(&address, peers).await;
-                        }
-                    }
-                }
-            }
+        if !tor_always {
+            announce_bittorrent_trackers(&state).await;
         }
         // Persist the freshly discovered peers so they survive a restart.
         state.persist_peers().await;
@@ -600,9 +647,8 @@ async fn announce_loop(
         // Drop tracker peers other nodes announced that have gone stale.
         state.tracker_expire().await;
     };
-    // In Always mode, don't announce (which dials trackers) until Tor routes
-    // our traffic - otherwise the immediate boot announce leaks our real IP.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Each tracker is also checked against its own route before the dial.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     announce().await;
@@ -646,7 +692,54 @@ impl epix_ui::PeerFinder for DhtPeerFinder {
 /// this raw claim really is present in responses, so this filter stays load
 /// bearing.
 fn dialable_dht_peer(p: &PeerAddr) -> bool {
-    !matches!(p, PeerAddr::Ip(s) if s.ip().is_unspecified())
+    if !p.is_wellformed() || p.is_private() {
+        return false;
+    }
+    if let PeerAddr::Ip(s) = p {
+        let ip = s.ip().to_canonical();
+        return s.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast() || v4.octets()[0] == 0)
+            && !PeerAddr::Ip(std::net::SocketAddr::new(ip, s.port())).is_private();
+    }
+    true
+}
+
+/// Probe at most eight distinct public peers. Take one per Xite before
+/// filling spare slots, and sample a different window on the next pass.
+async fn dht_probe_targets(state: &AppState, addresses: &[String], pass: usize) -> Vec<PeerAddr> {
+    const SLOTS: usize = 8;
+    let nets = state.dialable_networks().await;
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    let mut backups = Vec::new();
+    for address in addresses {
+        let mut peers = state.connectable_peers(address, 2 * SLOTS).await;
+        peers.retain(|peer| nets.can_dial(peer) && dialable_dht_peer(peer));
+        if peers.is_empty() {
+            continue;
+        }
+        // Alternate halves and advance within them, even when many Xites
+        // share the budget and only one candidate per registry gets a slot.
+        let offset = if peers.len() > SLOTS {
+            pass / 2 + (pass % 2) * SLOTS
+        } else {
+            pass
+        } % peers.len();
+        peers.rotate_left(offset);
+        let mut peers = peers.into_iter();
+        if let Some(peer) = peers.find(|peer| seen.insert(peer.clone())) {
+            targets.push(peer);
+            if targets.len() == SLOTS {
+                return targets;
+            }
+            backups.extend(peers);
+        }
+    }
+    let spare = SLOTS - targets.len();
+    targets.extend(backups.into_iter().filter(|p| seen.insert(p.clone())).take(spare));
+    targets
 }
 
 /// The addresses this node claims to host xites at when announcing to the
@@ -689,10 +782,7 @@ fn dht_self_claims(
     claims
 }
 
-/// Dial deadline for a DHT contact. In Tor-Always mode every dial rides Tor -
-/// even a clearnet peer - so it gets the overlay bound, since a cold Tor
-/// circuit build can exceed the 15s clearnet timeout and cut off a reachable
-/// peer mid-handshake. Otherwise the peer's own per-network bound applies.
+/// Allow time for an overlay handshake even for IP peers using a Tor exit.
 fn dht_dial_timeout(peer: &PeerAddr, tor_always: bool) -> Duration {
     if tor_always {
         Duration::from_secs(45)
@@ -713,9 +803,9 @@ async fn dht_announce_xite(
     address: String,
 ) -> usize {
     let key = epix_dht::xite_key(&address);
-    // Directory readers still discover replicas. Claiming the directory for
-    // every partial cache would crowd real replicas out of the peer set.
-    if !claims.is_empty() && !state.selective_user_sync(&address).await {
+    // Directory readers always discover peers. Only announce replicas
+    // and public caches that can answer exact requests.
+    if !claims.is_empty() && state.advertise_user_store(&address).await {
         dht.announce_all(key, claims.as_slice(), rpc.as_ref()).await;
     }
     let mut peers = dht.get_peers(key, rpc.as_ref()).await;
@@ -741,87 +831,52 @@ async fn dht_loop(
 ) {
     let port = fileserver_port.unwrap_or(0);
 
-    // Wait for the transport the DHT's EDX links ride, and resolve the address
-    // we claim as our own contact.
-    let me_addr = if tor_always {
-        // Tor-Always: the DHT must ride Tor, and we claim only our onion. Wait
-        // for the onion service - its address appears strictly AFTER tor_loop
-        // installs the MixedTransport (set_transport precedes set_onion_address),
-        // so its presence is both the readiness gate and the self-claim source.
-        // With no fileserver port there is no onion virtual port to claim, so
-        // there is nothing to announce.
-        if port == 0 {
-            state.log("INFO", "DHT: idle in Tor-Always mode (no fileserver port)").await;
-            return;
+    // Lookup needs an outbound route, even on a node with no inbound service.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
+        return;
+    }
+    while state.transport().await.is_none() {
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
-        let onion = loop {
-            if let Some(o) = state.onion_address().await {
-                break o;
-            }
-            tokio::select! {
-                _ = shutdown.notified() => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
-        };
-        if state.transport().await.is_none() {
-            return;
-        }
-        let Ok(me_addr) = PeerAddr::parse(&format!("{onion}.onion:{port}")) else { return };
-        state.log("INFO", "DHT: running over Tor (Always mode)").await;
-        me_addr
-    } else {
-        // Wait for the transport (set by the node just before the runtime
-        // starts). A NAT'd node doesn't know its public IP; it claims 0.0.0.0
-        // and the serving side substitutes the connection's source IP (see
-        // DhtService). Without a TCP listener, port 0 makes this contact
-        // non-dialable while overlay self-claims keep their virtual port.
-        loop {
-            if state.transport().await.is_some() {
-                break;
-            }
-            tokio::select! {
-                _ = shutdown.notified() => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
-        }
-        let tcp_port = if tcp_listening { port } else { 0 };
-        PeerAddr::parse(&format!("0.0.0.0:{tcp_port}")).expect("addr")
+    }
+    let sender = Arc::new(edx::EdxKadSender::with_tor_mode(&state, tor_always));
+    let install = async || {
+        let claims = dht_self_claims(
+            port,
+            !tor_always && tcp_listening,
+            state.onion_address().await,
+            state.i2p_address().await,
+            state.rns_address().await,
+        );
+        let rpc = Arc::new(epix_dht_net::WireRpcClient::with_addresses(
+            dht.id, claims.clone(), sender.clone(),
+        ));
+        state
+            .set_peer_finder(Arc::new(DhtPeerFinder { dht: dht.clone(), rpc: rpc.clone() }))
+            .await;
+        (rpc, Arc::new(claims))
     };
 
-    let me = epix_dht::Contact::new(dht.id, me_addr);
-    // Kad RPCs ride EDX links the state's fetcher opens.
-    let rpc = Arc::new(epix_dht_net::WireRpcClient::new(
-        me,
-        Arc::new(edx::EdxKadSender::new(state.clone())),
-    ));
-
-    // Expose DHT lookups to the on-demand clone path.
-    state
-        .set_peer_finder(Arc::new(DhtPeerFinder { dht: dht.clone(), rpc: rpc.clone() }))
-        .await;
-
-    let round = || async {
-        // 1. Probe a handful of known peers: send FindNode(self) so they learn
-        //    our contact and we learn real contacts from their tables. The
-        //    probed peer itself is NOT inserted (we don't know its node id; only
-        //    contacts carried in responses have authentic ids). Probes run
-        //    CONCURRENTLY: over Tor a dial takes tens of seconds and dead peers
-        //    hit the full 45s bound, so a serial probe phase (up to 8 x 45s)
-        //    would blow the 120s per-pass budget and starve the announce phase
-        //    below - the actual point of the pass.
-        let addresses = state.xite_addresses().await;
-        let mut targets = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        'gather: for address in &addresses {
-            for peer in state.connectable_peers(address, 3).await {
-                if seen.insert(peer.clone()) {
-                    targets.push(peer);
-                    if targets.len() >= 8 {
-                        break 'gather;
-                    }
-                }
+    let round = async |pass: usize| {
+        let (rpc, _) = install().await;
+        let mut addresses = Vec::new();
+        for address in state.xite_addresses().await {
+            if state.is_serving(&address).await {
+                addresses.push(address);
             }
         }
+        // The pass budget may expire on slow networks. Vary which Xites
+        // supply the first probes and which are looked up first.
+        if !addresses.is_empty() {
+            addresses.sort_unstable();
+            let offset = pass.wrapping_mul(8) % addresses.len();
+            addresses.rotate_left(offset);
+        }
+        // Probe concurrently. The stamped FindNode reply gives us the
+        // responder's ID as well as contacts it learned from other swarms.
+        let targets = dht_probe_targets(&state, &addresses, pass).await;
         let probed = targets.len();
         let mut probe_set = tokio::task::JoinSet::new();
         for peer in targets {
@@ -842,20 +897,21 @@ async fn dht_loop(
                 }
             });
         }
-        while probe_set.join_next().await.is_some() {}
-        // 2. Announce every served xite and fold in any peers the DHT knows.
-        // Self-claims are rebuilt every round: the onion service, I2P session,
-        // and mesh come up minutes after start, and this is where they become
-        // discoverable (Phase 4 - a Tor/I2P-only publisher is invisible to
-        // clearnet-NAT'd nodes otherwise). Clearnet requires a TCP listener
-        // and is excluded in Tor-Always mode (see dht_self_claims).
-        let claims = Arc::new(dht_self_claims(
-            port,
-            !tor_always && tcp_listening,
-            state.onion_address().await,
-            state.i2p_address().await,
-            state.rns_address().await,
-        ));
+        // A single successful probe is enough to start lookup. Leave the
+        // remaining probes running so one dead onion cannot hold up every
+        // Xite for a full dial timeout.
+        while dht.routing_len() == 0 && probe_set.join_next().await.is_some() {}
+        // A listener may have come up during the probes. Refresh both the
+        // advertised addresses and the contact used by on-demand queries.
+        let (rpc, claims) = install().await;
+        let downloaded = state.local_xite_versions().await;
+        let lookup_only = Arc::new(Vec::new());
+        let query = |address: String| {
+            // A registration waiting for its initial download needs hosts
+            // but cannot yet offer the Xite to others.
+            let offer = if downloaded.contains_key(&address) { &claims } else { &lookup_only };
+            dht_announce_xite(state.clone(), dht.clone(), rpc.clone(), offer.clone(), address)
+        };
         // Announce + look up each xite concurrently, bounded. A lookup is
         // several sequential round trips; over Tor each is far slower than
         // clearnet, so a serial pass across ~dozens of xites would not fit the
@@ -866,26 +922,15 @@ async fn dht_loop(
         let mut set = tokio::task::JoinSet::new();
         let mut pending = addresses.iter().cloned();
         for address in pending.by_ref().take(XITE_CONCURRENCY) {
-            set.spawn(dht_announce_xite(
-                state.clone(),
-                dht.clone(),
-                rpc.clone(),
-                claims.clone(),
-                address,
-            ));
+            set.spawn(query(address));
         }
         while let Some(res) = set.join_next().await {
             found_total += res.unwrap_or(0);
             if let Some(address) = pending.next() {
-                set.spawn(dht_announce_xite(
-                    state.clone(),
-                    dht.clone(),
-                    rpc.clone(),
-                    claims.clone(),
-                    address,
-                ));
+                set.spawn(query(address));
             }
         }
+        while probe_set.join_next().await.is_some() {}
         let routing = dht.routing_len();
         if probed > 0 || routing > 0 || found_total > 0 {
             state
@@ -900,20 +945,32 @@ async fn dht_loop(
         }
     };
 
-    // First round shortly after start (peers arrive from the first announce),
-    // then on the announce cadence.
-    tokio::select! {
-        _ = shutdown.notified() => return,
-        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+    // Use restored peers on the first available route. If no probe succeeded,
+    // retry once after the startup announce has had time to populate peers.
+    // Keep the usual delayed first pass outside Always mode.
+    let startup = period.min(Duration::from_secs(30));
+    let awaiting_onion = tor_always && port != 0 && state.onion_address().await.is_none();
+    if !tor_always {
+        install().await;
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(startup) => {}
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(120), round()).await;
-    let mut tick = interval(period);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    tick.tick().await;
+    let mut pass = 0usize;
     loop {
         tokio::select! {
-            _ = shutdown.notified() => break,
-            _ = tick.tick() => { let _ = tokio::time::timeout(Duration::from_secs(120), round()).await; },
+            _ = shutdown.notified() => return,
+            _ = tokio::time::timeout(Duration::from_secs(120), round(pass)) => {}
+        }
+        let retry = tor_always && pass == 0 && (dht.routing_len() == 0 || awaiting_onion);
+        pass = pass.wrapping_add(1);
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(if retry { startup } else { period }) => {}
+        }
+        if !await_peer_route(&state, tor_always, &shutdown).await {
+            return;
         }
     }
 }
@@ -927,9 +984,8 @@ async fn connection_loop(
     shutdown: Arc<Notify>,
     period: Duration,
 ) {
-    // In Always mode, don't warm peer connections until Tor routes our traffic;
-    // manage_connections dials candidate peers, which over clearnet leaks our IP.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Warm only peers reachable on the currently available routes.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     // Retry every few seconds until the pool has a connection, so the count
@@ -990,20 +1046,70 @@ const PROBE_CONCURRENCY: usize = 2;
 /// never serve. Silence advances the exponential cooldown (~30s doubling to a
 /// ~10min cap + jitter, see epix_peer::probe_cooldown_secs).
 async fn peer_probe_loop(state: Arc<AppState>, tor_always: bool, shutdown: Arc<Notify>) {
-    // Probes are outbound dials: in Always mode, none before Tor routes us.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Wait for a route before probing saved peers.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     let mut tick = interval(PROBE_TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    tick.tick().await; // nothing is benched at startup; skip the immediate tick
-    loop {
+    tick.tick().await; // skip the immediate tick
+    // The first route on mobile may still be coming up. Check once before
+    // the regular probe tick, preserving the original cadence and backoff.
+    tokio::select! {
+        _ = shutdown.notified() => return,
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+    }
+    if let Some(opener) = state.link_opener().await {
         tokio::select! {
             _ = shutdown.notified() => return,
-            _ = tick.tick() => {}
+            _ = early_probe_pass(&state, opener, false) => {}
         }
+    }
+    let manual = state.manual_probe_requested();
+    let mut next_manual = tokio::time::Instant::now();
+    loop {
+        let requested = tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tick.tick() => false,
+            _ = async {
+                tokio::time::sleep_until(next_manual).await;
+                manual.notified().await;
+            } => true,
+        };
         let Some(opener) = state.link_opener().await else { continue };
-        probe_pass(&state, opener).await;
+        if requested {
+            // Batch Update All. Give normal requests time to claim work and
+            // the new route time to settle. Repeated clicks cannot force a
+            // stream of retries or reset backoff for unrelated peers.
+            next_manual = tokio::time::Instant::now() + PROBE_TICK;
+            tokio::select! {
+                _ = shutdown.notified() => return,
+                _ = async {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    early_probe_pass(&state, opener, true).await;
+                } => {}
+            }
+        } else {
+            probe_pass(&state, opener).await;
+        }
+    }
+}
+
+async fn early_probe_pass(state: &Arc<AppState>, opener: Arc<dyn LinkOpener>, manual_only: bool) {
+    let mut probes = tokio::task::JoinSet::new();
+    for peer in state.early_probe_peers(PROBE_CONCURRENCY, manual_only).await {
+        let opener = opener.clone();
+        probes.spawn(async move {
+            let ok = probe_peer(opener.as_ref(), &peer, true).await;
+            (peer, ok)
+        });
+    }
+    while let Some(result) = probes.join_next().await {
+        // A miss keeps the normal probe schedule. Only a live, authenticated
+        // peer that also answered Ping can lift the registry cooldown.
+        if let Ok((peer, true)) = result {
+            state.note_early_probe_success(&peer).await;
+        }
     }
 }
 
@@ -1018,9 +1124,13 @@ async fn probe_pass(state: &Arc<AppState>, opener: Arc<dyn LinkOpener>) {
     }
     let mut set = tokio::task::JoinSet::new();
     for c in candidates {
+        // A cached refusal to dial says nothing new about the peer.
+        if opener.control_dial_deferred(&c.addr) {
+            continue;
+        }
         let opener = opener.clone();
         set.spawn(async move {
-            let ok = probe_peer(opener.as_ref(), &c.addr).await;
+            let ok = probe_peer(opener.as_ref(), &c.addr, false).await;
             (c, ok)
         });
     }
@@ -1041,14 +1151,21 @@ async fn probe_pass(state: &Arc<AppState>, opener: Arc<dyn LinkOpener>) {
 /// One health probe: a fresh dial + frame-level Ping, bounded end to end
 /// (10s clearnet, 30s overlay - an onion dial builds a circuit). The link
 /// drops on return, so a probe never holds a connection or a session slot.
-async fn probe_peer(opener: &dyn LinkOpener, addr: &PeerAddr) -> bool {
+async fn probe_peer(opener: &dyn LinkOpener, addr: &PeerAddr, early: bool) -> bool {
     let budget = if addr.is_overlay() || epix_core::route_all_via_overlay() {
         Duration::from_secs(30)
     } else {
         Duration::from_secs(10)
     };
     matches!(
-        tokio::time::timeout(budget, async { opener.open_link(addr.clone()).await?.ping().await })
+        tokio::time::timeout(budget, async {
+            let link = if early {
+                opener.retry_missed_link(addr.clone()).await?
+            } else {
+                opener.open_link(addr.clone()).await?
+            };
+            link.ping().await
+        })
             .await,
         Ok(Ok(_))
     )
@@ -1115,11 +1232,10 @@ async fn wakeup_loop(state: Arc<AppState>, tor_always: bool, shutdown: Arc<Notif
                 .await;
             // Kick the announce loop (it selects on this) and refresh peers.
             state.trackers_changed().notify_one();
+            state.live_network_wake().notify_one();
             state.request_all_xite_updates().await;
-            // manage_connections dials peers; in Always mode wait for Tor first
-            // so a resume during the Tor bootstrap window can't dial clearnet
-            // and leak our IP.
-            if !await_tor_routed(&state, tor_always, &shutdown).await {
+            // Both private routes may still be recovering after a wake.
+            if !await_peer_route(&state, tor_always, &shutdown).await {
                 break;
             }
             state.manage_connections().await;
@@ -1168,6 +1284,37 @@ impl PendingUpdates {
         }
     }
 
+    fn collect_requests(&mut self, state: &AppState, periodic: bool, active: &HashSet<String>) {
+        for (address, generation) in state.take_xite_update_requests() {
+            self.add(address, generation, periodic, active);
+        }
+    }
+
+    /// Only snapshot open pages when a free worker has a choice of Xites.
+    async fn priority_views(&self, state: &AppState, running: usize) -> HashSet<String> {
+        if running < UPDATE_CONCURRENCY && self.order.len() > 1 {
+            state.live_view_keys().await
+        } else {
+            HashSet::new()
+        }
+    }
+
+    /// Reserve up to half the workers for open views, including a recovery
+    /// request queued while a stale pass was still active. Remaining workers
+    /// follow the normal order so repeated wakes cannot starve other xites.
+    fn next_for_views(
+        &mut self, active: &HashSet<String>, open: &HashSet<String>,
+    ) -> Option<(String, PendingUpdate)> {
+        if active.intersection(open).count() < UPDATE_CONCURRENCY / 2 {
+            if let Some(i) = self.order.iter().position(|k| open.contains(k) && !active.contains(k)) {
+                let address = self.order.remove(i)?;
+                let request = self.requests.remove(&address)?;
+                return Some((address, request));
+            }
+        }
+        self.next(active)
+    }
+
     fn next(&mut self, active: &HashSet<String>) -> Option<(String, PendingUpdate)> {
         let index = self.order.iter().position(|address| !active.contains(address))?;
         let address = self.order.remove(index)?;
@@ -1208,18 +1355,25 @@ impl Drop for UpdatePhase {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateOwner {
+    Coordinator,
+    MobileSweep,
+    Shared,
+}
+
 async fn update_xite(
     state: Arc<AppState>,
     address: String,
     request: PendingUpdate,
-    mobile: bool,
+    owner: UpdateOwner,
     tor_always: bool,
     shutdown: Arc<Notify>,
 ) -> Option<UpdateOutcome> {
     // Re-check routing for every dispatched pass, including recovery after an
     // earlier successful Tor bootstrap. No eager path may use startup TCP in
     // Always mode. The installed transport also fails closed during recovery.
-    if !await_tor_routed(&state, tor_always, &shutdown).await
+    if !await_peer_route(&state, tor_always, &shutdown).await
         || !state.xite_update_is_current(&address, request.generation).await
     {
         return None;
@@ -1228,55 +1382,32 @@ async fn update_xite(
     // Consult nearby peers before waiting for an unrelated root download or
     // for a peer to appear in the per-xite registry.
     let nearby_profile = !state.nearby_profile_candidates(&address).await.is_empty();
-    if !request.periodic && !nearby_profile {
-        let networks = state.dialable_networks().await;
-        // connectable_peers intentionally has a last-resort fallback to peers
-        // on unavailable overlays. Eager checks must not consume that fallback
-        // and poison a warming overlay's dial cache. Its Ready event retries.
-        if !state.connectable_peers(&address, 10).await.iter()
-            .any(|peer| networks.can_dial(peer))
-        {
-            return None;
-        }
+    // Use the same eligible sources as the pull itself. A tracker can serve
+    // a signed update even if it knows no other peers for this xite.
+    let ready = nearby_profile || state.has_update_candidate(&address).await;
+    if !request.periodic && !ready {
+        // An isolated replica may be the only seed left. There is no
+        // network pass below to finish its startup check in this case.
+        state.finish_cached_seed_check(&address, request.generation).await;
+        return None;
+    }
+    // An OS-only sweep may be cancelled. A manual request that arrived
+    // after it started belongs to a separate, non-cancellable pass.
+    if ready && owner != UpdateOwner::MobileSweep {
+        state.claim_update_requests(&address, request.generation).await;
     }
     let phase = UpdatePhase::begin(state.clone(), address.clone());
     state.push_xite_info_event(&address, UPDATE_PHASE_CHECKING).await;
-    let mut user_bytes = 0;
-    if nearby_profile {
-        user_bytes = state.sync_user_content_for_registration(&address, request.generation).await;
-        if !state.xite_update_is_current(&address, request.generation).await {
-            return None;
-        }
-    }
-    let applied = state.resync_xite_for_registration(&address, request.generation).await;
-    if !state.xite_update_is_current(&address, request.generation).await {
-        return None;
-    }
-    if !nearby_profile || matches!(applied, Ok(true)) {
-        user_bytes += state.sync_user_content_for_registration(&address, request.generation).await;
-    }
-    if !state.xite_update_is_current(&address, request.generation).await {
-        return None;
-    }
-    // Merge records can change without advancing the root manifest. Keep the
-    // same unconditional per-xite pull used by manual and propagation updates.
-    state.resync_merge_files_for_registration(&address, request.generation).await;
-    if !state.xite_update_is_current(&address, request.generation).await {
-        return None;
-    }
-    if mobile {
+    let users_first = nearby_profile || state.live_user_view(&address).await;
+    let outcome = state.run_update_pass(&address, request.generation, users_first).await?;
+    if owner != UpdateOwner::Coordinator {
         // Encrypted channel records live in pool shards, independent of the
         // manifest and merge files. This honors the same cooldown and policy
         // as a normal node sweep.
         state.resync_pool_shards_for(&address).await;
     }
     drop(phase);
-    Some(match applied {
-        Ok(true) => UpdateOutcome::Applied,
-        Ok(false) if user_bytes > 0 => UpdateOutcome::Applied,
-        Ok(false) => UpdateOutcome::NoChange,
-        Err(_) => UpdateOutcome::Failed,
-    })
+    Some(outcome)
 }
 
 async fn resync_maintenance(
@@ -1285,7 +1416,7 @@ async fn resync_maintenance(
     shutdown: Arc<Notify>,
     mut backoff: HashMap<(String, String), edx::VolunteerBackoff>,
 ) -> HashMap<(String, String), edx::VolunteerBackoff> {
-    if await_tor_routed(&state, tor_always, &shutdown).await {
+    if await_peer_route(&state, tor_always, &shutdown).await {
         state.retry_pending_updates().await;
         state.reverify_incomplete_indexes().await;
         let freed = state.enforce_optional_limit().await;
@@ -1328,14 +1459,13 @@ async fn resync_loop(
         if sweep.as_ref().is_some_and(mobile_sweep::Sweep::complete) {
             sweep = None;
         }
-        for (address, generation) in state.take_xite_update_requests() {
-            pending.add(address, generation, false, &active);
-        }
+        pending.collect_requests(&state, false, &active);
         if state.edx_fetcher_ready().await {
+            let open = pending.priority_views(&state, jobs.len()).await;
             while jobs.len() < UPDATE_CONCURRENCY {
                 let mobile = sweep.as_mut().and_then(|pass| pass.next(&active));
                 let owned = mobile.is_some();
-                let Some((address, request)) = mobile.or_else(|| pending.next(&active)) else { break };
+                let Some((address, request)) = mobile.or_else(|| pending.next_for_views(&active, &open)) else { break };
                 if !state.xite_update_is_current(&address, request.generation).await {
                     if let Some(pass) = sweep.as_ref().filter(|_| owned) {
                         pass.skipped(&address);
@@ -1345,8 +1475,13 @@ async fn resync_loop(
                 // The OS may cancel the sweep, but not a shared update.
                 let shared = owned && pending.coalesce(&address, request.generation);
                 active.insert(address.clone());
+                let owner = match (owned, shared) {
+                    (false, _) => UpdateOwner::Coordinator,
+                    (true, false) => UpdateOwner::MobileSweep,
+                    (true, true) => UpdateOwner::Shared,
+                };
                 let handle = jobs.spawn(update_xite(
-                    state.clone(), address.clone(), request, owned, tor_always, shutdown.clone(),
+                    state.clone(), address.clone(), request, owner, tor_always, shutdown.clone(),
                 ));
                 identities.insert(handle.id(), (address.clone(), request.generation));
                 if let Some(pass) = sweep.as_mut().filter(|_| owned) {
@@ -1367,9 +1502,7 @@ async fn resync_loop(
             _ = mobile_sweep::cancelled(&sweep) => sweep = None,
             _ = tick.tick() => {
                 state.request_all_xite_updates().await;
-                for (address, generation) in state.take_xite_update_requests() {
-                    pending.add(address, generation, true, &active);
-                }
+                pending.collect_requests(&state, true, &active);
                 maintenance_due = true;
             },
             joined = jobs.join_next_with_id(), if !jobs.is_empty() => {
@@ -1392,9 +1525,7 @@ async fn resync_loop(
                     }
                 };
                 if let Some(outcome) = outcome {
-                    if state.xite_update_is_current(&address, generation).await {
-                        state.push_update_result(&address, outcome).await;
-                    }
+                    state.finish_update_pass(&address, generation, outcome).await;
                 }
             },
             joined = maintenance.join_next(), if !maintenance.is_empty() => {
@@ -1455,6 +1586,30 @@ mod update_tests {
         let (_, request) = queue.next(&HashSet::new()).unwrap();
         assert_eq!(request.generation, 4);
         assert!(!request.periodic, "a new registration must not inherit old periodic work");
+    }
+
+    #[test]
+    fn a_live_retry_can_pass_the_startup_queue_after_an_active_pass() {
+        let mut pending = PendingUpdates::default();
+        let mut active = HashSet::from(["forum".to_string()]);
+        let open = HashSet::from(["forum".to_string(), "feed".into(), "hub".into()]);
+        for n in 0..10 {
+            pending.add(format!("background-{n}"), 1, false, &active);
+        }
+        for _ in 0..3 {
+            pending.add("forum".into(), 1, false, &active);
+        }
+        let take = |pending: &mut PendingUpdates, active: &HashSet<_>| {
+            pending.next_for_views(active, &open).unwrap().0
+        };
+        assert_eq!(take(&mut pending, &active), "background-9");
+        active.clear();
+        assert_eq!(take(&mut pending, &active), "forum");
+        assert!(!pending.requests.contains_key("forum"));
+        active = open.clone();
+        pending.add("hub".into(), 1, false, &active);
+        active.remove("hub");
+        assert_eq!(take(&mut pending, &active), "background-8");
     }
 
     #[test]
@@ -1565,6 +1720,372 @@ mod update_tests {
     }
 
     #[tokio::test]
+    async fn open_forum_checks_posts_before_root_probes() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("reader");
+        let transport = Arc::new(CountingTransport::default());
+        state.set_transport(transport.clone()).await;
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        state.add_xite(&address, epix_ui::XiteEntry {
+            storage: epix_xite::XiteStorage::new(data.path().join("data").join(&address)),
+            content: Some(serde_json::json!({
+                "address": address, "files": {}, "includes": {"data/users/content.json": {}}
+            })),
+        }).await;
+        state.add_peers(&address, [PeerAddr::parse("127.0.0.1:26552").unwrap()]).await;
+        state.register_bound_conn(&address, 1);
+        assert!(crate::edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+        let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+        let syncer = Arc::new(BlockingContent {
+            entered,
+            release: tokio::sync::Semaphore::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: AtomicUsize::new(0),
+            panic_next: std::sync::Mutex::new(None),
+        });
+        state.set_content_syncer(syncer.clone()).await;
+        let generation = state.xite_membership_generation(&address).await.unwrap();
+        let pass = tokio::spawn(update_xite(
+            state, address.clone(), PendingUpdate { generation, periodic: false },
+            UpdateOwner::Coordinator, false, Arc::new(Notify::new()),
+        ));
+        let _abort = AbortTask(pass.abort_handle());
+        let limit = Duration::from_secs(3);
+        assert_eq!(tokio::time::timeout(limit, entries.recv()).await.unwrap(), Some(address));
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+        syncer.release.add_permits(1);
+        tokio::time::timeout(limit, pass).await.unwrap().unwrap();
+        assert!(transport.calls.load(Ordering::SeqCst) > 0, "still check for site updates");
+    }
+
+    #[tokio::test]
+    async fn startup_pulls_signed_root_from_seed_without_registry_peers() {
+        check_seed_sync(false).await;
+    }
+
+    #[tokio::test]
+    async fn early_manual_update_waits_for_seed_and_reports_its_own_result() {
+        check_seed_sync(true).await;
+    }
+
+    async fn signed_root_pair(
+        source: &std::path::Path, target: &std::path::Path,
+    ) -> (Arc<AppState>, Arc<AppState>, String) {
+        use serde_json::json;
+
+        let seed = AppState::with_data_dir("seed", source);
+        let reader = AppState::with_data_dir("reader", target);
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        for (state, dir, modified) in [(&reader, target, 100), (&seed, source, 200)] {
+            let storage = epix_xite::XiteStorage::new(dir.join("data").join(&address));
+            let mut root = json!({"address": address, "modified": modified, "files": {}});
+            epix_content::sign(&mut root, &key).unwrap();
+            storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+            state.add_xite(&address, epix_ui::XiteEntry { storage, content: None }).await;
+            assert!(state.load_content_from_disk(&address).await);
+            assert!(state.mark_downloaded(&address).await);
+        }
+        (seed, reader, address)
+    }
+
+    async fn check_seed_sync(manual: bool) {
+        use serde_json::json;
+        use tokio::time::timeout;
+
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (seed, reader, address) = signed_root_pair(source.path(), target.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = PeerAddr::Ip(listener.local_addr().unwrap());
+        let cell = edx::new_serve_cell(edx::ControlHandles::detached());
+        let accept = edx::ensure_edx_serve(&cell, &seed).await.unwrap().clearnet_hook(None);
+        reader.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let _owner = reader.register_update_coordinator();
+        if !manual {
+            reader.set_extra_trackers(vec![epix_xite::Tracker::Epix(peer.clone())]).await;
+        }
+        assert_eq!(reader.xite_info(&address).await["sync_status"], "waiting");
+        assert!(reader.connectable_peers(&address, 10).await.is_empty());
+        assert!(edx::enable_serving(&reader, target.path(), epix_crypt::new_seed(), None).await.is_some());
+        let shutdown = Arc::new(Notify::new());
+        let mut events = reader.subscribe_events();
+        let coordinator = tokio::spawn(resync_loop(
+            reader.clone(), false, shutdown.clone(), Duration::from_secs(300),
+        ));
+        let _abort = AbortTask(coordinator.abort_handle());
+        if manual {
+            let session = epix_ui::WsSession::new_wrapper(reader.clone(), Some(address.clone()));
+            let accepted = epix_ui::CommandRegistry::with_defaults().dispatch(
+                &session, "siteUpdate", &json!({"update_request_id":"early"}), 1_000_001,
+            ).await.unwrap();
+            assert_eq!(accepted, "Updated");
+            // No tracker or peer yet. The immediate return is an acknowledgement.
+            assert!(timeout(Duration::from_millis(50), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                    if msg["params"]["event"][0] == "updated" { break; }
+                }
+            }).await.is_err(), "manual sync finished before a peer was available");
+            assert_eq!(reader.xite_info(&address).await["sync_status"], "waiting");
+            reader.set_extra_trackers(vec![epix_xite::Tracker::Epix(peer)]).await;
+        }
+        // Hold the source until the startup pull actually connects. There is
+        // no announce, propagation hint, or page binding to wake the reader.
+        let budget = Duration::from_secs(5);
+        let (stream, remote) = timeout(budget, listener.accept()).await
+            .expect("startup must dial the tracker before the five-minute fallback").unwrap();
+        assert_eq!(reader.content(&address).await.unwrap()["modified"], 100);
+        assert_eq!(reader.xite_info(&address).await["sync_status"], "checking");
+        let server = tokio::spawn(accept(PeerAddr::Ip(remote), Box::pin(stream)));
+        let _stop = AbortTask(server.abort_handle());
+        timeout(budget, async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                if msg["params"]["event"][0] == "updated" && msg["params"]["update_applied"] == true {
+                    assert_eq!(msg["params"]["sync_status"], "checked");
+                    assert_eq!(msg["params"]["update_request_id"].as_str(), manual.then_some("early"));
+                    break;
+                }
+            }
+        }).await.expect("the eager pass must apply the signed root");
+        assert_eq!(reader.content(&address).await.unwrap()["modified"], 200);
+        shutdown.notify_waiters();
+        timeout(budget, coordinator).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreground_retries_a_failed_onion_handshake_and_pulls_the_signed_root() {
+        check_foreground_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn foreground_stops_retrying_when_the_last_view_closes() {
+        check_foreground_recovery(true).await;
+    }
+
+    async fn check_foreground_recovery(close_view: bool) {
+        use tokio::io::DuplexStream;
+        use tokio::time::timeout;
+
+        // Substitute only the onion stream. Recovery still has to authenticate,
+        // exchange a Ping and fetch the newer signed root through normal sync.
+        struct Onion(tokio::sync::mpsc::UnboundedSender<(PeerAddr, DuplexStream)>);
+        #[async_trait::async_trait]
+        impl epix_transport::Transport for Onion {
+            fn scheme(&self) -> &'static str { "test-onion" }
+            async fn dial(&self, peer: &PeerAddr) -> epix_core::Result<epix_transport::PeerStream> {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                self.0.send((peer.clone(), server)).unwrap();
+                Ok(Box::pin(client))
+            }
+        }
+
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (seed, reader, address) = signed_root_pair(source.path(), target.path()).await;
+        let cell = edx::new_serve_cell(edx::ControlHandles::detached());
+        let accept = edx::ensure_edx_serve(&cell, &seed).await.unwrap().overlay_hook();
+        let peer = PeerAddr::Onion { host: "a".repeat(56), port: 26552 };
+        let _owner = reader.register_update_coordinator();
+        reader.set_tor_status(true, "Always").await;
+        reader.set_transport(Arc::new(CountingTransport::default())).await;
+        reader.add_peers(&address, [peer.clone()]).await;
+        reader.register_bound_conn(&address, 1);
+        edx::enable_serving(&reader, target.path(), epix_crypt::new_seed(), None).await.unwrap();
+
+        // Android discarded the old socket. An ordinary dial failed while
+        // the route was down, so both the control lane and registry backed off.
+        let opener = reader.link_opener().await.unwrap();
+        assert!(opener.open_link(peer.clone()).await.is_err());
+        reader.note_edx_dials(&address, vec![(peer.clone(), false)]).await;
+        assert!(opener.control_dial_deferred(&peer));
+        assert!(!reader.has_update_candidate(&address).await);
+        let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        reader.set_transport(Arc::new(Onion(tx))).await;
+        let mut events = reader.subscribe_events();
+        reader.network_changed().await;
+        let shutdown = Arc::new(Notify::new());
+        tokio::time::pause();
+        let live = tokio::spawn(live_view_loop(reader.clone(), true, shutdown.clone()));
+        let _stop_live = AbortTask(live.abort_handle());
+        let sync = tokio::spawn(resync_loop(
+            reader.clone(), true, shutdown.clone(), Duration::from_secs(300),
+        ));
+        let _stop_sync = AbortTask(sync.abort_handle());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let (dialed, first) = tokio::time::timeout_at(deadline, attempts.recv()).await
+            .expect("foreground must recheck a recently failed onion").unwrap();
+        assert_eq!(dialed, peer);
+        if close_view {
+            reader.unregister_bound_conn(&address, 1);
+        }
+        drop(first); // EOF during Hello. No further network or page wake.
+        if close_view {
+            assert!(timeout(PROBE_TICK, attempts.recv()).await.is_err());
+            assert!(opener.control_dial_deferred(&peer));
+            assert!(!reader.has_update_candidate(&address).await);
+            return;
+        }
+        let (dialed, second) = tokio::time::timeout_at(deadline, attempts.recv()).await
+            .expect("one wake should survive a failed first handshake").unwrap();
+        assert_eq!(dialed, peer);
+        assert!(!opener.control_link_reusable(&peer));
+        assert!(!reader.has_update_candidate(&address).await);
+        assert_eq!(reader.content(&address).await.unwrap()["modified"], 100);
+
+        // Resume the clock before real verification and disk work.
+        tokio::time::resume();
+        let inbound = PeerAddr::Onion { host: String::new(), port: 0 };
+        let server = tokio::spawn(accept(inbound, Box::pin(second)));
+        let _stop_server = AbortTask(server.abort_handle());
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                if msg["params"]["event"][0] == "updated" && msg["params"]["update_applied"] == true {
+                    break;
+                }
+            }
+        }).await.expect("the recovered route should wake a verified pull without manual sync");
+        assert_eq!(reader.content(&address).await.unwrap()["modified"], 200);
+        assert!(attempts.try_recv().is_err(), "reuse the authenticated control link");
+    }
+
+    #[tokio::test]
+    async fn startup_probe_revives_only_after_a_real_failed_dial_and_successful_ping() {
+        check_early_probe(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_manual_check_waits_for_a_cached_seed_dial_without_registering_the_seed() {
+        check_early_probe(true).await;
+    }
+
+    async fn check_early_probe(seed_only: bool) {
+        let data = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let reader = AppState::with_data_dir("reader", data.path());
+        let seed = AppState::with_data_dir("seed", other.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = PeerAddr::Ip(listener.local_addr().unwrap());
+        let _coordinator = reader.register_update_coordinator();
+        let address = if seed_only {
+            let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+            reader.add_xite(&address, epix_ui::XiteEntry {
+                storage: epix_xite::XiteStorage::new(data.path().join("data").join(&address)),
+                content: None,
+            }).await;
+            reader.set_extra_trackers(vec![epix_xite::Tracker::Epix(peer.clone())]).await;
+            address
+        } else {
+            registered_update_target(&reader, data.path(), peer.clone()).await
+        };
+        let transport = Arc::new(CountingTransport::default());
+        reader.set_transport(transport.clone()).await;
+        edx::enable_serving(&reader, data.path(), epix_crypt::new_seed(), None).await.unwrap();
+        let opener = reader.link_opener().await.unwrap();
+        if !seed_only {
+            reader.note_edx_dials(&address, vec![(peer.clone(), false)]).await;
+        }
+        reader.take_xite_update_requests();
+        early_probe_pass(&reader, opener.clone(), false).await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0, "no dial missed this boot");
+        assert!(opener.open_link(peer.clone()).await.is_err());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert!(reader.update_candidate_peers(&address, 10).await.is_empty());
+        assert!(reader.take_xite_update_requests().is_empty());
+
+        if seed_only {
+            let session = epix_ui::WsSession::new_wrapper(reader.clone(), Some(address.clone()));
+            epix_ui::CommandRegistry::with_defaults().dispatch(
+                &session, "siteUpdate", &serde_json::json!({"update_request_id":"cached"}), 1_000_001,
+            ).await.unwrap();
+            let generation = reader.take_xite_update_requests()[&address];
+            let pass = update_xite(
+                reader.clone(), address.clone(), PendingUpdate { generation, periodic: false },
+                UpdateOwner::Coordinator, false, Arc::new(Notify::new()),
+            );
+            assert!(pass.await.is_none(), "cached failure must not claim the manual request");
+            assert_eq!(reader.xite_info(&address).await["sync_status"], "waiting");
+        }
+
+        let cell = edx::new_serve_cell(edx::ControlHandles::detached());
+        let accept = edx::ensure_edx_serve(&cell, &seed).await.unwrap().clearnet_hook(None);
+        let server = tokio::spawn(async move {
+            let (stream, remote) = listener.accept().await.unwrap();
+            accept(PeerAddr::Ip(remote), Box::pin(stream)).await
+        });
+        let _stop = AbortTask(server.abort_handle());
+        reader.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        tokio::time::timeout(Duration::from_secs(5), early_probe_pass(&reader, opener.clone(), seed_only)).await.unwrap();
+        assert_eq!(reader.update_candidate_peers(&address, 10).await, [peer.clone()]);
+        assert!(reader.take_xite_update_requests().contains_key(&address));
+        assert!(opener.retry_missed_link(peer).await.is_err());
+        if seed_only {
+            assert!(reader.connectable_peers(&address, 10).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_manual_probe_retries_once_and_preserves_the_dial_cooldown() {
+        let data = tempfile::tempdir().unwrap();
+        let reader = AppState::with_data_dir("reader", data.path());
+        let peer = PeerAddr::parse("127.0.0.1:41931").unwrap();
+        let address = registered_update_target(&reader, data.path(), peer.clone()).await;
+        let _coordinator = reader.register_update_coordinator();
+        let transport = Arc::new(CountingTransport::default());
+        reader.set_transport(transport.clone()).await;
+        edx::enable_serving(&reader, data.path(), epix_crypt::new_seed(), None).await.unwrap();
+        let opener = reader.link_opener().await.unwrap();
+        assert!(opener.open_link(peer.clone()).await.is_err());
+        reader.note_edx_dials(&address, vec![(peer.clone(), false)]).await;
+        early_probe_pass(&reader, opener.clone(), true).await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1, "no manual request");
+        let session = epix_ui::WsSession::new_wrapper(reader.clone(), Some(address.clone()));
+        epix_ui::CommandRegistry::with_defaults().dispatch(
+            &session, "siteUpdate", &serde_json::json!({"update_request_id":"manual"}), 1_000_001,
+        ).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(100), reader.manual_probe_requested().notified()).await.unwrap();
+        early_probe_pass(&reader, opener.clone(), true).await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2, "the manual probe made a fresh dial");
+        assert!(reader.update_candidate_peers(&address, 10).await.is_empty());
+        assert!(opener.open_link(peer).await.is_err());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2, "ordinary callers still respect backoff");
+        assert_eq!(reader.xite_info(&address).await["sync_status"], "waiting");
+    }
+
+    #[tokio::test]
+    async fn eager_seed_does_not_enable_unavailable_or_benched_registry_peers() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("mixed-update");
+        let plain = Arc::new(CountingTransport::default());
+        let overlay = Arc::new(CountingTransport::default());
+        state.set_transport(plain.clone()).await;
+        state.set_i2p_transport(overlay.clone()).await;
+        state.set_i2p_status(serde_json::json!({"phase": "Starting"})).await;
+        let peer = PeerAddr::parse("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p:26552").unwrap();
+        let address = registered_update_target(&state, data.path(), peer).await;
+        let generation = state.xite_membership_generation(&address).await.unwrap();
+        let seed = PeerAddr::parse("127.0.0.1:26553").unwrap();
+        state.set_extra_trackers(vec![epix_xite::Tracker::Epix(seed.clone())]).await;
+        assert!(edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+        let pass = || update_xite(
+            state.clone(), address.clone(), PendingUpdate { generation, periodic: false },
+            UpdateOwner::Coordinator, false, Arc::new(Notify::new()),
+        );
+        assert!(pass().await.is_some(), "the seed can be dialed");
+        assert_eq!(plain.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(overlay.calls.load(Ordering::SeqCst), 0, "I2P is still starting");
+        state.note_edx_dials(&address, vec![(seed, false)]).await;
+        assert!(pass().await.is_none(), "a benched seed must not admit an eager pass");
+        assert_eq!(plain.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(overlay.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn eager_updates_skip_unavailable_overlay_until_ready() {
         let data = tempfile::tempdir().unwrap();
         let state = AppState::new("overlay-update");
@@ -1590,6 +2111,144 @@ mod update_tests {
         shutdown.notify_waiters();
         tokio::time::timeout(Duration::from_secs(2), &mut coordinator).await.unwrap().unwrap();
         assert_eq!(state.xite_update_phase(&address), None);
+    }
+
+    #[tokio::test]
+    async fn private_sync_and_dht_use_i2p_while_tor_is_down() {
+        use epix_dht_net::KadSender;
+
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("private-i2p-first");
+        let base = Arc::new(CountingTransport::default());
+        let overlay = Arc::new(CountingTransport::default());
+        state.set_transport(base.clone()).await;
+        state.set_tor_status(false, "Bootstrapping").await;
+        state.set_i2p_transport(overlay.clone()).await;
+        state.set_i2p_status(serde_json::json!({"phase":"Starting…"})).await;
+        let peer = PeerAddr::parse("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p:26552").unwrap();
+        let address = registered_update_target(&state, data.path(), peer.clone()).await;
+        assert!(edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+        let shutdown = Arc::new(Notify::new());
+        let coordinator = tokio::spawn(resync_loop(
+            state.clone(), true, shutdown.clone(), Duration::from_secs(3600),
+        ));
+        let _abort = AbortTask(coordinator.abort_handle());
+        let sender = edx::EdxKadSender::with_tor_mode(&state, true);
+        assert_eq!(sender.send(&peer, vec![]).await.unwrap_err(), "no public DHT route");
+        assert!(tokio::time::timeout(Duration::from_millis(100), overlay.dialed.notified()).await.is_err());
+        state.set_tor_status(false, "Failed").await;
+        state.set_i2p_status(serde_json::json!({"phase":"Ready"})).await;
+        tokio::time::timeout(Duration::from_secs(2), overlay.dialed.notified())
+            .await.expect("ready I2P must wake the pending Xite independently of Tor");
+        assert_eq!(state.tor_status().await.1, "Failed");
+        assert!(dht_probe_targets(&state, &[address], 0).await.contains(&peer));
+        let ip = PeerAddr::parse("203.0.113.9:26552").unwrap();
+        assert_eq!(sender.send(&ip, vec![]).await.unwrap_err(), "no public DHT route");
+        // A different destination bypasses the failed test dial's cache.
+        let mut other = peer;
+        if let PeerAddr::I2p { port, .. } = &mut other { *port = 26553; }
+        let before = overlay.calls.load(Ordering::SeqCst);
+        let _ = sender.send(&other, vec![]).await;
+        assert!(overlay.calls.load(Ordering::SeqCst) > before);
+        assert_eq!(base.calls.load(Ordering::SeqCst), 0);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), coordinator).await.unwrap().unwrap();
+    }
+
+    #[cfg(feature = "tor")]
+    #[tokio::test(start_paused = true)]
+    async fn private_runtime_replaces_plain_transport_before_any_bootstrap_dial() {
+        let _advert = crate::TEST_ADVERT.lock().await;
+        // No data directory, so the runtime cannot start a live Tor router.
+        let state = AppState::new("private-start");
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let peer = PeerAddr::Ip(tcp.local_addr().unwrap());
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let mut runtime = NodeRuntime::new(state.clone(), vec![]);
+        assert_eq!(runtime.config.tor_mode, TorMode::Always);
+        runtime.start().await.unwrap();
+        let guarded = state.transport().await.unwrap();
+        assert!(guarded.dial(&peer).await.is_err());
+        assert!(guarded.dial_lane(&peer, 1).await.is_err());
+        assert_eq!(tcp.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        tokio::task::yield_now().await;
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dht_bootstrap_samples_beyond_the_first_eight_peers() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("dht-rotation");
+        state.set_transport(Arc::new(CountingTransport::default())).await;
+        state.set_tor_status(true, "Always").await;
+        let peers: Vec<_> = (1..=16)
+            .map(|n| PeerAddr::parse(&format!("203.0.113.{n}:26552")).unwrap())
+            .collect();
+        let address = registered_update_target(&state, data.path(), peers[0].clone()).await;
+        state.add_peers(&address, peers.clone()).await;
+        let sites = [address];
+        let first = dht_probe_targets(&state, &sites, 0).await;
+        let second = dht_probe_targets(&state, &sites, 1).await;
+        assert_eq!(first.len(), 8);
+        assert_eq!(second.len(), 8);
+        assert!(peers.iter().all(|p| first.contains(p) != second.contains(p)));
+    }
+
+    #[test]
+    fn dht_rejects_private_and_portless_referrals() {
+        for addr in [
+            "10.1.2.3:26552", "127.0.0.1:26552", "[::ffff:127.0.0.1]:26552",
+            "0.0.0.0:26552", "203.0.113.9:0", "[::]:26552",
+        ] {
+            assert!(!dialable_dht_peer(&PeerAddr::parse(addr).unwrap()), "{addr}");
+        }
+        assert!(dialable_dht_peer(&PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dht_waits_for_routed_tor_but_does_not_need_an_inbound_onion() {
+        for port in [None, Some(26552)] {
+            let data = tempfile::tempdir().unwrap();
+            let state = AppState::new("dht-reader");
+            let plain = Arc::new(CountingTransport::default());
+            let routed = Arc::new(CountingTransport::default());
+            state.set_transport(plain.clone()).await;
+            state.set_tor_status(false, "Bootstrapping").await;
+            let peer = PeerAddr::parse("203.0.113.9:26552").unwrap();
+            let address = registered_update_target(&state, data.path(), peer).await;
+            assert!(edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+            state.update_content(&address, Some(serde_json::json!({"address": address}))).await;
+            state.mark_downloaded(&address).await;
+            assert!(state.local_xite_versions().await.contains_key(&address));
+            let shutdown = Arc::new(Notify::new());
+            let dht = Arc::new(epix_dht::Node::new(epix_dht::NodeId::hash(b"phone")));
+            let task = tokio::spawn(dht_loop(
+                state.clone(), dht.clone(), port, false, true, shutdown.clone(),
+                Duration::from_secs(3600),
+            ));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(!task.is_finished());
+            assert_eq!(plain.calls.load(Ordering::SeqCst), 0);
+            state.set_transport(routed.clone()).await;
+            state.set_tor_status(true, "Always").await;
+            tokio::time::timeout(Duration::from_secs(3), routed.dialed.notified())
+                .await.expect("routed Tor must allow DHT probes before onion publication");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(dht.stored_peers(), 0, "no listener to advertise");
+            // A previously installed on-demand finder must stay quiet during
+            // recovery, even if an embedder has swapped the transport.
+            state.set_tor_status(false, "Recovering").await;
+            state.set_transport(plain.clone()).await;
+            dht.add_contact(epix_dht::Contact::new(
+                epix_dht::NodeId::hash(b"other"),
+                PeerAddr::parse("198.51.100.2:26552").unwrap(),
+            ));
+            assert!(state.find_peers_dht(&address).await.is_empty());
+            assert_eq!(plain.calls.load(Ordering::SeqCst), 0);
+            shutdown.notify_one();
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1709,87 +2368,183 @@ mod update_tests {
     }
 }
 
-/// Client half of the store-and-forward propagation layer: poll peers for
-/// update hints and resync the hinted xites immediately, instead of waiting for
-/// the next full `resync_loop` tick.
-///
-/// A peer records a small `(xite, modified)` notification after an EDX update
-/// is verified and its required files have landed, so the hint spreads with
-/// the publish flood without advertising content the relay cannot serve. This
-/// loop pulls those notifications
-/// from a spread of connectable peers, keeps a per-peer cursor so each is seen
-/// once, and - for any hint naming a xite we host at an older version
-/// (`needs_sync`) - triggers a targeted resync of that one xite. The relay is
-/// untrusted: it only hints that an update exists; the resync re-verifies
-/// content.json signatures, so a bad hint can at worst cost a wasted resync.
-///
-/// The 5-minute `resync_loop` stays as the safety net for hints we never hear
-/// (every peer holding them was unreachable at poll time).
+/// A small PEX with no offered addresses registers interest on the exact
+/// pooled link that can receive Update in reverse. Keep it warm only for
+/// pages with viewers, independently of the slower node-wide PEX walk.
+async fn live_view_loop(
+    state: Arc<AppState>,
+    tor_always: bool,
+    shutdown: Arc<Notify>,
+) {
+    let opened = state.live_view_opened();
+    let wake = state.live_network_wake();
+    let mut checks = tokio::task::JoinSet::new();
+    let mut reads = tokio::task::JoinSet::new();
+    let mut checking = HashMap::new();
+    let mut recovery_round = 0usize;
+    let mut next_check = tokio::time::Instant::now();
+    let mut tick = interval(Duration::from_secs(45));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick.tick().await; // The first bind or transport-ready wake is retained.
+    let mut round = 0usize;
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut next_open = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            // A lost route may have stalled all eight regular jobs.
+            // Give wake checks their own bounded slots, one per peer, and
+            // coalesce repeated availability / foreground notifications.
+            _ = async {
+                tokio::time::sleep_until(next_check).await;
+                wake.notified().await
+            }, if checks.len() < 8 => {
+                if !await_peer_route(&state, tor_always, &shutdown).await {
+                    return;
+                }
+                next_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                let peers = state.live_recovery_peers(recovery_round).await;
+                recovery_round = recovery_round.wrapping_add(1);
+                let catchup = Arc::new(epix_ui::state::LiveCatchup::default());
+                for (peer, addresses) in peers {
+                    if checks.len() >= 8 || checking.values().any(|p| p == &peer) {
+                        continue;
+                    }
+                    let state = state.clone();
+                    let key = peer.clone();
+                    let catchup = catchup.clone();
+                    let task = checks.spawn(async move {
+                        if !state.recover_live_link(&peer).await {
+                            return None;
+                        }
+                        for address in &addresses {
+                            state.request_xite_update(address).await;
+                        }
+                        state.live_view_opened().notify_one();
+                        Some((addresses, catchup))
+                    });
+                    checking.insert(task.id(), key);
+                }
+                continue;
+            },
+            Some(done) = checks.join_next_with_id(), if !checks.is_empty() => {
+                let (id, recovered) = match done {
+                    Ok(done) => done,
+                    Err(error) => (error.id(), None),
+                };
+                // Release the probe slot before any file IO. Another handoff
+                // must still be able to replace a stalled replacement.
+                if let (Some(peer), Some((addresses, catchup))) = (checking.remove(&id), recovered) {
+                    if reads.len() < 8 {
+                        let state = state.clone();
+                        reads.spawn(async move {
+                            state.catch_up_live_records(&peer, &addresses, &catchup).await;
+                        });
+                    }
+                }
+                continue;
+            },
+            Some(_) = reads.join_next(), if !reads.is_empty() => continue,
+            _ = tick.tick(), if jobs.len() < 8 => {},
+            _ = async {
+                tokio::time::sleep_until(next_open).await;
+                opened.notified().await
+            }, if jobs.len() < 8 => {},
+            Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+        }
+        if !await_peer_route(&state, tor_always, &shutdown).await {
+            return;
+        }
+        next_open = tokio::time::Instant::now() + Duration::from_secs(2);
+        if !state.edx_fetcher_ready().await {
+            continue;
+        }
+        for (address, peer) in state.live_view_peers(8 - jobs.len(), round).await {
+            let state = state.clone();
+            jobs.spawn(async move {
+                if !state.uses_user_sync(&address).await {
+                    if let Some(Ok(_)) = state.edx_pex(peer.clone(), &address, 0, Vec::new()).await {
+                        if let Some((key, _)) = state.live_registration(&address).await {
+                            state.set_peer_connected(&key, &peer, true).await;
+                        }
+                    }
+                }
+            });
+        }
+        round = round.wrapping_add(1);
+    }
+}
+
+/// Poll up to eight independent peers concurrently. Hand a useful reply to
+/// the update coordinator immediately, even while other dials are pending.
+/// A peer hint never authorizes content. The ordinary sync verifies it.
 async fn propagation_loop(
     state: Arc<AppState>,
     tor_always: bool,
     shutdown: Arc<Notify>,
     period: Duration,
 ) {
-    // Polling dials peers; in Tor-Always mode hold until Tor routes our traffic
-    // so we never dial over clearnet during the bootstrap window.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
-        return;
-    }
-    // One cursor per propagation peer (keyed by its address), so each peer's
-    // notifications are pulled exactly once. Reset on restart, which is the
-    // correct "catch up on what I missed while offline" behavior - a re-pull
-    // from cursor 0 is filtered by `needs_sync` and stays cheap.
-    let mut cursors: HashMap<String, u64> = HashMap::new();
+    let mut cursors = HashMap::new();
+    let mut round = 0usize;
     let mut tick = interval(period);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
         tokio::select! {
-            _ = shutdown.notified() => break,
-            _ = tick.tick() => {
-                let local = state.local_xite_versions().await;
-                if local.is_empty() {
-                    continue;
-                }
-                let peers = state.propagation_peers(8).await;
-                if peers.is_empty() {
-                    continue;
-                }
-                let polled_keys: HashSet<String> = peers.iter().map(|p| p.to_string()).collect();
-                let mut stale: HashSet<String> = HashSet::new();
-                for peer in peers {
-                    let key = peer.to_string();
-                    let after = cursors.get(&key).copied().unwrap_or(0);
-                    // The EDX control request carries its own dial + request
-                    // bounds. Only a completed reply advances the cursor, so a
-                    // dead peer re-asks from the same point next pass.
-                    let Some(Ok((updates, head))) =
-                        state.edx_updates_since(peer, after).await
-                    else {
-                        continue;
-                    };
-                    cursors.insert(key, head);
-                    let notifs: Vec<epix_propagation::Notification> = updates
-                        .into_iter()
-                        .map(|(xite, modified)| epix_propagation::Notification { xite, modified })
-                        .collect();
-                    for n in epix_propagation::needs_sync(&notifs, &local) {
-                        stale.insert(n.xite);
-                    }
-                }
-                // Drop cursors for peers we no longer poll, so the map can't grow
-                // without bound as peer sets churn.
-                cursors.retain(|k, _| polled_keys.contains(k));
-                for address in stale {
-                    if !state.is_serving(&address).await {
-                        continue;
-                    }
-                    state.log("INFO", format!("Propagation hint: resyncing {address}")).await;
-                    // All automatic refreshes share the same bounded worker,
-                    // including hints that arrive while a pass is still active.
-                    state.request_xite_update(&address).await;
-                }
+            _ = shutdown.notified() => return,
+            _ = tick.tick() => {},
+        }
+        if !await_peer_route(&state, tor_always, &shutdown).await {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = poll_propagation_peers(&state, &mut cursors, round) => {
+                round = round.wrapping_add(1);
+            },
+        }
+    }
+}
+
+async fn poll_propagation_peers(
+    state: &Arc<AppState>,
+    cursors: &mut HashMap<PeerAddr, (u64, usize)>,
+    round: usize,
+) {
+    let local = state.local_xite_versions().await;
+    if local.is_empty() {
+        return;
+    }
+    // Keep a short history across rotations, at most 8 peers x 8 rounds.
+    cursors.retain(|_, (_, seen)| round.wrapping_sub(*seen) < 8);
+    let peers = state.propagation_peers_for_round(8, round).await;
+    let mut jobs = tokio::task::JoinSet::new();
+    for peer in peers {
+        let after = cursors.get(&peer).map_or(0, |(head, _)| *head);
+        let state = state.clone();
+        jobs.spawn(async move {
+            let reply = state.edx_updates_since(peer.clone(), after).await;
+            (peer, reply)
+        });
+    }
+    let mut requested = HashMap::new();
+    while let Some(result) = jobs.join_next().await {
+        let Ok((peer, Some(Ok((updates, head))))) = result else { continue };
+        cursors.insert(peer, (head, round));
+        let hints: Vec<_> = updates.into_iter()
+            .map(|(xite, modified)| epix_propagation::Notification { xite, modified })
+            .collect();
+        let mut latest = HashMap::new();
+        for hint in epix_propagation::needs_sync(&hints, &local) {
+            let value = latest.entry(hint.xite).or_insert(hint.modified);
+            *value = (*value).max(hint.modified);
+        }
+        for (address, modified) in latest {
+            if !requested.get(&address).is_some_and(|seen| *seen >= modified) {
+                // This resolves aliases and checks the serving flag under
+                // the same registry lock as the registration generation.
+                state.request_xite_update(&address).await;
+                requested.insert(address, modified);
             }
         }
     }
@@ -2135,6 +2890,7 @@ mod seed_binding_tests {
 
     #[tokio::test]
     async fn startup_publishes_the_bound_port_before_returning() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         let mut reserved = reserve_consecutive_ports(2, true).await;
         let occupied_port = reserved[0].local_addr().unwrap().port();
         let mut next_port = reserved.pop();
@@ -2415,7 +3171,9 @@ async fn bootstrap_tor_attempt(
     attempt_timeout_secs: u64,
 ) -> BootstrapAttempt {
     const HEARTBEAT_SECS: u64 = 15;
-    let boot = epix_tor::Tor::bootstrap(data_dir, opts);
+    let boot = epix_tor::Tor::bootstrap_with_progress(data_dir, opts, |percent| {
+        state.set_tor_bootstrap_percent(percent);
+    });
     tokio::pin!(boot);
     let mut elapsed = 0u64;
     let mut ticker = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
@@ -2564,8 +3322,7 @@ async fn await_onion_failure(
 }
 
 /// Bootstrap in-process Tor and run its three surfaces until shutdown: the peer
-/// transport (set on the app state so onion peers are dialable, or all traffic
-/// is Tor-routed in Always mode), an onion service whose inbound streams feed
+/// transport for onion peers and optionally IP peers, an onion service whose inbound streams feed
 /// the same node handler as the TCP seed loop, and a local SOCKS listener for
 /// the browser shells.
 ///
@@ -2691,9 +3448,8 @@ async fn run_tor_generation(
         }
     }
 
-    // Route peer dials through Tor: onion peers always, everything in Always
-    // mode. Wrap the existing transport type so the worker/connection code is
-    // unchanged.
+    // Tor carries onions and, in Private mode, IP peers. The composed
+    // transport keeps I2P destinations on their own router.
     let route_all = mode == epix_tor::TorMode::Always;
     let transport: Arc<dyn epix_transport::Transport> =
         Arc::new(epix_tor::MixedTransport::new(Some(tor.transport(route_all)), mode));
@@ -2997,9 +3753,16 @@ async fn i2p_loop(
                 "inbound_tunnels_missing_secs": missing_tunnels.map(|m| m.for_secs),
             }))
             .await;
+        // Surface the first usable route quickly, then sample the running
+        // router at the normal cadence for diagnostics.
+        let poll = if s.phase == epix_i2p::I2pPhase::Starting {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
         tokio::select! {
             _ = shutdown.notified() => break,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = tokio::time::sleep(poll) => {}
         }
     }
 }
@@ -3386,31 +4149,31 @@ mod tests {
         // onion peer the 45s overlay bound.
         assert_eq!(dht_dial_timeout(&clearnet, false), std::time::Duration::from_secs(15));
         assert_eq!(dht_dial_timeout(&onion, false), std::time::Duration::from_secs(45));
-        // Tor-Always: every dial rides Tor, so a clearnet peer also gets 45s.
+        // An IP destination using a Tor exit also gets the overlay budget.
         assert_eq!(dht_dial_timeout(&clearnet, true), std::time::Duration::from_secs(45));
         assert_eq!(dht_dial_timeout(&onion, true), std::time::Duration::from_secs(45));
     }
 
     #[tokio::test]
-    async fn await_tor_routed_is_noop_outside_always_mode() {
+    async fn await_peer_route_is_noop_outside_always_mode() {
         let state = crate::AppState::new("test");
         let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
         // Not Always mode: proceed immediately even though Tor is not up (an
         // Enable/Disable node may dial clearnet).
-        assert!(super::await_tor_routed(&state, false, &shutdown).await);
+        assert!(super::await_peer_route(&state, false, &shutdown).await);
     }
 
     #[tokio::test]
-    async fn await_tor_routed_proceeds_once_tor_is_up() {
+    async fn await_peer_route_proceeds_once_tor_is_up() {
         let state = crate::AppState::new("test");
         state.set_tor_status(true, "Always").await;
         let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
         // Always mode with Tor up: the Tor-routed transport is live, so proceed.
-        assert!(super::await_tor_routed(&state, true, &shutdown).await);
+        assert!(super::await_peer_route(&state, true, &shutdown).await);
     }
 
     #[tokio::test]
-    async fn await_tor_routed_returns_false_on_shutdown_in_always_mode() {
+    async fn await_peer_route_returns_false_on_shutdown_in_always_mode() {
         let state = crate::AppState::new("test");
         // Tor never comes up. The gate blocks (never dials clearnet); a shutdown
         // releases it with false so the loop stops instead of leaking.
@@ -3420,7 +4183,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             sd.notify_waiters();
         });
-        assert!(!super::await_tor_routed(&state, true, &shutdown).await);
+        assert!(!super::await_peer_route(&state, true, &shutdown).await);
     }
 
     #[test]

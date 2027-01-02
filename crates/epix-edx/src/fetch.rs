@@ -484,10 +484,42 @@ pub async fn fetch_signed_bounded(
     inner_path: &str,
     max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
+    let req = Req::GetSigned { xite: xite.into(), inner_path: inner_path.into() };
+    signed_reply(conn, req, max_bytes, None)
+        .await?
+        .ok_or_else(|| proto_err("expected Signed body"))
+}
+
+/// Check an already verified root on a link with negotiated CONDITIONAL_ROOT.
+/// Only a valid proof returns None. A different body comes back in the same
+/// request and still needs the caller's ordinary signature verification.
+pub async fn check_root_bounded(
+    conn: &Conn,
+    xite: &str,
+    local: &[u8],
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if local.len() > max_bytes.min(MAX_SIGNED_BYTES) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local root exceeds signed body limit",
+        ));
+    }
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|_| std::io::Error::other("no OS entropy"))?;
+    let (check, proof) = crate::msg::root_challenge(xite, &nonce, local);
+    let req = Req::CheckRoot { xite: xite.into(), nonce, check: check.into() };
+    signed_reply(conn, req, max_bytes, Some(proof)).await
+}
+
+async fn signed_reply(
+    conn: &Conn,
+    req: Req,
+    max_bytes: usize,
+    expected: Option<blake3::Hash>,
+) -> std::io::Result<Option<Vec<u8>>> {
     let limit = max_bytes.min(MAX_SIGNED_BYTES);
-    let mut rx = conn
-        .request_stream(Req::GetSigned { xite: xite.into(), inner_path: inner_path.into() })
-        .await?;
+    let mut rx = conn.request_stream(req).await?;
     let mut out: Vec<u8> = Vec::new();
     let mut frames = 0usize;
     loop {
@@ -499,8 +531,14 @@ pub async fn fetch_signed_bounded(
                 }
                 out.extend_from_slice(&bytes);
                 if last {
-                    return Ok(out);
+                    return Ok(Some(out));
                 }
+            }
+            Some(FrameBody::Resp { last, resp: Resp::RootMatch { proof } }) => {
+                if last && frames == 0 && expected.is_some_and(|digest| digest == proof) {
+                    return Ok(None);
+                }
+                return Err(proto_err("invalid or unexpected root proof"));
             }
             Some(FrameBody::Resp { resp: Resp::Err { code, msg }, .. }) => {
                 return Err(remote_err(code, &msg))
@@ -530,6 +568,17 @@ pub async fn list_signed(
 ) -> std::io::Result<Vec<(String, u64, u64)>> {
     let request = Req::ListSigned { xite: xite.into(), since };
     signed_list_reply(conn, request, MAX_LIST_ENTRIES, MAX_REPLY_FRAMES).await
+}
+
+/// A foreground hint lookup shares the ordinary signed-list protocol but
+/// keeps at most two frames. A larger reply belongs to the regular sync.
+pub async fn recent_signed(
+    conn: &Conn,
+    xite: &str,
+    since: u64,
+) -> std::io::Result<Vec<(String, u64, u64)>> {
+    let request = Req::ListSigned { xite: xite.into(), since };
+    signed_list_reply(conn, request, 512, 2).await
 }
 
 /// Ask a peer advertising `caps::USER_PAGE` for one bounded directory page.
@@ -628,8 +677,12 @@ async fn store_many_items(
         }
         // insert_bytes re-verifies BLAKE3(bytes) == id; a lying
         // peer's blob fails here and is not counted.
+        // A timeout can drop this future while a blocking insert is still
+        // queued. Keep cleanup pending until the insert itself has finished.
+        let hold = store.hold_eviction_owned(id);
         let store = store.clone();
         let ok = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
             // A whole-blob insert must stay in the namespace the object was
             // reserved under: a shard pull that lands as one blob would
             // otherwise re-file its ciphertext as Plain, and the volunteer
@@ -728,6 +781,9 @@ pub async fn fetch_bitfield(conn: &Conn, obj: ObjId) -> std::io::Result<(u64, Gr
         Resp::Bitfield { size, runs } => {
             let bits = GroupBits::from_wire(&runs)
                 .ok_or_else(|| proto_err("malformed bitfield runs"))?;
+            if bits.ranges().last().is_some_and(|run| run.end > epix_blob::bitfield::group_count(size)) {
+                return Err(proto_err("bitfield exceeds object size"));
+            }
             Ok((size, bits))
         }
         Resp::Err { code, msg } => Err(remote_err(code, &msg)),
@@ -1047,6 +1103,46 @@ mod tests {
         drop(server);
     }
 
+    #[test]
+    fn cancelled_get_many_holds_queued_insert_until_it_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let data = test_data(1024);
+        let id = ObjId::of(&data);
+        runtime.block_on(async {
+            // Occupy the only worker so the insert cannot start before cancellation.
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || wait.recv());
+            let want = [id].into_iter().collect();
+            let mut got = Default::default();
+            let mut received = 0;
+            let mut insert = Box::pin(store_many_items(
+                &store, &want, vec![(id, data)], 1, &mut received, 1024, &mut got, None,
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut insert => panic!("insert completed while the worker was busy"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(insert);
+            assert!(!store.contains(id).unwrap());
+            assert_eq!(
+                store.delete_unowned(id).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // Drain the single worker past the detached insert.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+        });
+        assert!(store.delete_unowned(id).unwrap());
+        assert!(!store.contains(id).unwrap());
+    }
+
     /// A GetMany answer may only carry blobs we asked for. An unrequested
     /// blob still hashes to its own id, so insert_bytes would accept it and
     /// fsync attacker-chosen bytes into the slab.
@@ -1083,6 +1179,34 @@ mod tests {
         assert!(store.contains(want_id).unwrap(), "the requested blob landed");
         assert!(!store.contains(junk_id).unwrap(), "an unrequested blob must never be stored");
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn recent_signed_limits_entries_and_frames_independently() {
+        for (frames, per_frame) in [(1, 513), (3, 1), (2, 256)] {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (client, _incoming) = Conn::start(a, true);
+            let (server, mut incoming) = Conn::start(b, false);
+            let respond = async {
+                let inc = incoming.recv().await.unwrap();
+                for n in 1..=frames {
+                    let entries = vec![("content.json".to_owned(), 42, 100); per_frame];
+                    server.send(Frame {
+                        stream: inc.stream,
+                        body: FrameBody::Resp {
+                            last: n == frames,
+                            resp: Resp::SignedList { entries },
+                        },
+                    }).await.unwrap();
+                }
+            };
+            let (answer, ()) = tokio::join!(recent_signed(&client, "1Abc", 41), respond);
+            if frames == 2 {
+                assert_eq!(answer.unwrap().len(), 512);
+            } else {
+                assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            }
+        }
     }
 
     /// The peer decides when a streamed list ends, so a peer that never
@@ -1181,6 +1305,76 @@ mod tests {
         let got = fetch_signed(&client, "1Abc", "content.json").await.unwrap();
         assert_eq!(got, expect, "every chunk survives reassembly");
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn conditional_root_rejects_replays_echoes_and_mixed_frames() {
+        use crate::msg::root_challenge;
+        let (a, b) = tokio::io::duplex(4096);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, mut incoming) = Conn::start(b, false);
+        let root = b"verified root";
+        let mut previous = None;
+        for case in ["match", "replay", "echo", "forged", "wrong site", "partial", "mixed"] {
+            let send = async {
+                let inc = incoming.recv().await.unwrap();
+                let Req::CheckRoot { xite, nonce, check } = inc.req else {
+                    panic!("expected conditional root check");
+                };
+                let (digest, expected) = root_challenge(&xite, &nonce, root);
+                assert_eq!(digest, check);
+                let proof = match case {
+                    "match" => {
+                        previous = Some((nonce, expected));
+                        expected.into()
+                    }
+                    "replay" => {
+                        let (prior_nonce, prior_proof) = previous.unwrap();
+                        assert_ne!(nonce, prior_nonce);
+                        prior_proof.into()
+                    }
+                    "echo" => check,
+                    "forged" => [0; 32],
+                    "wrong site" => root_challenge("other", &nonce, root).1.into(),
+                    "partial" => expected.into(),
+                    "mixed" => {
+                        // Even an empty preceding chunk invalidates the proof.
+                        let resp = Resp::Signed { bytes: Vec::new() };
+                        let body = FrameBody::Resp { last: false, resp };
+                        server.send(Frame { stream: inc.stream, body }).await.unwrap();
+                        expected.into()
+                    }
+                    _ => unreachable!(),
+                };
+                let body = FrameBody::Resp {
+                    last: case != "partial",
+                    resp: Resp::RootMatch { proof },
+                };
+                server.send(Frame { stream: inc.stream, body }).await.unwrap();
+            };
+            let receive = check_root_bounded(&client, "forum", root, root.len());
+            let (result, ()) = tokio::join!(receive, send);
+            if case == "match" {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_get_signed_rejects_unsolicited_root_proofs() {
+        let (a, b) = tokio::io::duplex(4096);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, mut incoming) = Conn::start(b, false);
+        let send = async {
+            let inc = incoming.recv().await.unwrap();
+            assert!(matches!(inc.req, Req::GetSigned { .. }));
+            server.respond(inc.stream, Resp::RootMatch { proof: [0; 32] }).await.unwrap();
+        };
+        let receive = fetch_signed(&client, "forum", "content.json");
+        let (result, ()) = tokio::join!(receive, send);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

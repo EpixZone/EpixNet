@@ -28,6 +28,7 @@ const MODULES: &[(&str, &[u8])] = &[
     installer_module!("theme.sys.mjs"),
     installer_module!("welcome.sys.mjs"),
     installer_module!("xite-address.sys.mjs"),
+    installer_module!("browser-routing.sys.mjs"),
     (
         "distribution/epix-addon-installer/epix-address.js",
         include_bytes!("../assets/epix-address.js"),
@@ -327,6 +328,38 @@ fn check_channel_framework(resources: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+// Existing extensions can start before the install listener sees an update.
+// Firefox's policy covers those installations as well as optional grants.
+fn check_extension_policy(root: &Path) -> Result<(), String> {
+    const ERROR: &str = "The bundled Firefox extension policy is missing or changed. Reinstall the current EpixNet release before opening this profile.";
+    let bytes =
+        read_regular(&root.join("distribution/policies.json"), 1024 * 1024).map_err(|_| ERROR)?;
+    let policy: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
+    let settings = policy
+        .pointer("/policies/ExtensionSettings")
+        .and_then(Value::as_object)
+        .filter(|entries| entries.contains_key("*"))
+        .ok_or(ERROR)?;
+    // A per-ID entry replaces the wildcard and can explicitly allow permissions.
+    for entry in settings.values() {
+        let blocked = entry["blocked_permissions"].as_array().ok_or(ERROR)?;
+        let allowed = match entry.get("allowed_permissions") {
+            Some(value) => value.as_array().ok_or(ERROR)?.as_slice(),
+            None => &[],
+        };
+        if !blocked.iter().chain(allowed).all(Value::is_string)
+            || epix_ui::addons::BROWSER_ROUTING_PERMISSIONS
+                .iter()
+                .any(|&name| {
+                    !blocked.iter().any(|p| p == name) || allowed.iter().any(|p| p == name)
+                })
+        {
+            return Err(ERROR.into());
+        }
+    }
+    Ok(())
+}
+
 fn check_firefox_resources(firefox: &Path) -> Result<(), String> {
     let root = resources(firefox)?;
     for (relative, expected) in MODULES {
@@ -334,6 +367,7 @@ fn check_firefox_resources(firefox: &Path) -> Result<(), String> {
             return Err("The trusted extension manager is missing or changed. Reinstall the current EpixNet release before opening this profile.".into());
         }
     }
+    check_extension_policy(&root)?;
     let ini = String::from_utf8(read_regular(&root.join("application.ini"), 65536)?)
         .map_err(|_| "Invalid Firefox version metadata.")?;
     let version = ini
@@ -487,6 +521,14 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, bytes).unwrap();
         }
+        std::fs::write(
+            root.join("distribution/policies.json"),
+            serde_json::json!({"policies":{"ExtensionSettings":{"*":{
+                "blocked_permissions":epix_ui::addons::BROWSER_ROUTING_PERMISSIONS
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
         std::fs::write(root.join("application.ini"), "[App]\nVersion=153.4.0\n").unwrap();
         std::fs::write(
             root.join("defaults/pref/channel-prefs.js"),
@@ -497,6 +539,29 @@ mod tests {
         std::fs::create_dir_all(profile.join("epix-addons")).unwrap();
         std::fs::write(profile.join("epix-addons/mirror.json"), serde_json::json!({"protocol":1,"profile_id":"a".repeat(64),"managed":[],"pending":null}).to_string()).unwrap();
         (temp, firefox, profile)
+    }
+    #[test]
+    fn bundled_policy_must_cover_existing_extensions_and_per_id_overrides() {
+        let (_temp, firefox, _) = fixture();
+        let root = resources(&firefox).unwrap();
+        let path = root.join("distribution/policies.json");
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let valid = policy["policies"]["ExtensionSettings"]["*"].clone();
+        let custom = "example@example.invalid";
+        policy["policies"]["ExtensionSettings"][custom] = valid.clone();
+        policy["policies"]["Certificates"]["Install"] = serde_json::json!(["epix-ca.pem"]);
+        std::fs::write(&path, policy.to_string()).unwrap();
+        assert!(check_extension_policy(&root).is_ok());
+        for key in ["*", custom] {
+            for field in ["blocked_permissions", "allowed_permissions"] {
+                policy["policies"]["ExtensionSettings"][key][field] = serde_json::json!(["proxy"]);
+                std::fs::write(&path, policy.to_string()).unwrap();
+                assert!(check_extension_policy(&root).is_err());
+                policy["policies"]["ExtensionSettings"][key] = valid.clone();
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        assert!(check_firefox_resources(&firefox).is_err());
     }
     #[test]
     fn launch_requires_all_fixed_resources_and_supported_engine() {

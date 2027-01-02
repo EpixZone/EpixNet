@@ -34,7 +34,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::bitfield::{group_count, groups_for_bytes, GroupBits, GROUP_BYTES};
 use crate::verified::{self, outboard_size, OutboardBytes};
+use crate::partial::{set_sparse_len, MAX_DENSE_RESERVATION};
 use crate::{Ns, ObjId};
+
+mod manifest_batch;
+pub use manifest_batch::SmallManifestBatch;
+mod staged_outboard;
+use staged_outboard::StagedOutboard;
 
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
 const SLABS: TableDefinition<u32, &[u8]> = TableDefinition::new("slabs");
@@ -65,24 +71,14 @@ const FEED_OWNERS: TableDefinition<&[u8], u8> = TableDefinition::new("feed_owner
 const SCHEMA_VERSION: u64 = 2;
 static STORE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Hard ceiling on a declared object size. [`Store::ensure_sparse`] takes
-/// the size from an untrusted publisher's manifest before any peer has
-/// proven the object exists, so the reservation it makes must be bounded.
-pub const MAX_OBJECT_BYTES: u64 = 64 << 30;
+/// The signed manifest and regular-file APIs use nonnegative i64 lengths.
+pub const MAX_OBJECT_BYTES: u64 = i64::MAX as u64;
 
-/// Ceiling on the store's outstanding reservation: the sum, over sparse
-/// records, of the declared bytes no peer has sent yet.
-///
-/// The quota charges held bytes, never the declared size, so one bogus
-/// manifest entry cannot wipe the cache. But [`Store::ensure_sparse`]
-/// pre-sizes the file pair with `set_len`, and that is a free hole only on
-/// filesystems that support one: on NTFS the clusters are really allocated,
-/// so unfilled reservations consume disk the quota cannot see. Bounding
-/// them keeps "enforce_quota bounds total disk" true there too. The floor is
-/// [`MAX_OBJECT_BYTES`]: anything lower would reclaim a single legal
-/// max-size fetch while it is still running. Reclaim is LRU, so a
-/// reservation that is making progress is the last one considered.
-pub const MAX_RESERVED_BYTES: u64 = 2 * MAX_OBJECT_BYTES;
+/// The outstanding reservation budget applies to disk that could actually
+/// be preallocated. For larger objects we require sparse backing and still
+/// charge one full reservation, so many stalled claims remain bounded.
+/// Verified bytes are charged in full by the ordinary cache quota.
+pub const MAX_RESERVED_BYTES: u64 = 2 * MAX_DENSE_RESERVATION;
 
 /// Where an object's bytes live.
 ///
@@ -426,8 +422,8 @@ pub struct Store {
     /// completing `enforce_quota` could evict the bytes another just spent
     /// an hour fetching. In-memory deliberately: a crash drops every hold,
     /// the object is ordinary cache again, and the file re-checks as
-    /// missing and refetches. Only eviction consults this; an explicit
-    /// `remove` (the user deleting content) still proceeds.
+    /// missing and refetches. Manifest cleanup also waits for active
+    /// transfers. An explicit `remove` (the user deleting content) still proceeds.
     evict_holds: Mutex<HashMap<ObjId, usize>>,
     /// Narrow per-object serialization for source-preserving location
     /// transitions. Weak entries disappear once the final caller drops its
@@ -475,12 +471,21 @@ impl Drop for SparseWriteGuard<'_> {
 /// One live hold keeping an object out of eviction while it lives (see
 /// `Store::evict_holds`). Counted, so overlapping fetches of the same object
 /// each hold independently. Releases on drop, error paths included.
-pub struct EvictionHold<'a> {
-    store: &'a Store,
+pub struct EvictionGuard<S: std::ops::Deref<Target = Store>> {
+    store: S,
     id: ObjId,
 }
 
-impl Drop for EvictionHold<'_> {
+pub type EvictionHold<'a> = EvictionGuard<&'a Store>;
+
+impl<S: std::ops::Deref<Target = Store>> EvictionGuard<S> {
+    fn new(store: S, id: ObjId) -> Self {
+        *store.evict_holds.lock().expect("evict_holds").entry(id).or_insert(0) += 1;
+        Self { store, id }
+    }
+}
+
+impl<S: std::ops::Deref<Target = Store>> Drop for EvictionGuard<S> {
     fn drop(&mut self) {
         let mut holds = self.store.evict_holds.lock().expect("evict_holds");
         if let Some(n) = holds.get_mut(&self.id) {
@@ -693,25 +698,6 @@ impl Store {
         self.root.join("sparse").join(format!("{id}.obao"))
     }
 
-    fn install_outboard_atomic(&self, id: ObjId, data: &[u8]) -> io::Result<()> {
-        let destination = self.obao_path(id);
-        let temporary = store_temp_path(&destination, "outboard")?;
-        let result = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
-            replace_file_atomic(&temporary, &destination)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
-    }
-
     /// The relative path recorded for an [`Loc::Extern`] object, if any.
     fn extern_rel(&self, id: ObjId) -> io::Result<Option<String>> {
         let txn = self.db.begin_read().map_err(db_err)?;
@@ -778,7 +764,9 @@ impl Store {
     /// directory can be replaced by a symlink after manifest verification.
     fn open_xite_file(&self, path: &std::path::Path) -> io::Result<File> {
         let relative = normalized_extern_rel(self.rel_of(path)?)?;
-        open_regular_beneath(self.xite_root()?, &relative)
+        let file = open_regular_beneath(self.xite_root()?, &relative)?;
+        crate::partial::require_complete(&file)?;
+        Ok(file)
     }
 
     fn xite_file_exists(&self, path: &std::path::Path) -> io::Result<bool> {
@@ -798,7 +786,9 @@ impl Store {
         let relative = self.extern_rel(id)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("no extern path for {id}"))
         })?;
-        open_regular_beneath(self.xite_root()?, &normalized_extern_rel(relative)?)
+        let file = open_regular_beneath(self.xite_root()?, &normalized_extern_rel(relative)?)?;
+        crate::partial::require_complete(&file)?;
+        Ok(file)
     }
 
     fn open_data_file(&self, id: ObjId, rec: &ObjRecord) -> io::Result<File> {
@@ -959,10 +949,17 @@ impl Store {
 
     fn object_mutation_lock(&self, id: ObjId) -> Arc<Mutex<()>> {
         let mut locks = self.object_mutation_locks.lock().expect("object_mutation_locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        Self::mutation_lock_for(&mut locks, id)
+    }
+
+    fn mutation_lock_for(
+        locks: &mut HashMap<ObjId, Weak<Mutex<()>>>,
+        id: ObjId,
+    ) -> Arc<Mutex<()>> {
         if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
             return lock;
         }
-        locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = Arc::new(Mutex::new(()));
         locks.insert(id, Arc::downgrade(&lock));
         lock
@@ -1052,7 +1049,7 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(&sparse)?;
-        data.set_len(size)?;
+        set_sparse_len(&data, size)?;
         data.sync_all()?;
         let obao = OpenOptions::new()
             .create(true)
@@ -1060,7 +1057,7 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(&outboard)?;
-        obao.set_len(outboard_size(size))?;
+        set_sparse_len(&obao, outboard_size(size))?;
         obao.sync_all()?;
         sync_directory_entry(self.root.join("sparse").as_path())
     }
@@ -1248,138 +1245,8 @@ impl Store {
             }
         }
 
-        let mut open = self.open_slab.lock().expect("slab lock");
-        let (slab, off) = (open.0, open.1);
-        let slab_path = self.slab_path(slab);
-        let slab_existed = slab_path.exists();
-        let mut f = OpenOptions::new().create(true).append(true).open(&slab_path)?;
-        if f.metadata()?.len() != off {
-            // A runtime-discovered torn slab can be physically shorter than
-            // its committed tracked length. Restore the append position
-            // before recording this verified repair at `off`.
-            f.set_len(off)?;
-            f.sync_data()?;
-        }
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_data()) {
-            // Torn append (e.g. disk full): shrink the slab back to the
-            // pre-write offset so the next insert is not mis-addressed.
-            let _ = f.set_len(off);
-            let _ = f.sync_data();
-            return Err(e);
-        }
-        if !slab_existed {
-            sync_directory_entry(self.root.join("slabs").as_path())?;
-        }
-        let new_len = off + bytes.len() as u64;
-
-        let txn = self.db.begin_write().map_err(db_err)?;
-        let previous;
-        {
-            let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
-            previous = objects
-                .get(id.0.as_slice())
-                .map_err(db_err)?
-                .map(|guard| dec::<ObjRecord>(guard.value()))
-                .transpose()?;
-            let rec = ObjRecord {
-                size: bytes.len() as u64,
-                ns: ns_to_u8(ns),
-                loc: Loc::Slab { slab, off },
-                present: Vec::new(),
-                refcount: previous.as_ref().map(|record| record.refcount).unwrap_or(0),
-                last_access: previous
-                    .as_ref()
-                    .map(|record| record.last_access.max(now))
-                    .unwrap_or(now),
-            };
-            objects
-                .insert(id.0.as_slice(), enc(&rec).as_slice())
-                .map_err(db_err)?;
-            if previous
-                .as_ref()
-                .is_some_and(|record| matches!(record.loc, Loc::Extern))
-            {
-                Self::put_extern_in(&txn, id, None)?;
-            }
-
-            let mut slabs = txn.open_table(SLABS).map_err(db_err)?;
-            let mut m: SlabMeta = slabs
-                .get(slab)
-                .map_err(db_err)?
-                .map(|g| dec(g.value()))
-                .transpose()?
-                .unwrap_or_default();
-            m.len = new_len;
-            if let Some(ObjRecord {
-                loc: Loc::Slab { slab: old_slab, .. },
-                size: old_size,
-                ..
-            }) = previous.as_ref()
-            {
-                if *old_slab == slab {
-                    m.dead = m.dead.saturating_add(*old_size);
-                } else {
-                    let mut old: SlabMeta = slabs
-                        .get(*old_slab)
-                        .map_err(db_err)?
-                        .map(|guard| dec(guard.value()))
-                        .transpose()?
-                        .unwrap_or_default();
-                    old.dead = old.dead.saturating_add(*old_size);
-                    slabs
-                        .insert(*old_slab, enc(&old).as_slice())
-                        .map_err(db_err)?;
-                }
-            }
-            if m.len >= self.cfg.slab_seal_bytes {
-                m.sealed = true;
-                slabs.insert(slab + 1, enc(&SlabMeta::default()).as_slice()).map_err(db_err)?;
-            }
-            slabs.insert(slab, enc(&m).as_slice()).map_err(db_err)?;
-        }
-        let next_open = if new_len >= self.cfg.slab_seal_bytes {
-            (slab + 1, 0)
-        } else {
-            (slab, new_len)
-        };
-        if let Err(commit_error) = txn.commit().map_err(db_err) {
-            match self.get_record(id) {
-                Ok(Some(record))
-                    if record.loc == (Loc::Slab { slab, off })
-                        && record.size == bytes.len() as u64 =>
-                {
-                    // The new row is visible, but the failed commit did not
-                    // prove it durable. Keep every prior backing intact and
-                    // return the original error. A later idempotent insert can
-                    // verify this row and finish cleanup.
-                    *open = next_open;
-                }
-                Ok(_) => {
-                    // A successful status read proves this process still sees
-                    // the prior row. Roll back only the unindexed append.
-                    if f.set_len(off).and_then(|()| f.sync_data()).is_err() {
-                        let recovery =
-                            self.book_dead_slab_append(slab, new_len, bytes.len() as u64);
-                        *open = next_open;
-                        if let Err(recovery_error) = recovery {
-                            return Err(io::Error::other(format!(
-                                "{commit_error}; could not record failed slab append: {recovery_error}"
-                            )));
-                        }
-                    }
-                }
-                Err(_) => {
-                    // The outcome is unknown. Never truncate bytes that a
-                    // durable row may name. Stop appending to this slab for
-                    // this process. Startup will reconcile its physical tail
-                    // against the committed metadata.
-                    *open = (slab.saturating_add(1), 0);
-                }
-            }
-            return Err(commit_error);
-        }
-        *open = next_open;
-        if let Some(previous) = previous {
+        self.append_verified(&[(id, bytes)], ns, now)?;
+        if let Some(previous) = existing {
             match previous.loc {
                 Loc::Sparse => {
                     let _ = remove_file_durable(&self.sparse_path(id));
@@ -1423,6 +1290,38 @@ impl Store {
         Ok(metadata.len())
     }
 
+    fn missing_or_damaged_backing(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+        )
+    }
+
+    fn can_reuse_for_adoption(&self, id: ObjId, rec: &ObjRecord) -> io::Result<bool> {
+        if !rec.is_complete() {
+            return Ok(false);
+        }
+        match rec.loc {
+            Loc::Slab { slab, off } => match self.read_slab(slab, off, rec.size) {
+                Ok(stored) => Ok(verified::verify_whole(&stored, id)),
+                Err(error) if Self::missing_or_damaged_backing(&error) => Ok(false),
+                Err(error) => Err(error),
+            },
+            Loc::Sparse => {
+                let path = self.sparse_path(id);
+                match verify_complete_file(id, rec.size, &path) {
+                    Ok(()) => {
+                        self.install_outboard_from_path(id, rec.size, &path)?;
+                        Ok(true)
+                    }
+                    Err(error) if Self::missing_or_damaged_backing(&error) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Loc::Extern => self.extern_still_matches(id, rec),
+        }
+    }
+
     /// Adopt a COMPLETE file already in the xite tree as this object: the
     /// file stays exactly where it is and becomes the object's canonical
     /// bytes, and the store keeps only the outboard computed by streaming
@@ -1454,51 +1353,7 @@ impl Store {
         let rel = self.rel_of(path)?;
         let existing = self.get_record(id)?;
         if let Some(rec) = existing.as_ref() {
-            let valid = if rec.is_complete() {
-                match rec.loc {
-                    Loc::Slab { slab, off } => match self.read_slab(slab, off, rec.size) {
-                        Ok(stored) => verified::verify_whole(&stored, id),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound
-                                    | io::ErrorKind::UnexpectedEof
-                                    | io::ErrorKind::InvalidData
-                            ) =>
-                        {
-                            false
-                        }
-                        Err(error) => return Err(error),
-                    },
-                    Loc::Sparse => {
-                        match verify_complete_file(id, rec.size, &self.sparse_path(id)) {
-                            Ok(()) => {
-                                self.install_outboard_from_path(
-                                    id,
-                                    rec.size,
-                                    &self.sparse_path(id),
-                                )?;
-                                true
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::NotFound
-                                        | io::ErrorKind::UnexpectedEof
-                                        | io::ErrorKind::InvalidData
-                                ) =>
-                            {
-                                false
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Loc::Extern => self.extern_still_matches(id, rec)?,
-                }
-            } else {
-                false
-            };
-            if valid {
+            if self.can_reuse_for_adoption(id, rec)? {
                 if matches!(rec.loc, Loc::Extern) {
                     self.cleanup_sparse_duplicate_after_extern(id)?;
                 }
@@ -1512,7 +1367,7 @@ impl Store {
         let source = self.open_xite_file(path)?;
         let meta = source.metadata()?;
         let size = meta.len();
-        let ob = OutboardBytes::from_reader(io::BufReader::new(source), size)?;
+        let ob = StagedOutboard::new(&self.obao_path(id), source, size)?;
         if ob.root != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1539,7 +1394,7 @@ impl Store {
             None
         };
         let outboard_existed = self.obao_path(id).exists();
-        self.install_outboard_atomic(id, &ob.data)?;
+        ob.install()?;
         match self.commit_extern(id, ns, size, &rel, now, Some(&meta)) {
             Ok(inserted) => {
                 if sparse_write.is_some() {
@@ -1596,14 +1451,14 @@ impl Store {
         // Re-verify the TREE copy against the object id before trusting it:
         // the sparse copy is the one we know verified, and the file may have
         // been edited since it was written.
-        let ob = OutboardBytes::from_reader(io::BufReader::new(source), rec.size)?;
+        let ob = StagedOutboard::new(&self.obao_path(id), source, rec.size)?;
         if ob.root != id {
             return Ok(0);
         }
         // The sparse record may be complete while its outboard is missing or
         // torn after a crash. The verified tree copy gives us an exact fresh
         // outboard. Install it durably before exposing the extern row.
-        self.install_outboard_atomic(id, &ob.data)?;
+        ob.install()?;
         let freed = rec.held();
         // Guarded like `materialize`: no delete path may unlink the sparse
         // file between the swap and our own removal of it.
@@ -1697,6 +1552,7 @@ impl Store {
             Some(&src),
             rec.size,
             id,
+            &self.obao_path(id),
         )
         .map_err(|error| {
             io::Error::new(
@@ -1708,7 +1564,7 @@ impl Store {
                 ),
             )
         })?;
-        self.install_outboard_atomic(id, &outboard.data)?;
+        outboard.install()?;
         if let Err(error) = self.commit_extern(id, u8_to_ns(rec.ns), rec.size, &rel, now, None) {
             // redb may have made the commit durable before reporting an I/O
             // error. Keep both verified copies so the idempotent retry can
@@ -1784,6 +1640,7 @@ impl Store {
                         None,
                         rec.size,
                         id,
+                        &self.obao_path(id),
                     )?;
                     return Ok(());
                 }
@@ -2228,8 +2085,7 @@ impl Store {
     ) -> io::Result<()> {
         let file = self.open_xite_file(path)?;
         let size = file.metadata()?.len();
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(file), size)?;
-        if outboard.root != id {
+        if ObjId::hash_reader(file, |_| {})? != (id, size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", path.display()),
@@ -2715,14 +2571,14 @@ impl Store {
                 return Err(error);
             }
         }
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(File::open(&sparse)?), rec.size)?;
+        let outboard = StagedOutboard::new(&self.obao_path(id), File::open(&sparse)?, rec.size)?;
         if outboard.root != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", sparse.display()),
             ));
         }
-        self.install_outboard_atomic(id, &outboard.data)?;
+        outboard.install()?;
 
         let txn = self.db.begin_write().map_err(db_err)?;
         {
@@ -2849,6 +2705,24 @@ impl Store {
         Ok(ExternRetirement::Retired)
     }
 
+    // A crash can leave a sparse copy beside the staged source, or as
+    // the only copy after a legacy rename. Check it before either retry.
+    fn rollback_sparse_is_valid(
+        &self,
+        id: ObjId,
+        rec: &ObjRecord,
+        sparse: &Path,
+    ) -> io::Result<bool> {
+        if !sparse.is_file() {
+            return Ok(false);
+        }
+        match self.verify_extern_bytes_at(id, rec, sparse) {
+            Ok(()) => Ok(true),
+            Err(error) if Self::missing_or_damaged_backing(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Roll an owned staged extern back into the sparse store.
     ///
     /// The staged source stays intact until the sparse row commits. A hard
@@ -2871,24 +2745,7 @@ impl Store {
         let rec = self.required(id)?;
         if matches!(rec.loc, Loc::Sparse) {
             let sparse = self.sparse_path(id);
-            let sparse_valid = if sparse.is_file() {
-                match self.verify_extern_bytes_at(id, &rec, &sparse) {
-                    Ok(()) => true,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::InvalidData
-                                | io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        false
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                false
-            };
+            let sparse_valid = self.rollback_sparse_is_valid(id, &rec, &sparse)?;
             if !sparse_valid && self.xite_file_exists(staged)? {
                 self.verify_extern_bytes_at(id, &rec, staged)?;
                 if let Some(parent) = sparse.parent() {
@@ -2934,27 +2791,7 @@ impl Store {
             ));
         }
         let sparse = self.sparse_path(id);
-        let prepared_sparse = if sparse.is_file() {
-            // A crash can leave this copy beside the staged source with the
-            // old source-preserving order, or as the only copy after the
-            // legacy rename order. Both are the same pending DB transition.
-            match self.verify_extern_bytes_at(id, &rec, &sparse) {
-                Ok(()) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::InvalidData
-                            | io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    false
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
-        };
+        let prepared_sparse = self.rollback_sparse_is_valid(id, &rec, &sparse)?;
         if !prepared_sparse {
             self.verify_extern_bytes_at(id, &rec, staged)?;
         }
@@ -3062,8 +2899,7 @@ impl Store {
                 ),
             ));
         }
-        let ob = OutboardBytes::from_reader(io::BufReader::new(file), size)?;
-        if ob.root != id {
+        if ObjId::hash_reader(file, |_| {})? != (id, size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", path.display()),
@@ -3085,14 +2921,14 @@ impl Store {
                 format!("{} has an unexpected size", path.display()),
             ));
         }
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(file), size)?;
+        let outboard = StagedOutboard::new(&self.obao_path(id), file, size)?;
         if outboard.root != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", path.display()),
             ));
         }
-        self.install_outboard_atomic(id, &outboard.data)
+        outboard.install()
     }
 
     /// Commit the record + path row for an extern object in one txn, so a
@@ -3221,76 +3057,7 @@ impl Store {
                 }
                 return Ok(());
             }
-            let claimed = rec.bits();
-            let writers = self.sparse_writers.lock().expect("sparse_writers");
-            let writer_active = writers.contains_key(&id);
-            if rec.size != size || rec.ns != requested_ns {
-                if writer_active {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "sparse object {id} has size/namespace {}/{}, requested {size}/{requested_ns}, while it is being written",
-                            rec.size, rec.ns,
-                        ),
-                    ));
-                }
-                // An unfinished record's size and namespace came from whichever
-                // manifest reserved it first, possibly another xite's hostile
-                // one. Until the root verifies they prove nothing, so they must
-                // not lock out a different reservation of the same object.
-                if !claimed.is_empty() && rec.size == size {
-                    // Same size, so the verified groups stay valid. The
-                    // namespace is accounting, and a Plain reader takes
-                    // precedence; the backing checks below still run.
-                    if ns == Ns::Plain {
-                        self.update_record(id, |current| current.ns = requested_ns)?;
-                    }
-                } else {
-                    if !claimed.is_empty() {
-                        // Another size is another tree. Drop the groups first,
-                        // so a crash in between leaves an empty row to repair.
-                        self.update_record(id, |current| current.present.clear())?;
-                    }
-                    self.prepare_empty_sparse_backing(id, size)?;
-                    self.update_record(id, |current| {
-                        current.size = size;
-                        current.ns = requested_ns;
-                        current.present.clear();
-                        current.last_access = current.last_access.max(now);
-                    })?;
-                    return Ok(());
-                }
-            }
-            let backing_exact = backing_length(&self.sparse_path(id))? == Some(size)
-                && backing_length(&self.obao_path(id))? == Some(outboard_size(size));
-            if claimed.is_empty() {
-                if writer_active {
-                    return Ok(());
-                }
-                self.prepare_empty_sparse_backing(id, size)?;
-                if rec.last_access < now {
-                    self.touch(id, now)?;
-                }
-                return Ok(());
-            }
-            if backing_exact {
-                return Ok(());
-            }
-            if writer_active {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("sparse object {id} is being written while its backing is repaired"),
-                ));
-            }
-            // Claimed groups backed by a missing or wrong-length file pair
-            // cannot be trusted. Reset the backing and present set in place,
-            // preserving typed manifest/feed ownership and its reference.
-            self.update_record(id, |current| {
-                current.present.clear();
-                current.last_access = current.last_access.max(now);
-            })?;
-            self.prepare_empty_sparse_backing(id, size)?;
-            return Ok(());
+            return self.ensure_existing_sparse(id, &rec, ns, size, now);
         }
         let writers = self.sparse_writers.lock().expect("sparse_writers");
         if writers.contains_key(&id) {
@@ -3301,6 +3068,89 @@ impl Store {
         }
         self.prepare_empty_sparse_backing(id, size)?;
         self.insert_empty_sparse_record_if_absent(id, requested_ns, size, now)
+    }
+
+    // The caller holds the object's mutation lock. Keep the writers lock
+    // through both the reservation change and the backing-file checks.
+    fn ensure_existing_sparse(
+        &self,
+        id: ObjId,
+        rec: &ObjRecord,
+        ns: Ns,
+        size: u64,
+        now: u64,
+    ) -> io::Result<()> {
+        let requested_ns = ns_to_u8(ns);
+        let claimed = rec.bits();
+        let writers = self.sparse_writers.lock().expect("sparse_writers");
+        let writer_active = writers.contains_key(&id);
+        if rec.size != size || rec.ns != requested_ns {
+            if writer_active {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "sparse object {id} has size/namespace {}/{}, requested {size}/{requested_ns}, while it is being written",
+                        rec.size, rec.ns,
+                    ),
+                ));
+            }
+            // An unfinished record's size and namespace came from whichever
+            // manifest reserved it first, possibly another xite's hostile
+            // one. Until the root verifies they prove nothing, so they must
+            // not lock out a different reservation of the same object.
+            if !claimed.is_empty() && rec.size == size {
+                // Same size, so the verified groups stay valid. The
+                // namespace is accounting, and a Plain reader takes
+                // precedence; the backing checks below still run.
+                if ns == Ns::Plain {
+                    self.update_record(id, |current| current.ns = requested_ns)?;
+                }
+            } else {
+                if !claimed.is_empty() {
+                    // Another size is another tree. Drop the groups first,
+                    // so a crash in between leaves an empty row to repair.
+                    self.update_record(id, |current| current.present.clear())?;
+                }
+                self.prepare_empty_sparse_backing(id, size)?;
+                self.update_record(id, |current| {
+                    current.size = size;
+                    current.ns = requested_ns;
+                    current.present.clear();
+                    current.last_access = current.last_access.max(now);
+                })?;
+                return Ok(());
+            }
+        }
+        let backing_exact = backing_length(&self.sparse_path(id))? == Some(size)
+            && backing_length(&self.obao_path(id))? == Some(outboard_size(size));
+        if claimed.is_empty() {
+            if writer_active {
+                return Ok(());
+            }
+            self.prepare_empty_sparse_backing(id, size)?;
+            if rec.last_access < now {
+                self.touch(id, now)?;
+            }
+            return Ok(());
+        }
+        if backing_exact {
+            return Ok(());
+        }
+        if writer_active {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("sparse object {id} is being written while its backing is repaired"),
+            ));
+        }
+        // Claimed groups backed by a missing or wrong-length file pair
+        // cannot be trusted. Reset the backing and present set in place,
+        // preserving typed manifest/feed ownership and its reference.
+        self.update_record(id, |current| {
+            current.present.clear();
+            current.last_access = current.last_access.max(now);
+        })?;
+        self.prepare_empty_sparse_backing(id, size)?;
+        Ok(())
     }
 
     /// Decode a verified slice into a sparse object: data lands at its
@@ -3521,10 +3371,45 @@ impl Store {
     /// only the range from disk, so a media seek never materializes the whole
     /// file.
     pub fn read_range(&self, id: ObjId, start: u64, len: u64, now: u64) -> io::Result<Vec<u8>> {
+        self.read_range_inner(id, start, len, now, None)
+    }
+
+    /// Require an exact range of the signed size. Even a partially downloaded
+    /// sparse object must prove the groups again from the bytes returned.
+    pub fn read_verified_range(
+        &self,
+        id: ObjId,
+        size: u64,
+        range: Range<u64>,
+        now: u64,
+    ) -> io::Result<Vec<u8>> {
+        if range.is_empty() || range.end > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "range exceeds signed size"));
+        }
+        self.read_range_inner(id, range.start, range.end - range.start, now, Some(size))
+    }
+
+    fn read_range_inner(
+        &self,
+        id: ObjId,
+        start: u64,
+        len: u64,
+        now: u64,
+        signed_size: Option<u64>,
+    ) -> io::Result<Vec<u8>> {
         let rec = self.required(id)?;
+        if signed_size.is_some_and(|size| rec.size != size) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "object size mismatch"));
+        }
         let end = start.saturating_add(len).min(rec.size);
         if start >= rec.size || end <= start {
             return Ok(Vec::new());
+        }
+        if rec.loc == Loc::Sparse && !rec.bits().contains_all(&groups_for_bytes(&(start..end))) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{id} range [{start},{end}) not present"),
+            ));
         }
         let bytes = match rec.loc {
             Loc::Slab { slab, off } => {
@@ -3538,25 +3423,13 @@ impl Store {
                 copy_verified_file_range(&f, off, rec.size, id, start..end, &mut bytes, || Ok(()))?;
                 bytes
             }
-            Loc::Sparse => {
-                let groups = crate::bitfield::groups_for_bytes(&(start..end));
-                if !rec.bits().contains_all(&groups) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("{id} range [{start},{end}) not present"),
-                    ));
-                }
-                // An extern object reads through to the xite file. If the
-                // user deleted or replaced it, this open (or the short read
-                // below) fails, the caller refetches, and `revalidate`
-                // retires the stale record - the same stance a sparse file
-                // torn by a crash gets.
+            Loc::Sparse if signed_size.is_none() => {
                 let f = self.open_data_file(id, &rec)?;
                 let mut buf = vec![0u8; (end - start) as usize];
                 positioned_io::ReadAt::read_exact_at(&f, start, &mut buf)?;
                 buf
             }
-            Loc::Extern => {
+            Loc::Sparse | Loc::Extern => {
                 // Encode validates the exact chunk groups while reading them
                 // from the mutable xite file. Decode then returns bytes from
                 // that same verified slice. This avoids both a check/use
@@ -3811,6 +3684,20 @@ impl Store {
     /// `WouldBlock`, so an authority reconciliation can retry without losing
     /// its durable cleanup receipt.
     pub fn release_manifest_and_delete_unowned(&self, id: ObjId) -> io::Result<bool> {
+        self.delete_unowned_inner(id, true)
+    }
+
+    /// Retire a cached object after its final declaration disappears. This
+    /// includes partial downloads that never acquired a manifest claim.
+    /// Returns false for an absent or referenced object and never releases
+    /// an owner. A live writer or eviction hold returns `WouldBlock` for retry.
+    /// The caller owns any Xite file backing an extern row and must decide
+    /// separately whether that path is safe to unlink.
+    pub fn delete_unowned(&self, id: ObjId) -> io::Result<bool> {
+        self.delete_unowned_inner(id, false)
+    }
+
+    fn delete_unowned_inner(&self, id: ObjId, release_manifest: bool) -> io::Result<bool> {
         let _externs = self.extern_mutation_gate.read().expect("extern mutation");
         let object_lock = self.object_mutation_lock(id);
         let _object = object_lock.lock().expect("object mutation");
@@ -3829,93 +3716,105 @@ impl Store {
             ));
         }
 
+        // The row must disappear before its files do. Retry both names even
+        // when a previous pass committed the deletion but failed to unlink.
+        // Keep the object and writer guards through both filesystem calls.
+        let unlink = || {
+            let data = remove_file_durable(&self.sparse_path(id));
+            let proof = remove_file_durable(&self.obao_path(id));
+            data.and(proof)
+        };
         let txn = self.db.begin_write().map_err(db_err)?;
         let deleted = {
             let mut owners = txn.open_table(MANIFEST_OWNERS).map_err(db_err)?;
-            if owners
+            let manifest_owned = owners.get(id.0.as_slice()).map_err(db_err)?.is_some();
+            // A late range completion must never release a fresh claim.
+            if manifest_owned && !release_manifest {
+                return Ok(false);
+            }
+            let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
+            let record = objects
                 .get(id.0.as_slice())
                 .map_err(db_err)?
-                .is_none()
-            {
-                None
-            } else {
-                let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
-                let record = objects
-                    .get(id.0.as_slice())
-                    .map_err(db_err)?
-                    .map(|guard| dec::<ObjRecord>(guard.value()))
-                    .transpose()?;
-                let Some(mut record) = record else {
+                .map(|guard| dec::<ObjRecord>(guard.value()))
+                .transpose()?;
+            let Some(mut record) = record else {
+                drop(objects);
+                if manifest_owned {
                     owners.remove(id.0.as_slice()).map_err(db_err)?;
-                    drop(objects);
                     drop(owners);
                     txn.commit().map_err(db_err)?;
+                } else {
+                    drop(owners);
+                    drop(txn);
+                }
+                unlink()?;
+                return Ok(false);
+            };
+            if release_manifest {
+                // Never apply an old release to a newly downloaded object.
+                if !manifest_owned {
                     return Ok(false);
-                };
-                if record.refcount == 0 {
-                    return Err(io::Error::new(
+                }
+                record.refcount = record.refcount.checked_sub(1).ok_or_else(|| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("manifest-owned object {id} has zero references"),
+                    )
+                })?;
+                owners.remove(id.0.as_slice()).map_err(db_err)?;
+            } else if record.refcount != 0 {
+                return Ok(false);
+            }
+            let feed_owned = txn
+                .open_table(FEED_OWNERS)
+                .map_err(db_err)?
+                .get(id.0.as_slice())
+                .map_err(db_err)?
+                .is_some();
+            if record.refcount == 0 {
+                if feed_owned {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("feed-owned object {id} would lose its final reference"),
                     ));
                 }
-                record.refcount -= 1;
-                let feed_owned = txn
-                    .open_table(FEED_OWNERS)
-                    .map_err(db_err)?
-                    .get(id.0.as_slice())
-                    .map_err(db_err)?
-                    .is_some();
-                if record.refcount == 0 {
-                    if feed_owned {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("feed-owned object {id} would lose its final reference"),
-                        ));
+                objects.remove(id.0.as_slice()).map_err(db_err)?;
+                if let Loc::Slab { slab, .. } = record.loc {
+                    let mut slabs = txn.open_table(SLABS).map_err(db_err)?;
+                    let meta = slabs
+                        .get(slab)
+                        .map_err(db_err)?
+                        .map(|guard| dec::<SlabMeta>(guard.value()))
+                        .transpose()?;
+                    if let Some(mut meta) = meta {
+                        meta.dead = meta.dead.saturating_add(record.size);
+                        slabs
+                            .insert(slab, enc(&meta).as_slice())
+                            .map_err(db_err)?;
                     }
-                    objects.remove(id.0.as_slice()).map_err(db_err)?;
-                    if let Loc::Slab { slab, .. } = record.loc {
-                        let mut slabs = txn.open_table(SLABS).map_err(db_err)?;
-                        let meta = slabs
-                            .get(slab)
-                            .map_err(db_err)?
-                            .map(|guard| dec::<SlabMeta>(guard.value()))
-                            .transpose()?;
-                        if let Some(mut meta) = meta {
-                            meta.dead = meta.dead.saturating_add(record.size);
-                            slabs
-                                .insert(slab, enc(&meta).as_slice())
-                                .map_err(db_err)?;
-                        }
-                    }
-                    if matches!(record.loc, Loc::Extern) {
-                        Self::put_extern_in(&txn, id, None)?;
-                    }
-                    owners.remove(id.0.as_slice()).map_err(db_err)?;
-                    Some(record)
-                } else {
-                    objects
-                        .insert(id.0.as_slice(), enc(&record).as_slice())
-                        .map_err(db_err)?;
-                    owners.remove(id.0.as_slice()).map_err(db_err)?;
-                    None
                 }
+                if matches!(record.loc, Loc::Extern) {
+                    Self::put_extern_in(&txn, id, None)?;
+                }
+                Some(record.loc)
+            } else {
+                objects
+                    .insert(id.0.as_slice(), enc(&record).as_slice())
+                    .map_err(db_err)?;
+                None
             }
         };
         txn.commit().map_err(db_err)?;
-        if let Some(record) = deleted {
-            match record.loc {
-                Loc::Sparse => {
-                    let _ = remove_file_durable(&self.sparse_path(id));
-                    let _ = remove_file_durable(&self.obao_path(id));
-                }
-                Loc::Extern => {
-                    let _ = remove_file_durable(&self.obao_path(id));
-                }
-                Loc::Slab { .. } => {}
-            }
-            return Ok(true);
+        // Externs have only a proof sidecar. Slab members share their
+        // backing file and are reclaimed by compaction.
+        match deleted {
+            Some(Loc::Sparse) => unlink()?,
+            Some(Loc::Extern) => remove_file_durable(&self.obao_path(id))?,
+            Some(Loc::Slab { .. }) => (),
+            None => return Ok(false),
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// IDs currently carrying this Store's accepted-manifest reference.
@@ -4239,8 +4138,12 @@ impl Store {
     /// it protects a completed download only for as long as the process is
     /// still on its way to materializing it.
     pub fn hold_eviction(&self, id: ObjId) -> EvictionHold<'_> {
-        *self.evict_holds.lock().expect("evict_holds").entry(id).or_insert(0) += 1;
-        EvictionHold { store: self, id }
+        EvictionGuard::new(self, id)
+    }
+
+    /// Keep queued work protected even if the task awaiting it is cancelled.
+    pub fn hold_eviction_owned(self: &Arc<Self>, id: ObjId) -> EvictionGuard<Arc<Self>> {
+        EvictionGuard::new(self.clone(), id)
     }
 
     /// Pin an object so eviction never reclaims it (the node's own content).
@@ -4291,7 +4194,7 @@ impl Store {
                 let (k, v) = row.map_err(db_err)?;
                 let rec: ObjRecord = dec(v.value())?;
                 let Loc::Sparse = rec.loc else { continue };
-                let unfilled = rec.size.saturating_sub(rec.held());
+                let unfilled = rec.size.saturating_sub(rec.held()).min(MAX_DENSE_RESERVATION);
                 if unfilled == 0 {
                     continue;
                 }
@@ -4374,6 +4277,38 @@ impl Store {
         };
         for slab in sealed_dead {
             self.compact_slab(slab)?;
+        }
+        Ok(())
+    }
+
+    // The caller holds the open slab lock through commit and recovery.
+    fn recover_failed_compact_append(
+        &self,
+        id: ObjId,
+        open: &mut (u32, u64),
+        next_open: (u32, u64),
+        file: &File,
+        bytes: u64,
+    ) -> io::Result<()> {
+        let (slab, off) = *open;
+        match self.get_record(id) {
+            Ok(Some(record)) if record.loc == (Loc::Slab { slab, off }) => {
+                // The move is visible but its durability is unknown.
+                // Preserve the victim slab and report the commit error.
+                *open = next_open;
+            }
+            Ok(_) => {
+                if file.set_len(off).and_then(|()| file.sync_data()).is_err() {
+                    let recovery = self.book_dead_slab_append(slab, off + bytes, bytes);
+                    *open = next_open;
+                    recovery?;
+                }
+            }
+            Err(_) => {
+                // Do not truncate on an unknown outcome. Reconcile the
+                // physical tail when the store opens again.
+                *open = (slab.saturating_add(1), 0);
+            }
         }
         Ok(())
     }
@@ -4468,33 +4403,12 @@ impl Store {
                 (slab, new_len)
             };
             if let Err(commit_error) = txn.commit().map_err(db_err) {
-                match self.get_record(id) {
-                    Ok(Some(record))
-                        if record.loc == (Loc::Slab { slab, off: new_off }) =>
-                    {
-                        // The move is visible but its durability is unknown.
-                        // Preserve the victim slab and report the commit error.
-                        *open = next_open;
-                    }
-                    Ok(_) => {
-                        if f.set_len(new_off).and_then(|()| f.sync_data()).is_err() {
-                            let recovery =
-                                self.book_dead_slab_append(slab, new_len, bytes.len() as u64);
-                            *open = next_open;
-                            if let Err(recovery_error) = recovery {
-                                return Err(io::Error::other(format!(
-                                    "{commit_error}; could not record failed compact append: {recovery_error}"
-                                )));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // Do not truncate on an unknown outcome. Leave this
-                        // slab behind and let open-time reconciliation settle
-                        // any unindexed physical tail after a restart.
-                        *open = (slab.saturating_add(1), 0);
-                    }
-                }
+                self.recover_failed_compact_append(id, &mut open, next_open, &f, bytes.len() as u64)
+                    .map_err(|recovery_error| {
+                        io::Error::other(format!(
+                            "{commit_error}; could not record failed compact append: {recovery_error}"
+                        ))
+                    })?;
                 return Err(commit_error);
             }
             *open = next_open;
@@ -4632,13 +4546,11 @@ impl Store {
             return Ok(GroupBits::new());
         }
         drop(writers);
-        let obao_bytes = fs::read(self.obao_path(id))?;
-        let data = File::open(self.sparse_path(id))?;
-        let ob = OutboardBytes { root: id, size: rec.size, data: obao_bytes,
-        };
-        let valid = match verified::valid_ranges(
-            &ob,
-            &data,
+        let valid = match verified::valid_ranges_from(
+            id,
+            rec.size,
+            File::open(self.obao_path(id))?,
+            File::open(self.sparse_path(id))?,
             &claimed.to_chunk_ranges_clamped(rec.size),
         ) {
             Ok(valid) => valid,
@@ -4705,10 +4617,9 @@ impl Store {
         }
         let all = GroupBits::complete(rec.size);
         let want = all.to_chunk_ranges_clamped(rec.size);
-        let valid_existing = match fs::read(self.obao_path(id)) {
-            Ok(data) => {
-                let ob = OutboardBytes { root: id, size: rec.size, data };
-                match verified::valid_ranges(&ob, &file.try_clone()?, &want) {
+        let valid_existing = match File::open(self.obao_path(id)) {
+            Ok(index) => {
+                match verified::valid_ranges_from(id, rec.size, index, &file.try_clone()?, &want) {
                     Ok(valid) => valid.is_superset(&want),
                     Err(error)
                         if matches!(
@@ -4732,11 +4643,11 @@ impl Store {
         // Legacy/crashed adopts can leave a valid canonical file with a
         // missing or torn outboard. Rebuild it from the exact source instead
         // of retiring a sound manifest object and forcing a refetch.
-        let rebuilt = OutboardBytes::from_reader(io::BufReader::new(file), rec.size)?;
+        let rebuilt = StagedOutboard::new(&self.obao_path(id), file, rec.size)?;
         if rebuilt.root != id {
             return Ok(false);
         }
-        self.install_outboard_atomic(id, &rebuilt.data)?;
+        rebuilt.install()?;
         self.record_extern_stamp(id, &meta);
         Ok(true)
     }
@@ -5112,12 +5023,16 @@ fn copy_regular_file_beneath(
     link_source: Option<&std::path::Path>,
     expected_size: u64,
     expected_id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     use std::io::{Seek, SeekFrom};
     use rustix::fs::{AtFlags, Mode, OFlags};
 
     let replace_existing = match open_regular_beneath(root, relative) {
-        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
+        // Even if all remaining holes happen to be zero bytes in the
+        // signed object, install the complete inode without its marker.
+        Ok(file) if crate::partial::require_complete(&file).is_err() => true,
+        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id, outboard_path) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
             Err(error) => return Err(error),
@@ -5176,7 +5091,7 @@ fn copy_regular_file_beneath(
             Mode::from_bits_truncate(0o600),
         )?
     };
-    let result = (|| -> io::Result<OutboardBytes> {
+    let result = (|| -> io::Result<StagedOutboard> {
         if !linked {
             source.seek(SeekFrom::Start(0))?;
             let copied =
@@ -5191,8 +5106,7 @@ fn copy_regular_file_beneath(
             temporary.set_permissions(source_metadata.permissions())?;
         }
         temporary.seek(SeekFrom::Start(0))?;
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(&temporary), expected_size)?;
-        if outboard.root != expected_id {
+        if ObjId::hash_reader(&temporary, |_| {})? != (expected_id, expected_size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("materialized bytes do not hash to {expected_id}"),
@@ -5205,11 +5119,11 @@ fn copy_regular_file_beneath(
                 .map_err(io::Error::from)?;
             directory.sync_all()?;
             let installed = open_regular_beneath(root, relative)?;
-            return verify_open_file_complete(installed, expected_size, expected_id);
+            return verify_open_file_complete(installed, expected_size, expected_id, outboard_path);
         }
-        let verify_existing_and_drop_temporary = |directory: &File| -> io::Result<OutboardBytes> {
+        let verify_existing_and_drop_temporary = |directory: &File| -> io::Result<StagedOutboard> {
             let installed = open_regular_beneath(root, relative)?;
-            let outboard = verify_open_file_complete(installed, expected_size, expected_id)?;
+            let outboard = verify_open_file_complete(installed, expected_size, expected_id, outboard_path)?;
             rustix::fs::unlinkat(directory, &temporary_name, AtFlags::empty())
                 .map_err(io::Error::from)?;
             directory.sync_all()?;
@@ -5260,7 +5174,7 @@ fn copy_regular_file_beneath(
         }
         directory.sync_all()?;
         let installed = open_regular_beneath(root, relative)?;
-        verify_open_file_complete(installed, expected_size, expected_id)
+        verify_open_file_complete(installed, expected_size, expected_id, outboard_path)
     })();
     if result.is_err() {
         let _ = rustix::fs::unlinkat(&directory, &temporary_name, AtFlags::empty());
@@ -5277,10 +5191,11 @@ fn copy_regular_file_beneath(
     _link_source: Option<&std::path::Path>,
     expected_size: u64,
     expected_id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     use std::io::{Seek, SeekFrom};
     let replace_existing = match open_regular_beneath(root, relative) {
-        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
+        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id, outboard_path) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
             Err(error) => return Err(error),
@@ -5314,7 +5229,7 @@ fn copy_regular_file_beneath(
     options.create_new(true).read(true).write(true);
     let mut output = directory.open_with(&temporary, &options)?.into_std();
     let mut renamed = false;
-    let result = (|| -> io::Result<OutboardBytes> {
+    let result = (|| -> io::Result<StagedOutboard> {
         let copied = io::copy(&mut source.take(expected_size.saturating_add(1)), &mut output)?;
         if copied != expected_size {
             return Err(io::Error::new(
@@ -5325,8 +5240,7 @@ fn copy_regular_file_beneath(
         output.sync_all()?;
         output.set_permissions(source_metadata.permissions())?;
         output.seek(SeekFrom::Start(0))?;
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(&output), expected_size)?;
-        if outboard.root != expected_id {
+        if ObjId::hash_reader(&output, |_| {})? != (expected_id, expected_size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("materialized bytes do not hash to {expected_id}"),
@@ -5343,7 +5257,7 @@ fn copy_regular_file_beneath(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let installed = open_regular_beneath(root, relative)?;
                 let outboard =
-                    verify_open_file_complete(installed, expected_size, expected_id)?;
+                    verify_open_file_complete(installed, expected_size, expected_id, outboard_path)?;
                 directory.remove_file(&temporary)?;
                 return Ok(outboard);
             }
@@ -5351,7 +5265,7 @@ fn copy_regular_file_beneath(
         }
         renamed = true;
         let installed = open_regular_beneath(root, relative)?;
-        verify_open_file_complete(installed, expected_size, expected_id)
+        verify_open_file_complete(installed, expected_size, expected_id, outboard_path)
     })();
     if result.is_err() {
         if renamed {
@@ -5370,10 +5284,11 @@ fn copy_regular_file_beneath(
     _link_source: Option<&std::path::Path>,
     expected_size: u64,
     expected_id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     use std::io::{Seek, SeekFrom};
     let replace_existing = match open_regular_beneath(root, relative) {
-        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
+        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id, outboard_path) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
             Err(error) => return Err(error),
@@ -5410,8 +5325,7 @@ fn copy_regular_file_beneath(
     output.sync_all()?;
     output.set_permissions(source_metadata.permissions())?;
     output.seek(SeekFrom::Start(0))?;
-    let outboard = OutboardBytes::from_reader(io::BufReader::new(&output), expected_size)?;
-    if outboard.root != expected_id {
+    if ObjId::hash_reader(&output, |_| {})? != (expected_id, expected_size) {
         let _ = fs::remove_file(&temporary);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -5435,7 +5349,7 @@ fn copy_regular_file_beneath(
         }
     }
     let installed = open_regular_beneath(root, relative)?;
-    verify_open_file_complete(installed, expected_size, expected_id)
+    verify_open_file_complete(installed, expected_size, expected_id, outboard_path)
 }
 
 /// Portable comparison key for an extern path. Windows treats Unicode case
@@ -5871,8 +5785,7 @@ fn verify_complete_file(
             ),
         ));
     }
-    let outboard = OutboardBytes::from_reader(io::BufReader::new(File::open(path)?), actual)?;
-    if outboard.root != id {
+    if ObjId::hash_reader(File::open(path)?, |_| {})? != (id, actual) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} does not hash to {id}", path.display()),
@@ -5887,7 +5800,8 @@ fn verify_open_file_complete(
     mut file: File,
     expected_size: u64,
     id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     let actual = file.metadata()?.len();
     if actual != expected_size {
         return Err(io::Error::new(
@@ -5897,7 +5811,7 @@ fn verify_open_file_complete(
     }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
-    let outboard = OutboardBytes::from_reader(io::BufReader::new(file), actual)?;
+    let outboard = StagedOutboard::new(outboard_path, file, actual)?;
     if outboard.root != id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -6008,6 +5922,7 @@ mod tests {
             Some(&source_path),
             data.len() as u64,
             id,
+            &source_dir.path().join("index.obao"),
         )
         .unwrap();
         assert_eq!(outboard.root, id);
@@ -6944,6 +6859,118 @@ mod tests {
     }
 
     #[test]
+    fn delete_unowned_retires_partial_bytes_and_proofs_after_the_last_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let ranges = [GROUP_BYTES..2 * GROUP_BYTES];
+        let (id, size, slice) = slice_for(&data, &ranges);
+        store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+        store.write_slice(id, &ranges, &slice[..], 2).unwrap();
+        assert!(!store.is_complete(id).unwrap());
+        let hold = store.hold_eviction(id);
+        assert_eq!(store.delete_unowned(id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(store.sparse_path(id).exists());
+        assert!(store.obao_path(id).exists());
+        drop(hold);
+
+        assert!(store.delete_unowned(id).unwrap());
+        assert!(!store.contains(id).unwrap());
+        assert!(!store.sparse_path(id).exists());
+        assert!(!store.obao_path(id).exists());
+        assert!(!store.delete_unowned(id).unwrap());
+    }
+
+    #[test]
+    fn delete_unowned_retries_failed_unlinks_after_the_row_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let ranges = [GROUP_BYTES..2 * GROUP_BYTES];
+        let (id, size, slice) = slice_for(&data, &ranges);
+        for blocked in [store.sparse_path(id), store.obao_path(id)] {
+            store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+            store.write_slice(id, &ranges, &slice[..], 2).unwrap();
+            // A directory cannot be unlinked as a file, even as root.
+            let saved = dir.path().join("saved");
+            fs::rename(&blocked, &saved).unwrap();
+            fs::create_dir(&blocked).unwrap();
+            assert!(store.delete_unowned(id).is_err());
+            assert!(!store.contains(id).unwrap());
+            fs::remove_dir(&blocked).unwrap();
+            fs::rename(&saved, &blocked).unwrap();
+
+            let hold = store.hold_eviction(id);
+            assert_eq!(store.delete_unowned(id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(blocked.exists());
+            drop(hold);
+            assert!(!store.delete_unowned(id).unwrap());
+            assert!(!store.sparse_path(id).exists());
+            assert!(!store.obao_path(id).exists());
+        }
+    }
+
+    #[test]
+    fn delete_unowned_keeps_manifest_feed_and_independent_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(32_000);
+        let id = ObjId::of(&data);
+        store.insert_bytes(id, Ns::Plain, &data, 1).unwrap();
+        store.claim_manifest(id).unwrap();
+        store.claim_feed(id).unwrap();
+        assert!(!store.delete_unowned(id).unwrap());
+        assert_eq!(store.required(id).unwrap().refcount, 2);
+        assert!(store.release_manifest(id).unwrap());
+        assert!(!store.delete_unowned(id).unwrap());
+        assert_eq!(store.required(id).unwrap().refcount, 1);
+        assert!(store.release_feed(id).unwrap());
+        store.pin(id).unwrap();
+        assert!(!store.delete_unowned(id).unwrap());
+        assert_eq!(store.required(id).unwrap().refcount, 1);
+        assert_eq!(store.read_bytes(id, 2).unwrap(), data);
+    }
+
+    #[test]
+    fn delete_unowned_keeps_the_xite_file_after_retiring_an_extern() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let store = rooted_store(&dir, &tree);
+        let data = test_data(120_000);
+        let id = ObjId::of(&data);
+        let path = tree.path().join("site/asset.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        store.adopt_extern(id, Ns::Plain, &path, 1).unwrap();
+        assert!(store.delete_unowned(id).unwrap());
+        assert!(!store.contains(id).unwrap());
+        assert!(store.complete_extern_owner_at(&path).unwrap().is_none());
+        assert!(!store.obao_path(id).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn delete_unowned_cannot_be_undone_by_a_read_finishing_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let id = ObjId::of(&data);
+        store.insert_bytes(id, Ns::Plain, &data, 1).unwrap();
+        let mut retired = false;
+        let mut result = Vec::new();
+        store.copy_verified_range(id, 0..32, &mut result, 2, || {
+            if !retired {
+                retired = store.delete_unowned(id)?;
+            }
+            Ok(())
+        }).unwrap();
+        assert!(retired);
+        assert_eq!(result, data[..32]);
+        assert!(!store.contains(id).unwrap());
+        assert_eq!(store.read_range(id, 0, 32, 3).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn insert_bytes_replaces_an_incomplete_record() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -7076,6 +7103,24 @@ mod tests {
     }
 
     #[test]
+    fn verified_ranges_recheck_partial_sparse_bytes_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let ranges = [0..GROUP_BYTES];
+        let (id, size, encoded) = slice_for(&data, &ranges);
+        store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+        store.write_slice(id, &ranges, &encoded[..], 2).unwrap();
+        assert_eq!(store.read_verified_range(id, size, 10..20, 3).unwrap(), data[10..20]);
+        assert!(store.read_verified_range(id, size + 1, 10..20, 3).is_err());
+        assert!(store.read_verified_range(id, size, GROUP_BYTES..GROUP_BYTES + 1, 3).is_err());
+        let mut corrupt = data.clone();
+        corrupt[12] ^= 1;
+        std::fs::write(store.sparse_path(id), corrupt).unwrap();
+        assert!(store.read_verified_range(id, size, 10..20, 3).is_err());
+    }
+
+    #[test]
     fn serving_a_slice_does_not_revert_a_concurrent_write() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -7112,6 +7157,24 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         assert!(!store.contains(id).unwrap(), "no record for a rejected reservation");
         assert!(!dir.path().join("sparse").join(id.to_string()).exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn large_sparse_objects_do_not_preallocate_or_evict_their_own_reservation() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = ObjId::of(b"over the old reservation budget");
+        let size = MAX_RESERVED_BYTES + 1;
+        store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+        let metadata = fs::metadata(store.sparse_path(id)).unwrap();
+        assert_eq!(metadata.len(), size);
+        assert!(metadata.blocks() * 512 < 1024 * 1024);
+        assert_eq!(store.enforce_quota(1024 * 1024).unwrap(), 0);
+        assert!(store.contains(id).unwrap());
+        assert_eq!(store.total_bytes().unwrap(), 0);
+        assert!(store.present_bits(id).unwrap().is_empty());
     }
 
     #[test]
@@ -7367,6 +7430,7 @@ mod tests {
         // The decode is registered and parked on its first read: a remove
         // now must leave the record (and its files) alone.
         started_rx.recv().unwrap();
+        assert_eq!(store.delete_unowned(id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         store.remove(id).unwrap();
         assert!(store.contains(id).unwrap(), "the record survives an in-flight decode");
 
@@ -7425,7 +7489,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
 
         // What a hostile manifest plus a colluding seeder can create: objects
-        // declared at the size cap that are fed exactly one group each, so
+        // using a full reservation but fed exactly one group each, so
         // drop_if_unfilled (which only drops records with no groups at all)
         // keeps them and the held-byte quota barely notices. The unfilled
         // part is real disk wherever a set_len'd file is really allocated, so
@@ -7438,7 +7502,7 @@ mod tests {
                 .put_record(
                     id,
                     &ObjRecord {
-                        size: MAX_OBJECT_BYTES,
+                        size: MAX_DENSE_RESERVATION,
                         ns: ns_to_u8(Ns::Plain),
                         loc: Loc::Sparse,
                         present: GroupBits::complete(GROUP_BYTES).to_wire(),
@@ -7459,7 +7523,7 @@ mod tests {
         store.enforce_quota(8 << 30).unwrap();
 
         let left = ids.iter().filter(|id| store.contains(**id).unwrap()).count() as u64;
-        assert!(left * MAX_OBJECT_BYTES <= MAX_RESERVED_BYTES, "{left} reservations left");
+        assert!(left * MAX_DENSE_RESERVATION <= MAX_RESERVED_BYTES, "{left} reservations left");
         assert!(!store.contains(ids[0]).unwrap(), "the LRU phantom goes first");
         assert!(store.contains(real_id).unwrap(), "the real cached object survives");
     }

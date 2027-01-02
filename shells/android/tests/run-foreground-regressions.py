@@ -39,7 +39,7 @@ def method(name):
 
 
 def declaration(name):
-    matches = re.findall(r"^    private val " + re.escape(name) + r"[^\n]+$", source, re.M)
+    matches = re.findall(r"^ +private val " + re.escape(name) + r"\b[^\n]+$", source, re.M)
     if len(matches) != 1:
         raise SystemExit(f"Expected one production declaration: {name}")
     return matches[0].replace("private val", "val", 1)
@@ -215,13 +215,17 @@ class Uri private constructor(private val value: String) {
     private val parsed = java.net.URI(value)
     val scheme get() = parsed.scheme
     val host get() = parsed.host
+    val encodedAuthority get() = parsed.rawAuthority
+    val pathSegments get() = parsed.path.split('/')
     val encodedPath get() = parsed.rawPath
     val encodedQuery get() = parsed.rawQuery
     val encodedFragment get() = parsed.rawFragment
     override fun toString() = value
     companion object { fun parse(value: String) = Uri(value) }
 }
-class Intent(val data: Uri?)
+class Intent(val data: Uri?, val action: String = ACTION_VIEW) {
+    companion object { const val ACTION_VIEW = "android.intent.action.VIEW" }
+}
 open class Activity {
     open fun onResume() {}
     open fun onPause() {}
@@ -254,7 +258,7 @@ class Shell : Activity() {
     var nativeSocksPort: Int? = null
     var restoredNodeBase = "http://127.0.0.1:42222"
     var proxyUpdates = 0
-    fun applyClearnetRouting() { proxyUpdates++ }
+    fun applyClearnetRouting(): Boolean { proxyUpdates++; return true }
     fun restoreNodeUrl(url: String, old: String, new: String) = url
     var bootJob: Job? = null
     var restoredUrls: List<String>? = null
@@ -272,7 +276,6 @@ class Shell : Activity() {
     var torClearnet = true
     val UI_PORT = 42222
     var nodeBase = "http://127.0.0.1:$UI_PORT"
-    val XITE_ADDRESS = Regex("^epix1[a-z0-9]{20,}$")
     var nodeLoadRetries = 3
     var portProbes = 0
     var portReady = true
@@ -351,14 +354,14 @@ def wake_method(decl, indent):
 kotlin = kotlin.replace("// INSERT_WAKE_METHODS", wake_method("private suspend fun deliverNotifications(", 4) +
                         "\n    " + wake_method("private sealed interface NextWake", 8) +
                         "\n    " + wake_method("private fun nextWake(", 8))
-kotlin += declaration("localUiReady") + "\n"
+kotlin += "\n".join(declaration(name) for name in ("XITE_ADDRESS", "BARE_XITE_NAME", "localUiReady")) + "\n"
 kotlin += method("offerBackgroundNotifications").replace("this@MainActivity", "this@Shell") + "\n"
 kotlin += "\n    fun deliverLocation(tab: Tab, url: String?) {\n        val callback = object : LocationCallbacks {\n"
 kotlin += location_callbacks[0]
 kotlin += "\n        }\n        callback.onLocationChange(tab.session, url, mutableListOf(), false)\n    }\n"
 kotlin += "\n".join(method(name) for name in (
     "onResume", "onPause", "wakeNodeForForeground", "bootAndOpen", "retryBoot", "resetConfigAndRetry",
-    "onNewIntent", "intentTarget", "xiteRewrite", "nodeUrl", "onSaveInstanceState", "restorableUrl",
+    "onNewIntent", "intentTarget", "gatewayXite", "xiteRewrite", "nodeUrl", "onSaveInstanceState", "restorableUrl",
     "loadStartupPage", "ownsSession"))
 kotlin += r'''
 }
@@ -746,6 +749,10 @@ fun main() {
             "ready new intent navigates directly without a startup or readiness repeat")
         verify(ready.currentTab.session.urls.last() == encodedUrl && ready.currentIntent === encodedIntent,
             "ready intent preserves the complete encoded link and Activity intent")
+        val gateway = Intent(Uri.parse("https://talk.content.epix/?k=A%2Bb%2Fc%3D#note"))
+        ready.onNewIntent(gateway); Scheduler.drain()
+        verify(ready.currentTab.session.urls.last() == "http://127.0.0.1:42222/talk.epix/?k=A%2Bb%2Fc%3D#note",
+            "a shared gateway link opens the wrapper and preserves the encoded key in a running tab")
     }
     scenario { lost ->
         lost.bootAndOpen("old.epix"); Scheduler.drain()
@@ -772,6 +779,8 @@ fun main() {
     }
     scenario { inactive ->
         inactive.onNewIntent(Intent(Uri.parse("https://example.test/ignored?q=1#part")))
+        inactive.onNewIntent(Intent(Uri.parse("https://talk.content.epix.example.test/")))
+        inactive.onNewIntent(Intent(Uri.parse("https://extra.talk.content.epix/")))
         inactive.onNewIntent(Intent(null)); Scheduler.drain()
         verify(inactive.pendingTarget == "dashboard.epix" && EmbeddedNodeHost.requests.isEmpty(),
             "missing and non-Epix intent data do not start the node")

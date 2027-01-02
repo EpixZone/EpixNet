@@ -11,7 +11,7 @@ function method(name) {
   assert.ok(start >= 0, `production method ${name}`);
   return source.slice(start, source.indexOf("\n    };", start) + 7);
 }
-const methods = ["canonicalXiteLink", "updateXiteLinks"].map(method).join("\n");
+const methods = ["xiteOrigin", "canonicalXiteLink", "updateXiteLinks"].map(method).join("\n");
 const context = vm.createContext({ URL });
 vm.runInContext("var Wrapper = function() {};\n" + methods, context);
 const canonical = context.Wrapper.prototype.canonicalXiteLink;

@@ -39,8 +39,8 @@ prebuilt artifact, so you do not need a wallet checkout to build them.
 How each shell runs it:
 
 - **Desktop (Firefox)**: the wallet is a real WebExtension, installed into the
-  managed profile. It carries the Tor/I2P shield, live direct/Tor routing for
-  general clearnet, and its own popup UI.
+  managed profile. It carries the Tor/I2P shield and the routing switch.
+  The browser enforces the route before the wallet starts.
 - **Android (GeckoView)**: the same WebExtension, installed with
   `ensureBuiltIn`; the Epix button opens its popup in a sheet and the app
   answers the wallet's `zone.epix.nmh` native messages itself.
@@ -51,9 +51,23 @@ How each shell runs it:
   `browser.*` surface, backed by the host app for storage and the native-host
   commands. The Epix button opens it in a sheet.
 
-`.epix` pages may call ordinary HTTPS APIs in either routing mode. The
-route-clearnet setting chooses whether general clearnet requests travel directly
-or through Tor; it does not grant or deny API access.
+`.epix` pages may call ordinary HTTPS APIs in either routing mode. The browser
+switch controls how requests travel. It does not grant API access.
+
+On desktop and Android, "Route clearnet through Tor" defaults to on. Public
+requests from pages, scripts, WebSockets and extensions use the node's SOCKS5
+listener with remote DNS. This includes wallet RPC and API hosts under
+`epix.zone`. If Tor is off, still connecting or refused by an endpoint, the
+request can fail. The browser allows a direct public route only after the user
+turns the switch off. A change applies to new requests. Close existing sessions
+before switching if they must also use the new route.
+
+Both shells disable WebRTC peer connections, HTTP/3, WebTransport and
+speculative lookups. Voice and video calls that require WebRTC will not work.
+The wallet is staged without proxy control. Extensions requesting proxy, DNS,
+privacy or browser settings permissions are restricted. These protections
+apply to the managed browser. They do not control other browsers or the node's
+own peer connections.
 
 To build the wallet artifact from source, from a checkout of `epix-wallet`:
 
@@ -117,9 +131,10 @@ work is tracked in `../Epix/PLAN.md` (Workstream B/C + Phase 8b spikes).
 
 The desktop browser is **real Firefox**, not a WebView, so you get genuine
 extension support. `epix-browser` is a launcher that bundles the node with
-Firefox: it boots the embedded node, writes a managed Firefox profile whose
-proxy PAC routes xites and I2P to their local proxies and general clearnet
-either directly or through Tor, and launches Firefox at the xite. The node
+Firefox. It boots the embedded node and writes a managed profile. The launch
+PAC sends xites and I2P to their local proxies and public hosts to Tor. A
+packaged Firefox request filter reads the saved browser switch for public
+requests. A missing or unreadable setting keeps Tor selected. The node
 serves `*.epix` hosts in transparent-proxy mode (`Host: dashboard.epix` -> that
 xite, host-relative wrapper URLs), so the address bar reads `dashboard.epix`.
 
@@ -135,8 +150,8 @@ What works now (all verified on macOS):
 - **Secure origins**: the node serves `.epix` over real https via a per-install
   local CA (`crates/epix-browser-net/src/ca.rs` + `proxy.rs`); xites are secure
   contexts, no warning.
-- **Epix Wallet + native host**: the staged wallet WebExtension provides live
-  direct/Tor routing for general clearnet and the Tor/I2P controls, with a Rust
+- **Epix Wallet + native host**: the staged wallet WebExtension provides the
+  routing switch and Tor/I2P controls, with a Rust
   native-messaging host (`crates/epix-nmh`) for status, resolution, and settings.
 - **On-demand resolve+clone**: type any `talk.epix` and the node resolves it
   on-chain and clones it live.
@@ -206,11 +221,16 @@ FFI surface. Both outputs (`app/src/main/jniLibs`, `app/src/main/java/uniffi`)
 are gitignored - they are build artifacts.
 
 `MainActivity` loads the core (`System.loadLibrary("epix_ffi")`), boots the node
-on a coroutine, and points GeckoView at the local node URL. The `epix://`
-intent-filter is in `AndroidManifest.xml`. It installs the Epix Wallet as a
-built-in WebExtension (`ensureBuiltIn`), while the host app applies live proxy
-preferences to GeckoView. The `stageWalletExt` Gradle task stages the wallet
-build into `app/src/main/assets/extensions/wallet/` (see "The Epix Wallet").
+on a coroutine, and points GeckoView at the local node URL. It installs the
+Epix Wallet as a built-in WebExtension (`ensureBuiltIn`), while the host app
+applies live proxy preferences to GeckoView. The `stageWalletExt` Gradle task
+stages the wallet build into `app/src/main/assets/extensions/wallet/` (see
+"The Epix Wallet").
+
+`AndroidManifest.xml` registers separate filters for `epix://` and
+`https://<label>.content.epix/` links. A shared link opens the wrapper for
+`<label>.epix` and passes the query to the page. If Android opens the link in
+another browser, paste it into the EpixNet address bar.
 
 The shell looks like a browser: an address bar (type `talk.epix`, an `epix1…`
 address, a bare word for `<word>.epix`, or any URL) and, Brave-style, the Epix
@@ -235,7 +255,8 @@ owned, refusing loopback listener before startup; it never guesses a SOCKS
 port or falls back to direct traffic when Tor is unavailable. The node's own
 loopback is excluded, so the UI and every `.epix` page (served from 127.0.0.1)
 load directly while clearnet requests exit through Tor. Android sets
-GeckoView's `network.proxy.*` prefs live; iOS 17+ sets
+GeckoView's proxy preferences at startup and checks the effective values
+after applying live changes. iOS 17+ sets
 `WKWebsiteDataStore.proxyConfigurations`. Desktop and Android apply the change
 to new requests without a relaunch. iOS updates the current data stores on iOS
 17+, but relaunching the shell is required to guarantee every existing

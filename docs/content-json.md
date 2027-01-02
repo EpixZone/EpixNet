@@ -32,6 +32,15 @@ are maintained by the signer. Feature-specific fields, such as `merged_type`
 or clone bookkeeping, are added only when those features need them. Downloaded
 manifests and child manifests are not backfilled with root authoring defaults.
 
+## Community directories
+
+Use [community indexes](community-index.md) to opt into signed xID listings,
+votes and automatic removal through the root's `settings.communityIndex`
+policy. Keep public listing data out of the root and signed files.
+
+Use [creator proofs](creator-proofs.md) to show who signed an item revision
+independently of the account that published its listing.
+
 ## Delegated addresses
 
 Drag the floating icon left and open **Manage → Delegated addresses**.
@@ -98,3 +107,59 @@ changing the delegated list. Older nodes may reject new signatures. Existing
 signed content remains verifiable. If you used an earlier build that derived
 a different signing address, remove that delegate and add the address shown
 by the selected wallet.
+
+## Xite prerequisites
+
+A consumer can name up to eight distinct Xites in its signed root manifest.
+Each entry needs the provider's canonical address, a short title and a
+boolean indicating whether startup depends on the provider.
+
+```json
+{
+  "prerequisites": [
+    {
+      "address": "epix18ketw9pqv0lyu9qfclfqf3qmsvge8d9655a8lkhzqxckc0hjvd2qfnkx2a",
+      "title": "Epix Lockr",
+      "required": false
+    }
+  ]
+}
+```
+
+The consumer controls when to check. With EpixFrame, await
+`frame.ensurePrerequisites()` before starting code that depends on required
+Xites. For optional features, call `frame.ensurePrerequisite(address)` when
+the user selects the feature. Handle a decline, timeout or offline peer
+by keeping the original link available and offering a retry.
+
+The node command `xitePrerequisite` takes `{address, download: false}` to
+check availability. The response includes `status` (missing, downloading
+or ready). Passing `download: true` allows a local wrapper to ask the
+user before adding a missing Xite. A refusal returns declined. Poll with
+`download: false` during the transfer. The wrapper shows progress for that
+session. Closing the progress card hides it while the download continues.
+
+Only direct declarations are checked. Installing a prerequisite can seed
+its files. It does not run the provider's page, follow its own dependencies
+or give the caller a cross-Xite read permission.
+
+## Public library exports
+
+A provider can publish a list of static files in the signed root manifest.
+
+```json
+{ "shared_assets": ["js/viewer.js", "styles/viewer.css"] }
+```
+
+Each export must be a required file in the root's `files` map, at most
+2 MiB. Use a simple JS or CSS filename at the root or inside `assets`,
+`css`, `dist`, `js`, `lib`, `scripts`, `styles` or `vendor` directories.
+
+Any Xite can request an installed export with `sharedAssetGet` and
+`{"url":"epix://<address>/js/viewer.js?sha512=<digest>"}`. Pin the exact
+64-character lowercase digest from the reviewed release in the consumer.
+The node checks the active signed declaration and bytes and returns base64.
+An unavailable asset or a changed digest fails without fetching the file.
+
+Shared scripts run with the consumer's privileges. Never derive a script
+address or digest from a post, message or other user content.

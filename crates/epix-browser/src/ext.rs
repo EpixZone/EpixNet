@@ -3,8 +3,8 @@
 //!
 //! The wallet extension (the forked Keplr build, staged at `shells/wallet-ext`)
 //! is embedded in the binary and written out as an XPI into
-//! `<profile>/extensions/<id>.xpi`. It carries the wallet, live direct/Tor
-//! routing for general clearnet, and the Tor/I2P panel, fully replacing the old
+//! `<profile>/extensions/<id>.xpi`. It carries the wallet and the Tor/I2P
+//! panel. The browser owns routing. This replaces the old
 //! standalone `browser-ext`. The native-messaging
 //! manifest is written to Firefox's per-user host directory, pointing at the
 //! `epix-nmh` binary (a sibling of this launcher) and allowing the wallet id.
@@ -44,8 +44,8 @@ static WALLET_TOOLBAR_48: &[u8] = include_bytes!("../assets/wallet-toolbar-48.pn
 /// transform, JS patches) but the wallet build itself does not. Folded into the
 /// version stamp so an otherwise-unchanged wallet still repacks and reloads once,
 /// picking up the new packing.
-// Version 14 adds the URL-bar listener after the background page has started.
-const WALLET_PACK_VERSION: u32 = 14;
+// Repack existing profiles without permission to override browser routes.
+const WALLET_PACK_VERSION: u32 = 15;
 
 /// The extension id (must match the wallet `manifest.json`'s Firefox gecko id).
 pub const EXT_ID: &str = "wallet@epix.zone";
@@ -500,6 +500,13 @@ fn transform_manifest(contents: &[u8], stamp: u32) -> Vec<u8> {
                     serde_json::json!({ "48": "assets/toolbar-48.png" }),
                 );
             }
+        }
+    }
+    // The wallet can change the saved switch through native messaging.
+    // It must never replace the managed route for its own or a page's traffic.
+    for key in ["permissions", "optional_permissions"] {
+        if let Some(list) = m.get_mut(key).and_then(|v| v.as_array_mut()) {
+            list.retain(|v| v != "proxy");
         }
     }
     grant_urlbar_host_permissions(&mut m);
@@ -1025,6 +1032,14 @@ mod tests {
         assert_eq!(m["browser_action"]["default_icon"]["48"], "assets/toolbar-48.png");
         assert!(m["browser_action"]["default_icon"]["16"].is_null());
         assert_eq!(m["browser_action"]["default_popup"], "popup.html", "other keys preserved");
+    }
+
+    #[test]
+    fn managed_wallet_cannot_override_the_browser_proxy() {
+        let src = br#"{"permissions":["nativeMessaging","proxy"],"optional_permissions":["proxy"]}"#;
+        let m: serde_json::Value = serde_json::from_slice(&transform_manifest(src, 1)).unwrap();
+        assert_eq!(m["permissions"], serde_json::json!(["nativeMessaging"]));
+        assert_eq!(m["optional_permissions"], serde_json::json!([]));
     }
 
     #[test]

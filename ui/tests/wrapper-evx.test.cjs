@@ -99,6 +99,7 @@ function wrapper(windowOverrides, results) {
     ${method("evxRunnableOnce")}
     ${method("evxGrantOutcome")}
     ${method("evxShown")}
+    ${method("evxPurchaseConsent")}
     ${method("evxPromptBody")}
     ${method("toHtmlSafe")}
   `, context);
@@ -776,6 +777,7 @@ function dialogWrapper(results) {
     ${method("evxRunnableOnce")}
     ${method("evxGrantOutcome")}
     ${method("evxShown")}
+    ${method("evxPurchaseConsent")}
     ${method("evxPromptBody")}
     ${method("toHtmlSafe")}
     ${method("displayChoice")}
@@ -1784,4 +1786,19 @@ test("no grant is offered for missing scopes or contradictory session modes", ()
   assert.equal(dialogs.length, 0);
   assert.deepEqual(commands.map(c=>c.command), ["evxInspect"]);
   assert.match(replies[0].result.error, /either text or binary/);
+});
+
+test("purchase delivery requires background consent for the current Xite", () => {
+  const payload = inspectPayload();
+  payload.programs.presence.capabilities = ["purchases.fulfill"];
+  payload.programs.presence.allow_run_once = false;
+  const { instance, dialogs, commands } = wrapper({}, { evxInspect: () => payload });
+  instance.handleMessage({ cmd: "evxRequest", params: { program: "presence", xite: "other.epix" }, id: 8 });
+  assert.deepEqual(captions(dialogs[0]), ["Enable EVX for this xite", "Deny"]);
+  assert.match(dialogs[0].body, /Deliver purchases in the background/);
+  assert.match(dialogs[0].body, /offers you approve on this Xite/);
+  dialogs[0].cb("enable");
+  assert.equal(commands[1].command, "evxGrant");
+  assert.equal(commands[1].params.xite, "game.epix");
+  assert.equal(commands[1].params.mode, "enable");
 });

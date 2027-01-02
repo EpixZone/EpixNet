@@ -120,9 +120,8 @@ jobs:
 
   osv-scanner:
     name: osv-scanner (Cargo.lock CVEs)
-    # Also reads the two npm lockfiles: the wallet signing tools (npm audit
-    # checks those too) and the coverage tools (checked nowhere else). The job
-    # name is unchanged because branch rules may refer to it.
+    # Also reads the signing tools, sales contract and coverage npm lockfiles.
+    # Keep the name stable for branch protection.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -137,6 +136,7 @@ jobs:
             ghcr.io/google/osv-scanner-action:v2.7.0@sha256:d54770fe0b09493894e76a02aaed9f51a0513fa57c5186452a755d257b0068a6 \
             scan source --config=osv-scanner.toml \
             --lockfile=Cargo.lock --lockfile=fuzz/Cargo.lock \
+            --lockfile=contracts/xite-sales/package-lock.json \
             --lockfile=packaging/firefox-wallet/package-lock.json \
             --lockfile=ui/tests/coverage-tools/package-lock.json \
             --allow-no-lockfiles=false
@@ -213,3 +213,23 @@ jobs:
         run: |
           npm ci --prefix packaging/firefox-wallet --ignore-scripts --no-fund --no-audit
           npm audit --prefix packaging/firefox-wallet --audit-level=low
+      - name: Verify the wallet linter can select HTML elements
+        run: node packaging/firefox-wallet/test-selectors.cjs
+
+  xite-sales:
+    name: Xite sales contract and dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: contracts/xite-sales
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - run: npm audit --audit-level=low
+      - run: npm test

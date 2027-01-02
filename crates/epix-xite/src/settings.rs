@@ -10,6 +10,10 @@ use std::collections::HashMap;
 /// Transient per-xite cache persisted with settings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Cache {
+    /// A verified newer root was deferred. Do not resume optional uploads
+    /// from an older root just because the node restarted without peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_seed_revision: Option<f64>,
     /// inner_path -> retry count for files that failed to download/verify.
     #[serde(default)]
     pub bad_files: HashMap<String, i64>,
@@ -88,6 +92,9 @@ pub struct XiteSettings {
     /// Per-xite size limit override (MB); falls back to the global default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_limit: Option<i64>,
+    /// Maximum outbound peer endpoints on each network for this Xite. None inherits the node setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_limit: Option<usize>,
     /// Weeks of this xite's pool that the node's user chose to keep (one of
     /// `epix_content::pool::RETENTION_CHOICES`). `None` keeps everything the
     /// owner's rule allows. It covers the pool only, never a private inbox.
@@ -151,6 +158,7 @@ impl XiteSettings {
             peers: 0,
             modified_files_notification: None,
             size_limit: None,
+            peer_limit: None,
             pool_retention_weeks: None,
             autodownloadoptional: false,
             autodownload_bigfile_size_limit: None,

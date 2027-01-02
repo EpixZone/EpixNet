@@ -9,7 +9,7 @@ EpixNet supports **Tor** and **I2P** in builds that include those features. Rout
 ## What you get
 
 - **Peer-hosted websites.** Sites (EpixNet calls them *xites*) use signed content and peer replication. A copy must remain available locally or from a reachable peer to load it. A valid signature does not establish that content is safe or lawful.
-- **Routing choices.** Supported builds include embedded Tor and I2P. The default Tor `enable` mode supports onion peers while allowing other peer connections to go directly. Browser traffic has separate routing controls. Check your platform's settings before relying on a route.
+- **Routing choices.** Desktop and mobile nodes default to **Private only (Tor and I2P)**. Either network can start finding peers, syncing Xites and fetching signed Xite addresses while the other starts or recovers. IP destinations and chain lookups require a Tor exit. Direct IP connections to peers, LAN discovery and mesh stay off. The embedded I2P router starts by default. Review saved choices in **Config > Tor & I2P**. Offline mode stops both routers. Browser and wallet traffic have separate controls.
 - **You help hold it up.** Your node shares the xites you have visited and helps other people find each other, like a tiny piece of the network living on your machine.
 - **A dashboard.** See the xites you keep, live network activity, and a world map of the people you are connected to.
 - **Network applications.** Discover a chat board, mail, and a newsfeed. Identity or wallet requirements depend on the application and the action you take.
@@ -137,7 +137,9 @@ It excludes private encrypted files, unsigned edits, and node settings or keys.
 If a required file is missing or changed, the download reports an error. Finish
 downloading or signing the xite before retrying. Exports run one at a time and
 use temporary disk space, with limits of 8 GiB per file and 16 GiB of file data
-per archive.
+per archive. A script can save the same files as a ZIP or a directory with
+`--export-xite`. See
+[Asking a running EpixNet from a script](#asking-a-running-epixnet-from-a-script).
 
 Xite authors can use [local profiles](docs/local-profiles.md) for signed public
 messages and encrypted private groups without requiring xID. Users grant access
@@ -220,6 +222,25 @@ Open **Config** and choose a category, or press `/` to search across all
 settings by name or config key. Edits stay with you as you move between
 categories. Use **Review changes** to see them together before saving.
 
+Each Xite applies the same outbound peer limit separately to each network.
+The default allows up to 8 peers over Tor and 8 over I2P per Xite.
+Onion addresses and IP addresses reached via Tor share the Tor limit.
+
+Set **Network > Default peer limit per network** to a number from 1 to 128.
+To override it for one Xite, open **Xite properties > Overview**, enter a
+value under **Maximum outbound peers per network** and choose **Save limit**.
+Clear the field and save to use the default again.
+
+Xites share up to 128 distinct outbound peer addresses across all networks.
+When the node needs room, it prefers to keep a working host for each Xite
+before keeping extra copies. A Xite at its per-network limit can try a
+different idle host on that network once per minute. Active transfers can
+finish. Incoming requests and peer discovery have separate limits.
+
+Peers that support [conditional root checks](docs/edx-hybrid.md#conditional-root-checks)
+can confirm an unchanged `content.json` without downloading it again. The
+node still checks other sources for updates and listens for live posts.
+
 Under **Storage**, **Optional files for new xites** controls what to download
 by default. If a publisher blocks preloading, **Preload or use on demand**
 fetches files as you open them and **Preload or skip** leaves them off.
@@ -239,7 +260,7 @@ Set these before you start EpixNet to change how it runs:
 | `EPIX_HEADLESS=1` | Serve the network but never open a browser (for servers). | off |
 | `EPIX_BROWSER=epix` or `system` | Choose the standalone node's browser when automatic opening is enabled. The `--browser` flag takes precedence. | saved choice, otherwise `epix` |
 | `EPIX_UI_ADDR` | The address the dashboard listens on. | `127.0.0.1:42222` |
-| `EPIX_TOR` | Node Tor mode: `enable`, `disable`, or `always`. `always` requires Tor for node peer traffic; browser and wallet routing have separate controls. | `enable` |
+| `EPIX_TOR` | Overrides the saved node setting. `always` requires a private route. `enable` and `disable` allow direct IP connections. | `always` |
 | `EPIX_DATA_DIR` | Where EpixNet keeps its data (xites, keys, settings). The `--data-dir` option does the same and wins. | see below |
 
 If dashboard port `42222` is already taken, EpixNet tries each next port in order until one is available. The selected dashboard port is saved in `ui_port` inside your data folder. For simultaneous standalone nodes, use `EPIX_HEADLESS=1` or `--browser system` and a separate `EPIX_DATA_DIR` per instance. The managed EpixNet Browser retains its single active profile policy.
@@ -247,6 +268,8 @@ If dashboard port `42222` is already taken, EpixNet tries each next port in orde
 To choose a desktop dashboard port, set `"ui_port": 44990` in `<data folder>/private/config.json`, or change **Config > General > Dashboard port**, then restart. Numeric strings such as `"44990"` also work; `uiport` is not a setting. `EPIX_UI_ADDR` overrides this setting, which overrides the legacy `epixnet.conf` port. A non-default dashboard port must be available or startup fails.
 
 The local Tor SOCKS proxy starts at `42322`. The desktop EpixNet Browser's xite HTTP proxy starts at `42422`, and its I2P HTTP proxy starts at `42522`. Each holds the first available loopback port from its starting point, so another node or application can keep its existing listener. Automatic dashboard and proxy selection skips `43110` through `43113`. Clients use the actual selected endpoints; do not configure them to use fixed proxy ports. The SOCKS endpoint remains reserved while Tor is starting, disabled, or recovering, and rejects traffic until Tor is ready.
+
+On desktop and Android, Epix Browser defaults to **Route clearnet through Tor**. This includes public requests from scripts, extensions and the wallet. If Tor is unavailable or a site blocks Tor, requests can fail. Only turning off the browser switch permits direct public requests. Restart the browser after turning Tor routing back on to close any earlier direct connections. Private mode controls node peers separately. See [browser routing](shells/README.md#the-epix-wallet).
 
 The file server also tries each next port if its configured `fileserver_port` is taken, starting at `26552` by default. Setting `fileserver_port` to `0` still disables seeding. Use the selected file-server port from the node log for port forwarding.
 
@@ -280,6 +303,50 @@ On Windows:
 - Only one EpixNet Browser runs at a time. A second one with a different folder refuses to start.
 
 To move your data for good without any option, use **Config > Storage > Data directory**. That choice is saved in `epixnet.conf` in the default folder, and every launch follows it, including Open at Login.
+
+### Finding the data folder from a script
+
+Ask EpixNet with `--print-data-dir`. It prints the data folder in use, then exits. It starts nothing and creates nothing.
+
+```sh
+EPIX_DATA="$(epix-server --print-data-dir)"
+ls "$EPIX_DATA/data"                           # your xites, one folder per address
+```
+
+On Windows:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8     # the path is printed as UTF-8
+$data = & "$env:LOCALAPPDATA\Epix\epix-browser.exe" --print-data-dir | Select-Object -First 1
+Get-ChildItem -LiteralPath "$data\data"
+```
+
+- `epix-browser --print-data-dir` gives the same answer as `epix-server`. Use it where only the desktop app is installed, such as on Windows and in EpixNet Portable.
+- The answer follows the rules of a launch: `--data-dir`, then `EPIX_DATA_DIR`, then a portable copy's `Data` folder, then a folder saved on the Config page, then the default.
+- If you start EpixNet with `--data-dir` or `EPIX_DATA_DIR`, give the same one here.
+- The path is absolute, on one line, in the system's own form. In Git Bash on Windows, `cygpath -u "$EPIX_DATA"` turns it into a `/c/...` path.
+- In PowerShell, keep the pipe shown above. The desktop app has no console of its own, and PowerShell waits for it only when its output is piped. Without the encoding line, a folder name with accented or non-Latin letters is read wrong.
+- A move chosen on the Config page shows here after the restart that applies it. Until then the answer is the folder still in use.
+- With the Linux AppImage, ask the AppImage itself: `./EpixNet.AppImage --print-data-dir`.
+
+### Asking a running EpixNet from a script
+
+Two more options use the running EpixNet. Both exit without starting a new node or opening a browser.
+
+```sh
+epix-server --resolve talk.epix                  # prints the xite address of a name
+epix-server --export-xite talk.epix talk.zip     # writes a ZIP file
+epix-server --export-xite talk.epix --directory ./talk  # creates a new folder
+```
+
+- `--resolve` prints the `epix1...` address on one line. It looks up the xite record and ignores IP and mail records. Nothing is downloaded.
+- `--export-xite` writes the same checked public files as the sidebar's **Save as .zip**. With `--directory`, the parent must exist and the destination must be new. The example puts the root manifest at `./talk/content.json`.
+- Both take an address, an `<address>.epix` alias, a name or an `epix://` link. For an address, `--resolve` needs no running EpixNet and tells you if it is mistyped.
+- EpixNet must be running for the same data folder. If you start it with `--data-dir` or `EPIX_DATA_DIR`, give the same one here.
+- Exit code 0 is an answer. 1 means there is none, with the reason on the standard error. 2 is a command line that is not complete.
+- `epix-browser` takes both options too. Use it where only the desktop app is installed.
+
+[EpixNet for script authors](docs/scripting.md) has the address and name rules, the status check and what a xite folder holds.
 
 ### Keeping everything in one folder on Linux
 

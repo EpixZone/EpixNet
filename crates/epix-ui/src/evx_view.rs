@@ -380,6 +380,9 @@ fn render_programs(
         if declared.capabilities.iter().any(|cap| cap.name() == "trackers.refresh") {
             body.push_str("<dt>Tracker publication</dt><dd>Downloads configured feeds and signs and shares your user directory’s trackers.txt with peers.</dd>");
         }
+        if declared.capabilities.iter().any(|cap| cap.name() == "purchases.fulfill") {
+            body.push_str("<dt>Purchase delivery</dt><dd>Checks payments for approved offers on this Xite and publishes encrypted access for buyers in the background.</dd>");
+        }
         body.push_str(&format!("<dt>Limits</dt><dd>{}</dd>", render_limits(declared)));
         body.push_str("</dl>");
     }

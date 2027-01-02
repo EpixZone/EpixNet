@@ -982,6 +982,7 @@ pub(crate) async fn serve_backup_page(
     };
     let theme = ctx.state.theme_class().await;
     let homepage = ctx.state.homepage().await.unwrap_or_default();
+    let home = crate::PageHome::of(&ctx.state, &homepage).await;
     let flash = if let Some(msg) = params.get("done") {
         Some((true, msg.clone()))
     } else {
@@ -1001,7 +1002,7 @@ pub(crate) async fn serve_backup_page(
         return match manifest {
             Ok((name, manifest)) => (
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                render_restore_page(&name, &manifest, flash, &homepage, &theme),
+                render_restore_page(&name, &manifest, flash, home, &theme),
             )
                 .into_response(),
             Err(e) => flash_redirect(false, &e),
@@ -1018,7 +1019,7 @@ pub(crate) async fn serve_backup_page(
     };
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_backup_page(tab, &backups, pending.as_deref(), can_restart, flash, &homepage, &theme),
+        render_backup_page(tab, &backups, pending.as_deref(), can_restart, flash, home, &theme),
     )
         .into_response()
 }
@@ -1396,7 +1397,7 @@ fn render_backup_page(
     pending_from: Option<&str>,
     can_restart: bool,
     flash: Option<(bool, String)>,
-    homepage: &str,
+    home: crate::PageHome<'_>,
     theme: &str,
 ) -> String {
     let csrf = csrf_token();
@@ -1416,7 +1417,7 @@ fn render_backup_page(
         "Backup &amp; Restore",
         "Back up your keys, settings, and xites - and restore them here or on another device.",
         &body,
-        homepage,
+        home,
         theme,
     )
 }
@@ -1604,7 +1605,7 @@ fn render_restore_page(
     name: &str,
     manifest: &Manifest,
     flash: Option<(bool, String)>,
-    homepage: &str,
+    home: crate::PageHome<'_>,
     theme: &str,
 ) -> String {
     let csrf = csrf_token();
@@ -1625,7 +1626,7 @@ fn render_restore_page(
              <a class='button' href='/Backup?tab=restore'>Back</a>",
             manifest.format_version
         ));
-        return crate::page_shell("Restore backup", "Restore backup", "", &body, homepage, theme);
+        return crate::page_shell("Restore backup", "Restore backup", "", &body, home, theme);
     }
     body.push_str(&format!(
         "<form method='post' action='/Backup'>\
@@ -1708,7 +1709,7 @@ fn render_restore_page(
          <a class='linkbtn' href='/Backup?tab=restore' style='margin-left:14px'>Cancel</a>\
          </form>",
     );
-    crate::page_shell("Restore backup", "Restore backup", "", &body, homepage, theme)
+    crate::page_shell("Restore backup", "Restore backup", "", &body, home, theme)
 }
 
 /// The page shown after the restart button (mirrors the Config page's), polling
@@ -1728,7 +1729,7 @@ fn render_restarting_page(theme: &str) -> String {
         }).catch(function(){});\
         },1000);\
         })();</script>";
-    crate::page_shell("Restarting", "Restarting EpixNet", "", body, "", theme)
+    crate::page_shell("Restarting", "Restarting EpixNet", "", body, crate::PageHome::default(), theme)
 }
 
 // --- Tests --------------------------------------------------------------------
@@ -2197,7 +2198,7 @@ mod tests {
         write_address_keys(root);
         let name = create_backup(root, &all_components(), None, "0.9", "epix-backup").unwrap();
         let manifest = read_manifest(&root.join("backups").join(&name)).unwrap();
-        let page = render_restore_page(&name, &manifest, None, "", "dark");
+        let page = render_restore_page(&name, &manifest, None, crate::PageHome::default(), "dark");
         assert!(page.contains("Onion &amp; I2P address keys"), "component row present");
         assert!(
             page.contains("make sure the node they came from is offline"),
@@ -2210,7 +2211,7 @@ mod tests {
         let root2 = dir2.path();
         let name2 = create_backup(root2, &all_components(), None, "0.9", "epix-backup").unwrap();
         let manifest2 = read_manifest(&root2.join("backups").join(&name2)).unwrap();
-        let page2 = render_restore_page(&name2, &manifest2, None, "", "dark");
+        let page2 = render_restore_page(&name2, &manifest2, None, crate::PageHome::default(), "dark");
         assert!(!page2.contains("Onion &amp; I2P address keys"));
         assert!(!page2.contains("make sure the node they came from is offline"));
     }
@@ -2224,7 +2225,7 @@ mod tests {
         let root = dir.path();
         let with_keys = create_backup(root, &all_components(), None, "0.9", "epix-backup").unwrap();
         let manifest = read_manifest(&root.join("backups").join(&with_keys)).unwrap();
-        let page = render_restore_page(&with_keys, &manifest, None, "", "dark");
+        let page = render_restore_page(&with_keys, &manifest, None, crate::PageHome::default(), "dark");
         assert!(page.contains("no mail keys"), "the warning is missing");
         assert!(page.contains("link this computer to your xID as a new device"));
         assert!(page.contains("the pool folder of Epix Mail"), "the xites row says what is left out");
@@ -2232,7 +2233,7 @@ mod tests {
         let only_config = vec!["config".to_string()];
         let without = create_backup(root, &only_config, None, "0.9", "epix-backup").unwrap();
         let manifest = read_manifest(&root.join("backups").join(&without)).unwrap();
-        let page = render_restore_page(&without, &manifest, None, "", "dark");
+        let page = render_restore_page(&without, &manifest, None, crate::PageHome::default(), "dark");
         assert!(!page.contains("no mail keys"));
     }
 

@@ -36,17 +36,20 @@ impl Settings {
     fn read(&self) -> Value {
         std::fs::read(&self.path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(Value::is_object)
             .unwrap_or_else(|| json!({ "clearnet_allow": {} }))
     }
 
-    fn write(&self, v: &Value) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(v) {
-            let _ = std::fs::write(&self.path, bytes);
-        }
+    fn write(&self, v: &Value) -> std::io::Result<()> {
+        let parent = self.path.parent().expect("settings have a data root");
+        std::fs::create_dir_all(parent)?;
+        // The node reads this while the browser is running. Never expose a
+        // truncated preference or lose the old route on a failed write.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&serde_json::to_vec_pretty(v)?)?;
+        file.persist(&self.path)?;
+        Ok(())
     }
 
     pub fn clearnet_allowed(&self, xite: &str) -> bool {
@@ -71,7 +74,7 @@ impl Settings {
         } else {
             v["clearnet_allow"] = json!({ xite: allow });
         }
-        self.write(&v);
+        let _ = self.write(&v);
     }
 
     pub fn allowed_xites(&self) -> Vec<String> {
@@ -93,10 +96,10 @@ impl Settings {
         self.read().get("tor_clearnet").and_then(|v| v.as_bool()).unwrap_or(true)
     }
 
-    pub fn set_tor_clearnet(&self, on: bool) {
+    pub fn set_tor_clearnet(&self, on: bool) -> std::io::Result<()> {
         let mut v = self.read();
         v["tor_clearnet"] = json!(on);
-        self.write(&v);
+        self.write(&v)
     }
 }
 
@@ -104,81 +107,12 @@ impl Settings {
 /// this returns a future.
 mod status;
 
+/// Resolve through the node's own resolver. The command line shares this
+/// client, so both prove the node the same way.
 async fn node_resolve(endpoint: std::net::SocketAddr, token: &str, name: &str) -> Result<String, String> {
-    let url = format!("http://{endpoint}{}", epix_node::NMH_RESOLVE_PATH);
-    let nonce = epix_node::new_nmh_nonce()?;
-    let request_mac = epix_node::nmh_request_mac(token, &nonce, name)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build().map_err(|error| error.to_string())?;
-    let mut response = client
-        .post(url)
-        .json(&json!({
-            "name": name,
-            "nonce": nonce,
-            "mac": request_mac,
-        }))
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
+    epix_node::node_client::resolve(endpoint, token, name)
         .await
-        .map_err(|e| format!("node resolve endpoint unavailable: {e}"))?;
-    let status = response.status();
-    // Enforce the size cap DURING the read, not after: a stale or hostile
-    // process squatting the loopback UI port could otherwise stream an
-    // unbounded body that `bytes()` buffers entirely into memory before any
-    // check. Reject an oversized Content-Length up front, then accumulate
-    // chunk-by-chunk and bail the instant the running total exceeds the cap.
-    const MAX_BODY: usize = 16 * 1024;
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_BODY as u64)
-    {
-        return Err("invalid node resolve response: body is too large".to_string());
-    }
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("invalid node resolve response: {e}"))?
-    {
-        if bytes.len() + chunk.len() > MAX_BODY {
-            return Err("invalid node resolve response: body is too large".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid node resolve response: {e}"))?;
-    let response_nonce = body
-        .get("nonce")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if response_nonce != nonce {
-        return Err("node resolve response authentication failed".to_string());
-    }
-    let address = body.get("address").and_then(Value::as_str);
-    let error = body.get("error").and_then(Value::as_str);
-    let response_mac = body.get("mac").and_then(Value::as_str).unwrap_or_default();
-    if !epix_node::nmh_response_mac_valid(
-        token,
-        &nonce,
-        name,
-        status.as_u16(),
-        address,
-        error,
-        response_mac,
-    ) {
-        return Err("node resolve response authentication failed".to_string());
-    }
-    if !status.is_success() {
-        return Err(error
-            .unwrap_or("node rejected the resolve request")
-            .to_string());
-    }
-    address
-        .filter(|address| !address.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "node resolve response has no address".to_string())
+        .map_err(|failure| failure.to_string())
 }
 
 pub async fn handle(req: &Value, settings: &Settings, ui_port: u16) -> Value {
@@ -187,9 +121,13 @@ pub async fn handle(req: &Value, settings: &Settings, ui_port: u16) -> Value {
         "status" => status::handle(settings, ui_port).await,
         "getTorClearnet" => json!({ "on": settings.tor_clearnet() }),
         "setTorClearnet" => {
-            let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-            settings.set_tor_clearnet(on);
-            json!({ "ok": true, "on": on })
+            let Some(on) = req.get("on").and_then(Value::as_bool) else {
+                return json!({ "ok": false, "error": "Expected a routing switch value" });
+            };
+            match settings.set_tor_clearnet(on) {
+                Ok(()) => json!({ "ok": true, "on": on }),
+                Err(_) => json!({ "ok": false, "error": "Could not save browser routing" }),
+            }
         }
         "resolve" => {
             let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -279,6 +217,22 @@ pub fn write_frame<W: Write>(w: &mut W, v: &Value) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn routing_changes_require_an_explicit_switch_and_a_successful_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::new(dir.path());
+        let set = |on| json!({"cmd": "setTorClearnet", "on": on});
+        assert_eq!(handle(&set(Value::Null), &settings, 1).await["ok"], false);
+        assert!(settings.tor_clearnet());
+        std::fs::create_dir(&settings.path).unwrap();
+        assert_eq!(handle(&set(json!(false)), &settings, 1).await["ok"], false);
+        std::fs::remove_dir(&settings.path).unwrap();
+        for on in [false, true] {
+            assert_eq!(handle(&set(json!(on)), &settings, 1).await["ok"], true);
+            assert_eq!(settings.tor_clearnet(), on);
+        }
+    }
 
     fn http_request_complete(request: &[u8]) -> bool {
         let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")

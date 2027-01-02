@@ -526,6 +526,72 @@ async fn resolve_progress_uses_one_key_for_all_name_cases() {
     }
 }
 
+/// The loading screen is told why the name registry cannot be verified: the
+/// kind of the light client's last failure, and the clock only when the
+/// measured offset is what stands in the way (issue #898).
+#[tokio::test]
+async fn resolve_progress_says_why_the_name_registry_is_not_verified() {
+    use epix_chain::lc_status;
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    let detail = Some("light client: the signed block time is ahead of this node's clock".into());
+    state.resolve_status_set("clock.epix", "establishing_trust", None, detail).await;
+
+    // The cold bootstrap failed its clock check: the clock is behind.
+    lc_status::set_cause(Some("clock"));
+    lc_status::set_clock_offset_secs(Some(-180));
+    lc_status::set_sources(3, 4);
+    let status = state.resolve_status_json("clock.epix").await;
+    assert_eq!(status["state"], "establishing_trust");
+    assert_eq!(status["trust_cause"], "clock");
+    assert_eq!(status["clock"], "slow");
+    assert_eq!(status["clock_offset_secs"], -180);
+    assert_eq!(status["clock_offset_floor"], false);
+    assert_eq!(status["sources_reachable"], 3);
+    assert_eq!(status["sources_total"], 4);
+
+    // The clock went back while a pin was held: the distance to the pin is
+    // only a lower bound, and the screen is told so.
+    lc_status::set_clock_offset_floor_secs(-3000);
+    let status = state.resolve_status_json("clock.epix").await;
+    assert_eq!(status["clock"], "slow");
+    assert_eq!(status["clock_offset_secs"], -3000);
+    assert_eq!(status["clock_offset_floor"], true);
+    assert_eq!(state.xid_trust_status()["clock_offset_floor"], true);
+
+    // Too few name servers answered: not the clock's fault, whatever it reads.
+    lc_status::set_cause(Some("sources"));
+    let status = state.resolve_status_json("clock.epix").await;
+    assert_eq!(status["trust_cause"], "sources");
+    assert!(status["clock"].is_null(), "{status}");
+
+    // Trust is established and the clock is five minutes ahead. A lookup
+    // that has not been refused says nothing about the clock; one whose
+    // proof was refused does.
+    lc_status::mark_success();
+    lc_status::set_clock_offset_secs(Some(300));
+    let status = state.resolve_status_json("clock.epix").await;
+    assert!(status["trust_cause"].is_null() && status["clock"].is_null(), "{status}");
+    state
+        .resolve_status_set(
+            "clock.epix",
+            "establishing_trust",
+            Some("trust_unavailable"),
+            Some("finality not verified: finality proof rejected: Stale".into()),
+        )
+        .await;
+    let status = state.resolve_status_json("clock.epix").await;
+    assert_eq!(status["clock"], "fast");
+    assert_eq!(status["clock_offset_secs"], 300);
+    let trust = state.xid_trust_status();
+    assert_eq!(trust["clock_offset_secs"], 300);
+    assert_eq!(trust["clock_offset_floor"], false, "a new measurement is no longer a bound");
+    assert!(trust["cause"].is_null(), "{trust}");
+
+    lc_status::set_clock_offset_secs(None);
+    lc_status::clear_sources();
+}
+
 #[tokio::test]
 async fn websocket_origins_match_host_case_and_keep_foreign_origins_separate() {
     let fixture = Fixture::new().await;
