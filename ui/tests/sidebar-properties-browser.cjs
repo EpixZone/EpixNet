@@ -396,6 +396,14 @@ async function testHybridSigning(newPage) {
 
   await tab(page, "manage");
   await noOverflow(page);
+  const labelOffset = await page.locator("#button-sign-publish").evaluate(button => {
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    const label = range.getBoundingClientRect();
+    const box = button.getBoundingClientRect();
+    return (label.top + label.bottom - box.top - box.bottom) / 2;
+  });
+  assert.ok(Math.abs(labelOffset) <= 2, `Sign and publish label is ${labelOffset}px off center`);
   assert.equal(await toggle.isChecked(), false);
   await page.evaluate(() => {
     window.ui_restrict = true;

@@ -764,7 +764,6 @@ body.theme-dark .menu-item-separator { border-top-color: #404045; }
     padding: 0;
 }
 #button-sign-publish, #menu-sign-publish {
-    display: inline-block;
     text-decoration: none;
 }
 #menu-sign-publish {
