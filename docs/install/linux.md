@@ -14,11 +14,19 @@ PCs. See the release notes for the platforms validated for a particular build.
 | Current Fedora | `.rpm` |
 | openSUSE, Arch, Manjaro, EndeavourOS and other current glibc desktops | `.AppImage` |
 
-**Ubuntu, Zorin, Mint, Pop!_OS, Debian:** open the downloaded `.deb` with your
-software installer, or install it with `sudo apt install ./epixnet_*.deb` from
-the download folder. APT installs any missing desktop libraries automatically.
+**To upgrade in place**, choose **Quit** from the EpixNet tray menu and stop
+any standalone `epix-server` running from `/opt/epixnet`. Install the new
+`.deb` or `.rpm` without uninstalling the previous version. For an AppImage,
+replace the file.
 
-**Fedora:** run `sudo dnf install ./epixnet-*.rpm`.
+For a `.deb` or `.rpm`, run the command below from the download folder using
+the exact filename. Replace `0.7.10` with the version you downloaded. If the
+folder holds several releases, a wildcard can select an older package.
+
+- On **Ubuntu, Zorin, Mint, Pop!_OS or Debian**, run
+  `sudo apt install ./epixnet_0.7.10_amd64.deb` or open the `.deb` with your
+  software installer. APT installs any missing desktop libraries automatically.
+- On **Fedora**, run `sudo dnf install ./epixnet-0.7.10.x86_64.rpm`.
 
 After installation, choose **EpixNet** from the applications menu. `epix://`
 links can open it directly. The install does not change your default web browser.
@@ -41,11 +49,9 @@ that permission. No separate script or restart is needed. Native packages
 set this up during installation. Removing the permission or changing the
 AppImage's name or temporary folder may require approval again.
 
-Before upgrading, use **Quit** in EpixNet's tray menu. Upgrade by installing the
-new package or replacing the AppImage. To remove a native package, use your
-software manager, `sudo apt remove epixnet`, `sudo dnf remove epixnet`, or
-delete the AppImage file. Profiles, keys, wallets and sites remain in your
-user data directory; uninstalling does not erase them.
+To remove a native package, use your software manager, `sudo apt remove epixnet`
+or `sudo dnf remove epixnet`. For an AppImage, delete the file. Profiles, keys,
+wallets and sites remain in your user data directory.
 
 If a release only has the older `.tar.gz`, extract the entire archive into a
 permanent folder and run its `install.sh`. Keep the `firefox` folder alongside
