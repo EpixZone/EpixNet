@@ -7,21 +7,21 @@ assume.
 | You want | Use |
 | --- | --- |
 | The data folder | `--print-data-dir` |
+| The HTTP proxy URL for a .epix web site | `--print-proxy-url` |
 | The address of a `.epix` name | `--resolve <name.epix>` |
 | A ZIP of the signed public files | `--export-xite <xite> <file.zip>` |
 | The same files in a new folder | `--export-xite <xite> --directory <folder>` |
 | To know if EpixNet is running | `GET /EpixNet-Internal/Status` |
 | The dashboard port | the `ui_port` file in the data folder |
 
-The three options exist in `epix-server` and in `epix-browser`, with the
+These options exist in `epix-server` and in `epix-browser`, with the
 same answers. On Windows and in EpixNet Portable only `epix-browser` is
 installed, so use that one there. A successful export is silent. The other
-two options print one line. The browser handles all three before starting
+options print one line. The browser handles them before starting
 Firefox, the tray or a node. They take no node lock.
 
-Exit codes are the same for all three: `0` for an answer, `1` when there is
-none (the reason is on the standard error), `2` for a command line that is
-not complete.
+Exit code `0` means success. Code `1` means there is no answer, with the
+reason on standard error. Code `2` means the command line is incomplete or invalid.
 
 If you start EpixNet with `--data-dir` or `EPIX_DATA_DIR`, give the same one
 to these options. They look for the node that runs for that folder.
@@ -54,6 +54,41 @@ This request needs no header. `/StatsJson` answers the same way with totals.
 
 With a dashboard password both answer with the login page, as HTML and with
 status 200. Check that the answer is JSON before you trust it.
+
+## Fetching .epix web sites
+
+Ask the running node for its local HTTP proxy. Substitute a web name for
+`example.epix` and use either command.
+
+```sh
+proxy="$(epix-server --print-proxy-url)" || exit 1
+no_proxy= http_proxy="$proxy" https_proxy="$proxy" wget https://example.epix/
+curl --noproxy "" --proxy "$proxy" --fail https://example.epix/
+```
+
+Use `epix-browser --print-proxy-url` if you have the desktop app. Both
+commands check the node's signed reply for the selected data folder and
+print one URL such as `http://127.0.0.1:49152`. Ask again after a restart.
+`ui_port` belongs to the dashboard. The browser's own xite proxy and the
+Tor SOCKS listener serve different purposes.
+
+The proxy accepts HTTP GET and HEAD on port 80 and HTTPS CONNECT on port
+443 for single-label `.epix` names. It verifies the xID records and follows
+up to eight CNAME links. Only public IP addresses are eligible. If the
+name has an EPIXNET record, it stays a xite even when it also has A or
+AAAA records. The proxy returns 409. Use `--export-xite` for its signed files.
+
+HTTPS goes straight through the tunnel. Your client checks the certificate
+for the original `.epix` name, including when a CNAME points elsewhere.
+If the site uses a private CA you trust, pass its certificate with
+`wget --ca-certificate=ca.pem` or `curl --cacert ca.pem`.
+
+The proxy follows the node's Tor setting. In `enable` and `always` modes
+it uses Tor for destination DNS and connections, and returns an error
+while Tor is unavailable. In `always` mode the node also routes xID
+requests through Tor. Only `disable` permits direct web connections.
+An offline node starts no proxy. If discovery fails, stop the script so
+the client cannot accidentally try the system resolver.
 
 ## Xite addresses
 

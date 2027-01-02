@@ -8,6 +8,33 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 #[path = "peer_session_tests.rs"]
 mod session_tests;
 
+/// Public unicast destinations for web requests and community trackers.
+/// Check the numeric address that will be dialed, including DNS answers.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            (1..224).contains(&a)
+                && !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    (a, b, c),
+                    (100, 64..=127, _) | (192, 0, 0) | (192, 88, 99) | (198, 18..=19, _)
+                )
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            // Exclude special-use, documentation, 6to4 and IPv4-mapped addresses.
+            (a & 0xe000) == 0x2000
+                && a != 0x2002
+                && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
+                && !(a == 0x3fff && (b & 0xf000) == 0)
+        }
+    }
+}
+
 /// The peer-address category, matching EpixNet's `helper.getIpType` and the
 /// PEX buckets (`ipv4`/`ipv6`/`onion`/`i2p`). Reticulum peers are `rns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

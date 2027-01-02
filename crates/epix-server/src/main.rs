@@ -60,18 +60,20 @@ fn print_help() {
     println!("Usage: epix-server [options] [xite address | name.epix | epix://link]");
     println!("       epix-server [--data-dir <folder>] <action> [args...]");
     println!("       epix-server [--data-dir <folder>] --print-data-dir");
+    println!("       epix-server [--data-dir <folder>] --print-proxy-url");
     println!("       epix-server [--data-dir <folder>] --resolve <name.epix>");
     println!("       epix-server [--data-dir <folder>] --export-xite <xite> <file.zip>");
     println!("       epix-server [--data-dir <folder>] --export-xite <xite> --directory <folder>");
     println!();
     println!("Options:");
     use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
-    let [resolve_help, export_help] = epix_node::script::help_rows();
+    let [proxy_help, resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys and settings"),
             print_data_dir_help(),
+            proxy_help,
             resolve_help,
             export_help,
             help_option(
@@ -109,7 +111,7 @@ fn is_launch(args: &[std::ffi::OsString]) -> bool {
 }
 
 async fn run(args: Vec<std::ffi::OsString>) {
-    // A script asks the running node for an address or an archive. This
+    // A script asks the running node for a proxy URL, address or export. This
     // starts no node and takes no lock, so it works beside the running app.
     // It is read before the arguments are required to be Unicode: the file
     // to write is a path, and a path need not be.

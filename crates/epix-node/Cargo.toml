@@ -28,6 +28,9 @@ epix-runtime = { path = "../epix-runtime", default-features = false }
 # Absent from the iOS build, which never enables `bittorrent`.
 epix-bt = { path = "../epix-bt", optional = true }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "fs"] }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["http1", "client", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 serde_json = "1"
 async-trait = "0.1"
 # A process-wide tracing subscriber so arti's Tor bootstrap diagnostics (and
@@ -48,8 +51,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-default = ["tor", "i2p-autostart", "mesh", "inbound-seeding", "local-discovery", "evx"]
+default = ["tor", "i2p-autostart", "mesh", "inbound-seeding", "local-discovery", "evx", "http-proxy"]
 tor = ["epix-runtime/tor"]
+# Only the two scriptable launchers expose the local web proxy.
+http-proxy = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "tokio/net", "tokio/io-util"]
 # Desktop workers or the mobile interpreter, selected by the target.
 # The native messaging host builds without this feature.
 evx = ["dep:epix-evx"]

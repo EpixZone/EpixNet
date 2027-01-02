@@ -6,6 +6,8 @@
 //! node owns everything else (peer discovery, cloning, the UI server, the
 //! background runtime loops, and - when enabled - in-process Tor).
 
+#[cfg(feature = "http-proxy")]
+mod http_proxy;
 pub mod mobile_sync;
 pub mod script;
 mod user_sync;
@@ -5624,6 +5626,11 @@ async fn serve(
     // now; snapshot them so the Config page can tell a saved-but-not-yet-live
     // change apart and offer a restart.
     state.snapshot_boot_config().await;
+
+    #[cfg(feature = "http-proxy")]
+    if let Err(error) = http_proxy::start(state.clone(), startup_network_policy).await {
+        state.log("WARN", format!("Could not start the .epix HTTP proxy: {error}")).await;
+    }
 
     let server = UiServer::with_registry_and_media(
         state.clone(),

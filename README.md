@@ -331,20 +331,22 @@ Get-ChildItem -LiteralPath "$data\data"
 
 ### Asking a running EpixNet from a script
 
-Two more options use the running EpixNet. Both exit without starting a new node or opening a browser.
+These options use the running EpixNet and exit without starting a new node or opening a browser.
 
 ```sh
 epix-server --resolve talk.epix                  # prints the xite address of a name
 epix-server --export-xite talk.epix talk.zip     # writes a ZIP file
 epix-server --export-xite talk.epix --directory ./talk  # creates a new folder
+epix-server --print-proxy-url                    # prints the local HTTP proxy URL
 ```
 
 - `--resolve` prints the `epix1...` address on one line. It looks up the xite record and ignores IP and mail records. Nothing is downloaded.
 - `--export-xite` writes the same checked public files as the sidebar's **Save as .zip**. With `--directory`, the parent must exist and the destination must be new. The example puts the root manifest at `./talk/content.json`.
-- Both take an address, an `<address>.epix` alias, a name or an `epix://` link. For an address, `--resolve` needs no running EpixNet and tells you if it is mistyped.
+- `--resolve` and `--export-xite` take an address, an `<address>.epix` alias, a name or an `epix://` link. For an address, `--resolve` needs no running EpixNet and tells you if it is mistyped.
+- `--print-proxy-url` finds the loopback HTTP proxy for [fetching .epix web sites with wget or curl](docs/scripting.md#fetching-epix-web-sites). The port can change each time EpixNet starts.
 - EpixNet must be running for the same data folder. If you start it with `--data-dir` or `EPIX_DATA_DIR`, give the same one here.
 - Exit code 0 is an answer. 1 means there is none, with the reason on the standard error. 2 is a command line that is not complete.
-- `epix-browser` takes both options too. Use it where only the desktop app is installed.
+- `epix-browser` takes the same options. Use it where only the desktop app is installed.
 
 [EpixNet for script authors](docs/scripting.md) has the address and name rules, the status check and what a xite folder holds.
 

@@ -1,4 +1,4 @@
-//! `epix-browser --resolve` and `--export-xite` answer a script through the
+//! `--print-proxy-url`, `--resolve` and `--export-xite` answer a script through the
 //! node that already runs. The real launcher must not start a node or a
 //! browser for them, and must not write a log, a profile or a login item.
 
@@ -83,6 +83,8 @@ fn a_request_without_a_running_node_fails_and_starts_nothing() {
     let root = tempfile::tempdir().unwrap();
     let home = home(&root);
     let ask = |arguments: &[&str]| finish(launcher(Path::new(LAUNCHER), &home).args(arguments));
+    let said = failure(&ask(&["--print-proxy-url"]), 1);
+    assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
     let said = failure(&ask(&["--resolve", "talk.epix"]), 1);
     assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
     let said = failure(&ask(&["--export-xite", DASH, "dash.zip"]), 1);
@@ -93,6 +95,8 @@ fn a_request_without_a_running_node_fails_and_starts_nothing() {
     // request that is a mistake, and it must not open anything.
     for arguments in [
         &["--resolve"][..],
+        &["--print-proxy-url", "--background"],
+        &["--print-proxy-url=1"],
         &["--resolve", "talk.epix", "blog.epix"],
         &["--background", "--resolve", DASH],
         &["--export-xite", DASH],

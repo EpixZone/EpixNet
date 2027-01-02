@@ -17,6 +17,8 @@ fn a_request_is_its_option_its_values_and_nothing_else() {
     assert_eq!(take(&["talk.epix"]), Ok(None));
     // Only the exact spelling counts, as for every other launch option.
     assert_eq!(take(&["--resolved", "talk.epix"]), Ok(None));
+    assert_eq!(take(&["--print-proxy-url"]), Ok(Some(Request::PrintProxyUrl)));
+    assert!(take(&["--print-proxy-url=1"]).unwrap_err().contains("takes no value"));
     assert_eq!(
         take(&["--resolve", "talk.epix"]),
         Ok(Some(Request::Resolve("talk.epix".into())))
@@ -51,6 +53,9 @@ fn a_request_is_its_option_its_values_and_nothing_else() {
     // launch: a script must not start a node by a slip.
     for extra in [
         &["--resolve", "talk.epix", "blog.epix"][..],
+        &["--print-proxy-url", "talk.epix"],
+        &["--print-data-dir", "--print-proxy-url"],
+        &["--print-proxy-url", "--resolve", "talk.epix"],
         &["dashboard.epix", "--resolve", "talk.epix"],
         &["--background", "--export-xite", DASH, "out.zip"],
         &["--export-xite", DASH, "--directory", "folder", "extra"],

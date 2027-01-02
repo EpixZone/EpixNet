@@ -1,6 +1,6 @@
-//! Answers for shell scripts: `--resolve` and `--export-xite`.
+//! Answers for shell scripts: `--print-proxy-url`, `--resolve` and `--export-xite`.
 //!
-//! Both ask the node that already runs for the data folder. They start no
+//! These ask the node that already runs for the data folder. They start no
 //! node, take no lock and write nothing in the data folder, so a script can
 //! call them beside the running app.
 
@@ -11,6 +11,8 @@ use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+/// The option that prints the running node's local HTTP proxy URL.
+pub const PRINT_PROXY_URL_OPTION: &str = "--print-proxy-url";
 /// The option that prints the xite address of a name.
 pub const RESOLVE_OPTION: &str = "--resolve";
 /// The option that saves a xite's signed public files.
@@ -20,6 +22,8 @@ const DIRECTORY_OPTION: &str = "--directory";
 /// What a script asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
+    /// Print the local HTTP proxy URL.
+    PrintProxyUrl,
     /// Print the address of this name, alias, address or link.
     Resolve(String),
     /// Save this xite as a ZIP file.
@@ -29,8 +33,12 @@ pub enum Request {
 }
 
 /// The help rows that `epix-server` and `epix-browser` share.
-pub fn help_rows() -> [HelpOption; 2] {
+pub fn help_rows() -> [HelpOption; 3] {
     [
+        help_option(
+            PRINT_PROXY_URL_OPTION,
+            &["Print the running node's HTTP proxy URL for .epix domains."],
+        ),
         help_option(
             &format!("{RESOLVE_OPTION} <name.epix>"),
             &[
@@ -60,18 +68,23 @@ fn value(args: &[OsString], index: usize) -> Option<&OsString> {
 pub fn take_request(args: &[OsString]) -> Result<Option<Request>, String> {
     // `--resolve=name` is a habit from other tools. Read as a launch it would
     // start the app, so say how the option is written.
-    for option in [RESOLVE_OPTION, EXPORT_XITE_OPTION] {
+    let options = [PRINT_PROXY_URL_OPTION, RESOLVE_OPTION, EXPORT_XITE_OPTION];
+    for option in options {
         let joined = format!("{option}=");
         if args.iter().any(|arg| arg.to_string_lossy().starts_with(&joined)) {
-            return Err(format!("Write {option} and its value as separate words, without ="));
+            return Err(match option {
+                PRINT_PROXY_URL_OPTION => format!("{option} takes no value"),
+                _ => format!("Write {option} and its value as separate words, without ="),
+            });
         }
     }
-    let Some(index) = args.iter().position(|arg| arg == RESOLVE_OPTION || arg == EXPORT_XITE_OPTION)
-    else {
+    let Some(index) = args.iter().position(|arg| options.iter().any(|&option| arg == option)) else {
         return Ok(None);
     };
     let name = |index: usize| value(args, index).and_then(|value| value.to_str()).map(str::to_string);
-    let (request, used) = if args[index] == RESOLVE_OPTION {
+    let (request, used) = if args[index] == PRINT_PROXY_URL_OPTION {
+        (Request::PrintProxyUrl, 1)
+    } else if args[index] == RESOLVE_OPTION {
         let name = name(index + 1)
             .ok_or_else(|| format!("{RESOLVE_OPTION} requires a name, such as talk.epix"))?;
         (Request::Resolve(name), 2)
@@ -226,6 +239,13 @@ pub async fn export(root: &Path, input: &str, output: &Path) -> Result<(), Strin
 /// Carry out a request. `Ok(Some(line))` is the one line to print.
 pub async fn answer(request: Request, root: &Path) -> Result<Option<String>, String> {
     match request {
+        Request::PrintProxyUrl => {
+            let node = find_node(root)?;
+            let port = node_client::http_proxy_port(node.endpoint, &node.token)
+                .await
+                .map_err(|failure| explain(failure, root, &node))?;
+            Ok(Some(format!("http://{}:{port}", Ipv4Addr::LOCALHOST)))
+        }
         Request::Resolve(name) => resolve(root, &name).await.map(Some),
         Request::Export { xite, output } => export(root, &xite, &output).await.map(|()| None),
         Request::ExportDirectory { xite, output } => {

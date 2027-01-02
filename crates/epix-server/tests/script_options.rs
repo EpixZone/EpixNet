@@ -1,4 +1,4 @@
-//! `--resolve` and `--export-xite` answer a script through the node that
+//! `--print-proxy-url`, `--resolve` and `--export-xite` use the node that
 //! already runs. The real server runs with a home of its own. It must start
 //! nothing and write nothing in the data folder.
 
@@ -80,12 +80,14 @@ fn an_address_is_answered_without_a_node_and_creates_nothing() {
 }
 
 #[test]
-fn a_name_or_an_export_without_a_running_node_fails_and_starts_nothing() {
+fn a_request_without_a_running_node_fails_and_starts_nothing() {
     let root = tempfile::tempdir().unwrap();
     let home = home(&root);
     let said = failure(&run(server(&home).args(["--resolve", "talk.epix"])), 1);
     assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
     let chosen = home.join("chosen");
+    let said = failure(&run(server(&home).args(["--print-proxy-url", "--data-dir=chosen"])), 1);
+    assert!(said.contains(&format!("{}", chosen.display())), "{said}");
     let said = failure(
         &run(server(&home).args(["--data-dir", "chosen", "--export-xite", DASH, "dash.zip"])),
         1,
@@ -112,6 +114,8 @@ fn a_request_that_is_not_complete_is_a_usage_error_never_a_launch() {
     let home = home(&root);
     for arguments in [
         &["--resolve"][..],
+        &["--print-proxy-url", "--print-data-dir"],
+        &["--print-proxy-url=1"],
         &["--resolve", "talk.epix", "blog.epix"],
         &["dashboard.epix", "--resolve", "talk.epix"],
         &["--export-xite", DASH],
@@ -129,10 +133,11 @@ fn a_request_that_is_not_complete_is_a_usage_error_never_a_launch() {
 }
 
 #[test]
-fn help_names_both_options() {
+fn help_names_script_options() {
     let root = tempfile::tempdir().unwrap();
     let output = run(server(&home(&root)).arg("--help"));
     let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--print-proxy-url"), "{help}");
     assert!(help.contains("--resolve <name.epix>"), "{help}");
     assert!(help.contains("--export-xite <xite> <file.zip>"), "{help}");
     assert!(help.contains("--export-xite <xite> --directory <folder>"), "{help}");
@@ -153,7 +158,7 @@ async fn the_running_node_of_the_folder_is_asked_and_its_answer_reported() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::fs::write(data.join("ui_addr"), listener.local_addr().unwrap().to_string()).unwrap();
     std::fs::write(data.join("private/nmh-auth-token"), state.nmh_token()).unwrap();
-    let node = tokio::spawn(epix_ui::UiServer::new(state).serve_on(listener));
+    let node = tokio::spawn(epix_ui::UiServer::new(state.clone()).serve_on(listener));
     let before = names(&data);
 
     let ask = |arguments: &'static [&'static str]| {
@@ -161,6 +166,17 @@ async fn the_running_node_of_the_folder_is_asked_and_its_answer_reported() {
         command.arg("--data-dir").arg(&data).args(arguments);
         tokio::task::spawn_blocking(move || run(&mut command))
     };
+    // The proxy can use a different port on each start. No fallback to a
+    // default or a stale address when the node has no listener.
+    state.set_http_proxy_port(Some(45123)).await;
+    let output = ask(&["--print-proxy-url"]).await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"http://127.0.0.1:45123\n");
+    state.set_http_proxy_port(None).await;
+    let said = failure(&ask(&["--print-proxy-url"]).await.unwrap(), 1);
+    assert!(said.contains("HTTP proxy is unavailable"), "{said}");
+
     // This node has no name registry and no xite. Both answers are its own.
     let said = failure(&ask(&["--resolve", "nobody.epix"]).await.unwrap(), 1);
     assert!(said.contains("EpixNet could not resolve nobody.epix"), "{said}");
@@ -171,6 +187,8 @@ async fn the_running_node_of_the_folder_is_asked_and_its_answer_reported() {
 
     // Another run's token in the folder: the listener is not trusted.
     std::fs::write(data.join("private/nmh-auth-token"), "ab".repeat(32)).unwrap();
+    let said = failure(&ask(&["--print-proxy-url"]).await.unwrap(), 1);
+    assert!(said.contains("is not the EpixNet of the data folder"), "{said}");
     let said = failure(&ask(&["--resolve", "nobody.epix"]).await.unwrap(), 1);
     assert!(said.contains("is not the EpixNet of the data folder"), "{said}");
 

@@ -15,7 +15,7 @@ pub mod tracker_pc;
 #[cfg(feature = "bittorrent")]
 pub use bittorrent::{announce_bittorrent, announce_community_tracker};
 
-use epix_core::PeerAddr;
+use epix_core::{peer::is_public_ip as public_tracker_ip, PeerAddr};
 use sha2::{Digest, Sha256};
 
 /// A xite's tracker hash: `sha256(address)` (matches the reference address_hash).
@@ -45,32 +45,6 @@ pub enum Tracker {
     Bt(String),
     /// From a signed community contribution. Dial only pinned public destinations.
     CommunityBt(String),
-}
-
-fn public_tracker_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && a != 0
-                && a < 224
-                && !(a == 100 && (64..128).contains(&b))
-                && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
-                && !(a == 198 && (b == 18 || b == 19))
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            // Global unicast only. Exclude special-use, documentation, and 6to4.
-            (a & 0xe000) == 0x2000
-                && a != 0x2002
-                && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
-                && !(a == 0x3fff && (b & 0xf000) == 0)
-        }
-    }
 }
 
 impl Tracker {
