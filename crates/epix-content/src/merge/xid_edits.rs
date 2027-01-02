@@ -129,7 +129,7 @@ fn project(
             .collect();
         // Give the existing DB and feed folds the same unmodified signed
         // version. The signature still identifies the actual editing device.
-        if let Some(winner) = frontier_winner(&candidates) {
+        if let Some(winner) = frontier_winner(candidates) {
             keep.insert(sign_of(winner));
         }
     }

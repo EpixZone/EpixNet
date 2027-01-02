@@ -7,7 +7,8 @@
 //! that content.json uses. The signature is `epix-crypt`'s recoverable ECDSA,
 //! so verification RECOVERS the signer and compares it to the record's
 //! immutable `author` (author-continuity). This is the per-record integrity
-//! check that replaces the whole-file sha512 for a merge file.
+//! check that replaces the whole-file sha512 for a merge file. New records
+//! additionally carry an ML-DSA proof over the hub or the exact merge file.
 //!
 //! Signing happens on the node (`recordSign` WS command) with the user's
 //! cert-aware auth key, so canonicalization only ever runs in Rust - there is
@@ -18,6 +19,7 @@ pub mod hybrid;
 use crate::canonical::dumps_sorted;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Max future skew allowed for a record `clock` (milliseconds). A record whose
 /// `clock` is beyond `now_ms + this` is rejected so a device cannot pin
@@ -71,6 +73,8 @@ pub struct RecordContext {
     /// The hub requires records to carry `ctx`.
     pub required: bool,
     record_keys: Option<Value>,
+    user_pins: BTreeMap<String, String>,
+    legacy_records: BTreeSet<String>,
 }
 
 impl RecordContext {
@@ -85,11 +89,43 @@ impl RecordContext {
                 .and_then(Value::as_str)
                 == Some("required"),
             record_keys,
+            ..Self::default()
         }
     }
 
+    /// Use the verified manifest governing this merge file. A change of
+    /// active xID does not remove the keys of earlier linked signers.
+    pub fn with_user_manifest(mut self, manifest: Option<&Value>) -> Self {
+        let Some(content) = manifest else { return self };
+        let Some((signer, fingerprint)) = crate::user_proof::pin(content) else {
+            return self;
+        };
+        if let Some(pins) = content[crate::user_proof::PINS].as_object() {
+            for (address, pin) in pins {
+                if let Some(value) = pin.as_str() {
+                    self.user_pins.insert(address.clone(), value.to_owned());
+                }
+            }
+        }
+        self.user_pins.insert(signer.to_owned(), fingerprint);
+        if let Some(records) = self.legacy_list(content) {
+            self.legacy_records.extend(records.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        self
+    }
+
+    fn legacy_list<'a>(&self, manifest: &'a Value) -> Option<&'a Vec<Value>> {
+        let (hub, path) = self.expected.split_once('/')?;
+        if manifest["address"] != hub {
+            return None;
+        }
+        let dir = manifest["inner_path"].as_str()?.strip_suffix("content.json")?;
+        let relative = path.strip_prefix(dir)?;
+        manifest[crate::user_proof::LEGACY][relative].as_array()
+    }
+
     pub fn hybrid_required(&self) -> bool {
-        self.record_keys.is_some()
+        self.record_keys.is_some() || !self.user_pins.is_empty()
     }
 
     /// No context known: only a record's own signature rules apply.

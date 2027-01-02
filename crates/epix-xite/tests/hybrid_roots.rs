@@ -231,6 +231,7 @@ fn developers_and_owner_can_replace_a_revoked_edition() {
             ChildSigner {
                 private_key: &key,
                 publisher_seed: Some(&owner_seed),
+                user_seed: None,
             },
             5.0,
             &Default::default(),

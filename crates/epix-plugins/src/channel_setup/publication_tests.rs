@@ -68,6 +68,10 @@ async fn assert_over_limit(
     assert!(row.bundle_json.is_none());
 }
 
+// The signed user manifest now includes a public ML-DSA-65 key, signature,
+// pinned fingerprint and file entries. Leave room for the xID credential too.
+pub(crate) const SIGNED_USER_HEADROOM: usize = 24 * 1024;
+
 pub(crate) async fn publication_fixture(
     home: &tempfile::TempDir,
     name: &str,
@@ -137,9 +141,17 @@ async fn oversized_publications_preserve_the_signed_directory() {
 }
 
 #[tokio::test]
+async fn insufficient_space_never_downgrades_a_directory_signature() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, ms, storage, identity) = publication_fixture(&home, "shortmanifest", 4096).await;
+    assert_over_limit(&state, &ms, &identity).await;
+    assert!(!storage.exists(&format!("data/users/{}/content.json", identity.xid())));
+}
+
+#[tokio::test]
 async fn a_bundle_that_fits_alone_cannot_replace_a_signed_file_without_its_credential() {
     let home = tempfile::tempdir().unwrap();
-    let (state, ms, storage, identity) = publication_fixture(&home, "bundlepartial", 4096).await;
+    let (state, ms, storage, identity) = publication_fixture(&home, "bundlepartial", 10 * 1024).await;
     let dir = format!("data/users/{}", identity.xid());
     let primary = format!("{dir}/data.json");
     let manifest = format!("{dir}/content.json");
@@ -178,7 +190,7 @@ async fn a_bundle_that_fits_alone_cannot_replace_a_signed_file_without_its_crede
 async fn publication_waits_for_missing_or_stale_sibling_files() {
     let home = tempfile::tempdir().unwrap();
     let (state, ms, storage, identity) =
-        publication_fixture(&home, "bundlesiblings", 16 * 1024).await;
+        publication_fixture(&home, "bundlesiblings", SIGNED_USER_HEADROOM).await;
     let dir = format!("data/users/{}", identity.xid());
     let manifest = format!("{dir}/content.json");
     let auth = &identity.auth_address;
@@ -225,6 +237,9 @@ async fn publication_waits_for_missing_or_stale_sibling_files() {
         .is_ok());
     let signed: Value = serde_json::from_slice(&storage.read(&manifest).unwrap()).unwrap();
     assert!(signed["signs"][auth].is_string());
+    let (signer, _) = epix_content::user_proof::pin(&signed).unwrap();
+    assert_eq!(signer, identity.auth_address);
+    assert!(epix_content::verify_signer(&signed, signer));
     for file in [bundle, credential] {
         let bytes = storage.read(&format!("{dir}/{file}")).unwrap();
         assert_eq!(

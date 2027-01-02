@@ -214,6 +214,7 @@ impl AppState {
                     .insert(
                         path.clone(),
                         MergeRule {
+                            governing: governing.to_owned(),
                             signers: signers.clone(),
                             max_size,
                         },

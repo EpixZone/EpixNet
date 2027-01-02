@@ -624,8 +624,9 @@ mod tests {
     #[tokio::test]
     async fn only_a_current_and_committed_bundle_for_the_exact_name_can_receive_controls() {
         let dir = tempfile::tempdir().unwrap();
+        use crate::channel_setup::publication_tests::{publication_fixture, SIGNED_USER_HEADROOM};
         let (state, ms, storage, identity) =
-            crate::channel_setup::publication_tests::publication_fixture(&dir, "controls", 4096).await;
+            publication_fixture(&dir, "controls", SIGNED_USER_HEADROOM).await;
         let name = identity.xid();
         let auth = &identity.auth_address;
         let key = &identity.auth_privatekey;

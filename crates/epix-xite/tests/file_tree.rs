@@ -65,6 +65,7 @@ impl Owner {
             ChildSigner {
                 private_key: &self.key,
                 publisher_seed: Some(&self.seed),
+                user_seed: None,
             },
             time,
             &Default::default(),
