@@ -32,6 +32,42 @@ signature and include rules. It can fetch the page without the files.
 Full optional sync requests missing pages before enumerating payloads.
 The user's optional download settings still apply.
 
+## Large regular file listings
+
+For a direct owner-signed optional page with a single directory of
+payloads, the native signer promotes the list when it passes 2,048
+entries. Set `hybrid_owner: true` in the include, give the owner the
+matching hybrid signing key and leave `max_size_optional` unset.
+Delegated and quota-limited includes keep their existing flat format.
+
+A promoted child sets `file_tree: 1` and `optional_tree: 1`. At most 16
+direct descriptors in `files_optional` authenticate a tree under
+`pages/files-<hex>.json`. Reserve this namespace for the signer. Each
+index step adds one digit of the filename route. Each leaf has at most
+1,024 regular optional declarations. A page is at most 512 KiB. The
+payload keeps its path, digest, range support and optional sharing
+settings. Explicit local deletions take effect on the next signature.
+When using `keep_missing`, missing optional files stay listed.
+
+For a link or a player, request the signed parent first. An explicit
+proof request fetches only the matching metadata branch. Ordinary
+`optionalFileInfo` stays local for diagnostics.
+
+```js
+await frame.cmd("fileNeed", { inner_path: "data/public/Films/content.json" });
+const inner_path = "data/public/Films/example.webm";
+const info = await frame.cmd("optionalFileInfo", { inner_path, need_proof: true });
+```
+
+Check the returned size and digest against the listing before starting
+playback. `fileNeed` on a payload also obtains its proof. Explicit full
+sync visits all branches. Each page is checked against the current
+signature before use. A publisher inspecting a newly signed branch
+before repinning the parent can request a local metadata page with
+`fileGet`, `draft: true`, `required: false` and a byte limit. Only
+owned Xites can use this mode. Verify its digest against the newly
+signed parent. Cross-origin callers cannot read drafts.
+
 ## Reading a window
 
 Call `fileReadRange` with `inner_path`, the file's signed `sha512`, a
@@ -82,14 +118,15 @@ const options = { source: "inbox", inner_path: "imports/" + folderId };
 const request = (action, fields = {}) =>
   frame.cmd("fileImport", { ...options, action, ...fields });
 const { directory } = await request("prepare");
-const snapshot = await request("list");
+const snapshot = await request("list", { page_size: 4096 });
 ```
 
 1. `prepare` creates a missing folder and returns its profile-relative
    `directory`. Display this location to the owner. The inbox response
    also includes an opaque `directory_id` tied to this local directory.
 2. `list` returns `directory`, `exists`, `manifest_modified` and up to
-   4,096 direct `files`. Each row includes `name`, `size`, `modified`,
+   4,096 direct `files` per page. Follow the [listing cursor](file-import.md)
+   until `next` is null before reviewing changes. Each row includes `name`, `size`, `modified`,
    `revision` and `partial`. Times are Unix milliseconds. A public
    `content.json` contributes its modification time instead of a row.
    Otherwise `manifest_modified` is null. Existing inboxes also return

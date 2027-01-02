@@ -41,10 +41,12 @@ mod sidebar_mutations;
 mod optional_requests;
 mod optional_pages;
 mod optional_tree;
+mod file_tree;
 mod retirement;
 mod seeding;
 pub use optional_pages::is_optional_page;
 mod download_removal;
+mod file_delete;
 mod file_join;
 pub(crate) mod file_upload;
 mod sparse_mirror;
@@ -5313,6 +5315,19 @@ pub struct UserContentSigner {
 enum ChildApproval {
     User(UserContentSigner),
     Directory { expected_revision: String, as_owner: bool },
+}
+
+// Keep borrowed authority and the tree guard in the signing task through
+// every durable write, including rollback. A paginated draft can require
+// thousands of journal flushes. Hand the runtime worker to other tasks
+// while they run so that WebSocket keepalives and peer RPCs still progress.
+fn signing_io<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
 }
 
 struct ChildSigningDraft<'a> {
@@ -13621,6 +13636,7 @@ impl AppState {
         let worker_transaction = ManifestTransaction { lease: transaction.lease.clone() };
         let worker_content = content.clone();
         let worker_bytes = bytes.to_vec();
+        let retirement_store = store.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             let result = (|| -> Result<_, String> {
                 let prepared = commit_xite
@@ -13652,7 +13668,7 @@ impl AppState {
                     })
                     .collect::<HashMap<_, _>>();
                 let withdrawals = retirement::root_changes(
-                    &previous_archive_contents, &protected_archive_contents,
+                    &commit_xite.storage, retirement_store.as_deref(), &previous_archive_contents, &protected_archive_contents,
                 );
                 let archive = RootArchive {
                     prepared,
@@ -13688,9 +13704,9 @@ impl AppState {
         // synchronous critical section under the tree and registry guards.
         let mut xites = self.xites.write().await;
         let previous_declarations = self.verified_object_declarations_for(canonical);
-        let commit_result = self.promote_root_locked(
+        let commit_result = signing_io(|| self.promote_root_locked(
             &root, &xites, &databases, &mut commit_xite, archive, store.as_ref(),
-        );
+        ));
         let mut adoption = RootAdoption::default();
         if commit_result.is_ok() {
             self.withhold_replaced_files(canonical, &previous_declarations, &verified_index.declarations);
@@ -14787,6 +14803,11 @@ impl AppState {
             )?;
             (parent_path, parent_chain, snapshot, parent_content)
         };
+        // A move can update a flat directory and a tree in either order.
+        // Until the new root pins both, retain the previous authority and
+        // Store claims. Replaced branches fail the previous digest check.
+        let file_draft = before_promotion.is_some()
+            && file_tree::pending_pin(&parent_content, inner_path, bytes);
         let mut xid_names = parent_snapshot
             .children
             .iter()
@@ -14912,69 +14933,55 @@ impl AppState {
             if let Some(check) = before_promotion {
                 check()?;
             }
-            let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
-                retirement::changes(inner_path, old, Some(&lease.content))
-            }).unwrap_or_default();
-            self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
-            let mut promotion = Self::begin_staged_promotion(
-                &xite.storage,
-                transaction,
-                &archive_targets,
-                &archive_prune_dirs,
-                store.clone(),
-            )
-            .map_err(|error| format!("could not prepare child promotion: {error}"))?;
-            let governing_path = xite
-                .storage
-                .path(inner_path)
-                .map_err(|error| error.to_string())?;
-            if let Err(error) = promotion.apply() {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!("could not apply child promotion: {error}"),
-                    Err(rollback) => {
-                        format!("{error}; child promotion rollback also failed: {rollback}")
+            signing_io(|| {
+                if !file_draft {
+                    let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
+                        retirement::changes(inner_path, old, Some(&lease.content))
+                    }).unwrap_or_default();
+                    self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
+                }
+                let mut promotion = Self::begin_staged_promotion(
+                    &xite.storage,
+                    transaction,
+                    &archive_targets,
+                    &archive_prune_dirs,
+                    store.clone(),
+                )
+                .map_err(|error| format!("could not prepare child promotion: {error}"))?;
+                let governing_path = xite
+                    .storage
+                    .path(inner_path)
+                    .map_err(|error| error.to_string())?;
+                // Roll back the same staged files and signed header on
+                // any failure, including an in-memory authority refresh.
+                let commit = || -> Result<(), String> {
+                    promotion.apply()
+                        .map_err(|error| format!("could not apply child promotion: {error}"))?;
+                    commit_xite.commit_prepared_archive_update(prepared)
+                        .map_err(|error| format!("could not commit child manifest: {error}"))?;
+                    promotion.mark_manifest_committed(&governing_path)
+                        .map_err(|error| format!("could not persist committed child promotion phase: {error}"))?;
+                    if !file_draft {
+                        self.refresh_verified_governing_paths(
+                            key,
+                            &lease.canonical,
+                            &xite.storage,
+                            inner_path,
+                            (&parent_path, &parent_chain),
+                            &lease.content,
+                        ).map_err(|error| format!("verified declaration refresh failed: {error}"))?;
                     }
-                });
-            }
-            if let Err(error) = commit_xite.commit_prepared_archive_update(prepared) {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!("could not commit child manifest: {error}"),
-                    Err(rollback) => {
-                        format!("{error}; child manifest rollback also failed: {rollback}")
-                    }
-                });
-            }
-            if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!(
-                        "could not persist committed child promotion phase: {error}"
-                    ),
-                    Err(rollback) => format!(
-                        "could not persist committed child promotion phase: {error}; rollback also failed: {rollback}"
-                    ),
-                });
-            }
-            if let Err(error) = self.refresh_verified_governing_paths(
-                key,
-                &lease.canonical,
-                &xite.storage,
-                inner_path,
-                (&parent_path, &parent_chain),
-                &lease.content,
-            ) {
-                let rollback = promotion.rollback(&xite.storage, inner_path);
-                return Err(match rollback {
-                    Ok(()) => format!("verified declaration refresh failed: {error}"),
-                    Err(rollback) => format!(
-                        "verified declaration refresh failed: {error}; child rollback also failed: {rollback}"
-                    ),
-                });
-            }
-            let (promoted, warnings, retired) = promotion.finish(transaction);
-            Ok((promoted, warnings, retired, first_slot))
+                    Ok(())
+                };
+                if let Err(error) = commit() {
+                    return Err(match promotion.rollback(&xite.storage, inner_path) {
+                        Ok(()) => error,
+                        Err(rollback) => format!("{error}; child promotion rollback also failed: {rollback}"),
+                    });
+                }
+                let (promoted, warnings, retired) = promotion.finish(transaction);
+                Ok((promoted, warnings, retired, first_slot))
+            })
         }
         .await;
         let (promoted, warnings, retired, first_slot) = result?;
@@ -15002,7 +15009,7 @@ impl AppState {
         }
         if first_slot {
             self.register_xid_slot(lease, &xite.storage).await;
-        } else {
+        } else if !file_draft {
             self.register_new_manifest_objects(
                 &lease.canonical, &xite.storage, transaction, Vec::new(),
             ).await;
@@ -18559,6 +18566,7 @@ impl AppState {
         if let Some(tree) = self.optional_tree_request(address, inner_path).await {
             return tree.fetch(self, None).await;
         }
+        self.need_file_proof(address, inner_path).await?;
         self.file_need_at(address, inner_path, false, None, None).await
     }
 
@@ -23572,8 +23580,9 @@ impl AppState {
             id,
             authority,
             VerifiedDeclarationSection::File,
-            |content, governing| {
-            if Self::declared_object_id_at(content, governing, inner_path) != Some(id) {
+            |content, governing, storage| {
+            if Self::declared_object_id_at(content, governing, inner_path)
+                .or_else(|| file_tree::object_id(storage, content, governing, inner_path)) != Some(id) {
                 return Err(format!(
                     "stale EDX object {id} is no longer declared for {inner_path}"
                 ));
@@ -23596,7 +23605,7 @@ impl AppState {
         authority_id: epix_blob::ObjId,
         authority: Option<&EdxMaterializeAuthority>,
         section: VerifiedDeclarationSection,
-        recheck_declaration: impl Fn(&Value, &str) -> Result<(), String>,
+        recheck_declaration: impl Fn(&Value, &str, &XiteStorage) -> Result<(), String>,
     ) -> Result<(String, XiteStorage, MaterializePermit), String> {
         if let Some(what) = epix_content::verify::vcs_control_refusal(inner_path) {
             return Err(format!("refused {what}: {inner_path}"));
@@ -23646,7 +23655,7 @@ impl AppState {
                     &storage,
                     &declaration.authority_chain,
                 )?;
-                recheck_declaration(&snapshot_content, &declaration.governing)?;
+                recheck_declaration(&snapshot_content, &declaration.governing, &storage)?;
                 let xid_map = Self::resolve_rehome_xids(&snapshot).await;
                 Some((declaration, xid_map))
             } else {
@@ -23692,7 +23701,7 @@ impl AppState {
                         &current.authority_chain,
                         xid_map,
                     )?;
-                    recheck_declaration(&content, &current.governing)?;
+                    recheck_declaration(&content, &current.governing, &storage)?;
                 }
                 ManifestTransactionMode::FreshClone => {
                     if storage.exists(&authority.lease.governing) {
@@ -23724,7 +23733,7 @@ impl AppState {
             &storage,
             &declaration.authority_chain,
         )?;
-        recheck_declaration(&snapshot_content, &declaration.governing)?;
+        recheck_declaration(&snapshot_content, &declaration.governing, &storage)?;
         let xid_map = Self::resolve_rehome_xids(&snapshot).await;
         let activation = self.xite_activation_gate.clone().read_owned().await;
         let (current_storage, current_canonical) = {
@@ -23761,7 +23770,7 @@ impl AppState {
             &current.authority_chain,
             &xid_map,
         )?;
-        recheck_declaration(&content, &current.governing)?;
+        recheck_declaration(&content, &current.governing, &storage)?;
         Ok((
             canonical,
             storage,
@@ -23907,7 +23916,7 @@ impl AppState {
                 descriptor_id,
                 authority,
                 VerifiedDeclarationSection::Shard,
-                |content, governing| {
+                |content, governing, _| {
                     let current =
                         Self::declared_shard_entry_at(content, governing, inner_path)
                             .ok_or_else(|| {
@@ -24578,6 +24587,11 @@ impl AppState {
             content,
             &mut declarations,
         )?;
+        if content["file_tree"] == 1 {
+            self.with_verified_manifest(canonical, "content.json", |root| {
+                file_tree::append_local(&mut declarations, root, governing, content);
+            });
+        }
         if self.new_xid_slot(canonical, governing) {
             self.insert_xid_slot(canonical, governing, authority_chain, content, &declarations);
             if content.get("bundles").is_some() {
@@ -25661,6 +25675,7 @@ impl AppState {
             &root,
             &mut declarations,
         )?;
+        let mut paged = Vec::new();
         while let Some(child) = walk.next_path().map(str::to_string) {
             let governing = xite
                 .next_stored_manifest_governing_path(&walk, &child)
@@ -25722,11 +25737,17 @@ impl AppState {
                 verified.content(),
                 &mut declarations,
             )?;
+            // Apply the ordinary remote manifest budgets to direct
+            // declarations only. Descendants require local verified pages.
+            let direct = declarations.len();
+            file_tree::append_local(&mut declarations, &root, &child, verified.content());
+            paged.extend(declarations.drain(direct..));
             manifests.push(VerifiedManifestUnit {
                 inner_path: verified.inner_path().to_string(),
                 content: verified.content().clone(),
             });
         }
+        declarations.extend(paged);
         declarations.sort_by(|left, right| {
             left.id
                 .0
@@ -26353,6 +26374,13 @@ impl AppState {
                     .get("files_merged")
                     .and_then(|files| files.get(relative))
                     .map(|entry| (entry, false)),
+            };
+            let indirect;
+            let entry = if entry.is_none() && matches!(section, VerifiedDeclarationSection::File) {
+                indirect = self.tree_entry(canonical, &contents["content.json"], governing, content, relative);
+                indirect.as_ref().map(|row| (row, true))
+            } else {
+                entry
             };
             if let Some((entry, optional)) = entry {
                 return Some(VerifiedFileDeclaration {
@@ -27032,7 +27060,9 @@ impl AppState {
             &parent,
             &candidate.governing,
             &candidate.inner_path,
-        ) != Some(candidate.id)
+        ).or_else(|| file_tree::object_id(
+            &candidate.storage, &parent, &candidate.governing, &candidate.inner_path,
+        )) != Some(candidate.id)
         {
             return Err("candidate no longer declares the object".into());
         }
@@ -27212,7 +27242,9 @@ impl AppState {
             &content,
             &candidate.governing,
             &candidate.inner_path,
-        ) != Some(candidate.id)
+        ).or_else(|| file_tree::object_id(
+            &candidate.storage, &content, &candidate.governing, &candidate.inner_path,
+        )) != Some(candidate.id)
         {
             return Err("candidate no longer declares the object".into());
         }
@@ -28707,24 +28739,6 @@ impl AppState {
         self.delete_optional_or_file(address, inner_path, origin, identity_xite, false).await
     }
 
-    /// A local draft can declare a new optional file before the next signature.
-    fn local_optional_entry(
-        storage: &XiteStorage,
-        governing: &str,
-        relative_path: &str,
-    ) -> Result<bool, String> {
-        let bytes = match storage.read(governing) {
-            Ok(bytes) => bytes,
-            Err(epix_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(false);
-            }
-            Err(error) => return Err(format!("Could not read {governing}: {error}")),
-        };
-        let content = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|error| format!("Could not parse {governing}: {error}"))?;
-        Ok(content.get("files_optional").and_then(|files| files.get(relative_path)).is_some())
-    }
-
     // When reconciling a deletion in a file manager, remove only the
     // optional declaration. Never unlink a file recreated during review.
     pub(crate) async fn delete_optional_or_file(
@@ -28785,8 +28799,10 @@ impl AppState {
                 && declaration.relative_path == relative_path
                 && declaration.optional
         });
-        let is_optional = verified_optional
-            || Self::local_optional_entry(&storage, &governing, &relative_path)?;
+        let draft = self.deletion_draft(
+            &storage, &canonical, &governing, &relative_path, verified_optional,
+        )?;
+        let is_optional = draft.is_some();
         if only_if_missing && (!is_optional || storage.exists(inner_path)) {
             return Err("Expected a missing optional file. Review the directory again.".into());
         }
@@ -28804,22 +28820,7 @@ impl AppState {
             inner_path,
         )?;
         let result = (|| -> Result<(), String> {
-            if is_optional {
-                let bytes = storage
-                    .read(&governing)
-                    .map_err(|error| format!("Could not read {governing}: {error}"))?;
-                let mut json = serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|error| format!("Could not parse {governing}: {error}"))?;
-                let map = json
-                    .get_mut("files_optional")
-                    .and_then(Value::as_object_mut)
-                    .ok_or_else(|| format!("{governing} lost its optional declaration"))?;
-                if map.remove(&relative_path).is_none() {
-                    return Err(format!(
-                        "{governing} no longer declares optional file {relative_path}"
-                    ));
-                }
-                let out = epix_content::dumps_content(&json);
+            if let Some(out) = draft {
                 storage
                     .write_atomic_durable(&governing, out.as_bytes())
                     .map_err(|error| format!("Could not update {governing}: {error}"))?;
@@ -31676,18 +31677,55 @@ impl AppState {
         } else {
             None
         };
-        xite.prepare_child_sign_with_staged_files(
-            path,
-            epix_xite::xite::ChildSigner {
-                private_key: &key,
-                publisher_seed: publisher_seed.as_deref(),
-            },
-            modified,
-            &extend,
-            &context,
-            replacements,
-        )
-        .map_err(|error| error.to_string())
+        signing_io(|| {
+            xite.prepare_child_sign_with_staged_files(
+                path,
+                epix_xite::xite::ChildSigner {
+                    private_key: &key,
+                    publisher_seed: publisher_seed.as_deref(),
+                },
+                modified,
+                &extend,
+                &context,
+                replacements,
+            )
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    fn stage_signed_edits(
+        transaction: &ManifestTransaction,
+        storage: &XiteStorage,
+        prepared: &epix_xite::xite::PreparedChildSign,
+        edits: &[SignedFileWrite],
+    ) -> Result<(), String> {
+        let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
+        for (inner_path, bytes) in prepared.pruned_files() {
+            let staged_inner = transaction
+                .lease
+                .register_staged_bytes(storage, inner_path, bytes)?;
+            stage_storage
+                .write_atomic_durable(&staged_inner, bytes)
+                .map_err(|error| error.to_string())?;
+        }
+        for edit in edits {
+            let Some(expected) = edit.expected.as_deref() else { continue };
+            if expected == edit.bytes {
+                continue;
+            }
+            // Preserve the first JSON version until the existing inline diff
+            // publisher consumes it. The snapshot is committed with the edit,
+            // so a rejected signature cannot leave even a transient draft.
+            let old_path = format!("{}-old", edit.inner_path);
+            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
+                let staged_inner = transaction.lease.register_staged_bytes(
+                    storage, &old_path, expected,
+                )?;
+                stage_storage.write_atomic_durable(&staged_inner, expected)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     async fn sign_user_content_owned(
@@ -31820,32 +31858,7 @@ impl AppState {
                 _manifest: Some(manifest),
             },
         )?;
-        let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
-        for (inner_path, bytes) in prepared.pruned_files() {
-            let staged_inner = transaction
-                .lease
-                .register_staged_bytes(&storage, inner_path, bytes)?;
-            stage_storage
-                .write_atomic_durable(&staged_inner, bytes)
-                .map_err(|error| error.to_string())?;
-        }
-        for edit in &edits {
-            let Some(expected) = edit.expected.as_deref() else { continue };
-            if expected == edit.bytes {
-                continue;
-            }
-            // Preserve the first JSON version until the existing inline diff
-            // publisher consumes it. The snapshot is committed with the edit,
-            // so a rejected signature cannot leave even a transient draft.
-            let old_path = format!("{}-old", edit.inner_path);
-            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
-                let staged_inner = transaction.lease.register_staged_bytes(
-                    &storage, &old_path, expected,
-                )?;
-                stage_storage.write_atomic_durable(&staged_inner, expected)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
+        signing_io(|| Self::stage_signed_edits(&transaction, &storage, &prepared, &edits))?;
         drop(tree);
         // A fresh root could still authorize the same key. Bind this UI
         // confirmation to the original root across the lock handoff too.
@@ -31868,8 +31881,15 @@ impl AppState {
             Some(&check),
         )
         .await?;
-        let store_result = self.verify_current_store_xite_activated(address, &canonical, &storage)
-            .await;
+        // A whole-site scan while signing one optional directory would
+        // evict every file in a sibling with an outstanding root pin.
+        let store_result = if live_contents.get("content.json").is_some_and(|root| {
+            file_tree::pending_pin(root, content_inner_path, &signed_bytes)
+        }) {
+            Ok(None)
+        } else {
+            self.verify_current_store_xite_activated(address, &canonical, &storage).await
+        };
         if !edits.is_empty() {
             // The data and signature are already durably committed. A Store
             // maintenance failure must not masquerade as a rejected edit or
@@ -34585,39 +34605,15 @@ impl AppState {
             x.settings.optional_help.insert(directory.to_string(), json!(title));
             (x.storage.clone(), x.content.clone())
         };
-        // Tally the optional files under this directory prefix - the root
-        // content.json's plus those declared by stored child content.jsons
-        // (per-user optional files), which EpixNet counts through its
-        // file_optional table.
         let (mut num, mut size) = (0i64, 0i64);
-        let mut tally = |files: Option<&Value>, dir: &str| {
-            let Some(files) = files.and_then(|f| f.as_object()) else { return;
-            };
-            for (rel, info) in files {
-                let path = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-                if path.starts_with(directory) {
-                    num = num.saturating_add(1);
-                    size = size.saturating_add(
-                        info.get("size")
-                            .and_then(epix_content::verify::exact_nonnegative_size)
-                            .unwrap_or(0),
-                    );
-                }
+        visit_declared_files(&storage, content.as_ref(), "files_optional", |prefix, name, info| {
+            if format!("{prefix}{name}").starts_with(directory) {
+                num = num.saturating_add(1);
+                size = size.saturating_add(
+                    epix_content::verify::exact_nonnegative_size(&info["size"]).unwrap_or(0),
+                );
             }
-        };
-        tally(content.as_ref().and_then(|c| c.get("files_optional")), "");
-        for child in storage.list_child_manifests().unwrap_or_else(|e| {
-            eprintln!("optional tally: xite file walk failed: {e}");
-            Vec::new()
-        }) {
-            let Ok(bytes) = storage.read(&child) else { continue;
-            };
-            let Ok(child_json) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            tally(child_json.get("files_optional"), dir);
-        }
+        });
         self.persist_xites().await;
         // A new directory commitment changes what this node owes, and so the
         // dashboard row's countdown.
@@ -38825,31 +38821,58 @@ fn declared_files_under(
     key: &str,
 ) -> Vec<DeclaredOptional> {
     let mut out = Vec::new();
-    let mut scan = |files: Option<&Value>, dir: &str| {
-        let Some(files) = files.and_then(|f| f.as_object()) else { return;
-        };
-        for (rel, info) in files {
-            let inner_path =
-                if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-            out.push(DeclaredOptional::from_entry(inner_path, info));
-        }
-    };
-    scan(content.and_then(|c| c.get(key)), "");
+    visit_declared_files(storage, content, key, |prefix, name, entry| {
+        out.push(DeclaredOptional::from_entry(format!("{prefix}{name}"), entry));
+    });
+    out
+}
+
+/// Read each cached index branch once per inventory. Startup and directory
+/// counts can consume the same entries as the Files tab without retaining
+/// the whole listing or resolving a separate proof for each payload.
+fn visit_declared_files(
+    storage: &XiteStorage,
+    root: Option<&Value>,
+    key: &str,
+    mut visit: impl FnMut(&str, &str, &Value),
+) {
+    if let Some(content) = root {
+        visit_manifest_entries(storage, root, "content.json", content, key, &mut visit);
+    }
     for child in storage.list_child_manifests().unwrap_or_else(|e| {
         eprintln!("optional scan: xite file walk failed: {e}");
         Vec::new()
     }) {
-        let Ok(bytes) = storage.read(&child) else { continue;
-        };
-        if content.is_some_and(|root| epix_xite::optional_page::verify_pin(root, &child, &bytes).is_err()) {
+        let Ok(bytes) = storage.read(&child) else { continue };
+        if root.is_some_and(|doc| epix_xite::optional_page::verify_pin(doc, &child, &bytes).is_err()) {
             continue;
         }
-        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { continue;
-        };
-        let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        scan(json.get(key), dir);
+        let Ok(content) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        visit_manifest_entries(storage, root, &child, &content, key, &mut visit);
     }
-    out
+}
+
+fn visit_manifest_entries(
+    storage: &XiteStorage,
+    root: Option<&Value>,
+    governing: &str,
+    content: &Value,
+    key: &str,
+    mut visit: impl FnMut(&str, &str, &Value),
+) {
+    let Some(prefix) = governing.strip_suffix("content.json") else { return };
+    if let Some(files) = content[key].as_object() {
+        for (name, entry) in files {
+            visit(prefix, name, entry);
+        }
+    }
+    if key == "files_optional" && content["file_tree"] == 1 {
+        if let Some(root) = root {
+            epix_xite::file_tree::visit_local(root, governing, content, storage, |name, entry| {
+                visit(prefix, name, &entry);
+            });
+        }
+    }
 }
 
 /// SQL `LIKE` match, case-insensitive, for `optionalFileList`'s
@@ -38970,43 +38993,19 @@ fn compute_optional_state(
     // files entirely, which hid the sidebar's whole Optional-files card (and
     // its toggles) on user-content xites.
     let mut declared = 0i64;
-    let mut scan = |files: Option<&Value>, dir: &str| {
-        let Some(files) = files.and_then(|f| f.as_object()) else { return;
-        };
-        for (rel, info) in files {
-            let Some(sha512) = info.get("sha512").and_then(|v| v.as_str()) else { continue;
-            };
-            let path = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-            let size = info
-                .get("size")
-                .and_then(epix_content::verify::exact_nonnegative_size)
-                .unwrap_or(0);
-            declared = declared.saturating_add(size);
-            // Presence by stat (plus the bigfile completion stamp), never by
-            // hash: this runs for every xite at every startup, and re-hashing
-            // a media xite's gigabytes each boot pinned the disk for minutes.
-            let bigfile = info.get("piecemap").is_some();
-            if optional_file_present(storage, stats.get(&path), &path, size, bigfile) {
-                hf.add_hash(sha512);
-                bytes = bytes.saturating_add(size);
-            }
+    visit_declared_files(storage, content, "files_optional", |prefix, name, info| {
+        let Some(sha512) = info["sha512"].as_str() else { return };
+        let size = epix_content::verify::exact_nonnegative_size(&info["size"]).unwrap_or(0);
+        declared = declared.saturating_add(size);
+        // Startup checks presence by stat plus the bigfile completion stamp.
+        // Only metadata pages need hashing here, never the payloads.
+        let path = format!("{prefix}{name}");
+        let bigfile = info.get("piecemap").is_some();
+        if optional_file_present(storage, stats.get(&path), &path, size, bigfile) {
+            hf.add_hash(sha512);
+            bytes = bytes.saturating_add(size);
         }
-    };
-    scan(content.and_then(|c| c.get("files_optional")), "");
-    for child in walk_content_json(storage.root()) {
-        if child == "content.json" {
-            continue; // the root was scanned from memory above
-        }
-        let Ok(raw) = storage.read(&child) else { continue;
-        };
-        if content.is_some_and(|root| epix_xite::optional_page::verify_pin(root, &child, &raw).is_err()) {
-            continue;
-        }
-        let Ok(json) = serde_json::from_slice::<Value>(&raw) else { continue;
-        };
-        let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        scan(json.get("files_optional"), dir);
-    }
+    });
     (hf, bytes, declared)
 }
 

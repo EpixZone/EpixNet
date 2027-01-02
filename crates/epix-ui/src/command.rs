@@ -354,6 +354,8 @@ pub struct WsSession {
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
     staging: std::sync::Mutex<file_join::Receipts>,
+    #[cfg(any(unix, windows))]
+    import_pages: Arc<file_import::Pages>,
     publication: Arc<tokio::sync::Mutex<Publication>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
@@ -404,6 +406,8 @@ impl WsSession {
             browser_proxy: false,
             signer_prompt: Default::default(),
             staging: Default::default(),
+            #[cfg(any(unix, windows))]
+            import_pages: Default::default(),
             publication: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
@@ -999,6 +1003,10 @@ impl CommandRegistry {
             // echoed back to the connection that sent it, and every other
             // connection still hears of it.
             rebound.id = session.id;
+            #[cfg(any(unix, windows))]
+            {
+                rebound.import_pages = session.import_pages.clone();
+            }
             rebound.browser_proxy = session.browser_proxy;
             let inner_id = if wrapper_authority { req_id.max(WRAPPER_ID_BASE) } else { req_id };
             return Box::pin(self.dispatch(&rebound, &inner_cmd, &inner_params, inner_id)).await;
@@ -1357,6 +1365,20 @@ impl WsCommand for FileGet {
                 s.cors_target(&inner_path).await?;
                 return Ok(file_result(&bytes, &format));
             }
+        }
+        // A publisher must inspect the new tree before signing its parent
+        // pin. Drafts are local to an owned Xite and never exposed over Cors.
+        if p["draft"] == true {
+            if required || inner_path.starts_with("cors-") || !s.state.xite_owned(&target).await
+                || !inner.rsplit_once("/pages/").is_some_and(|(_, name)| {
+                    epix_xite::optional_tree::Page::parse(&format!("pages/{name}")).is_some()
+                })
+            {
+                return Err("Expected a local owner index page".into());
+            }
+            let max = (epix_xite::optional_tree::MAX_PAGE as u64).min(limit.unwrap_or(u64::MAX));
+            let data = s.state.read_xite_file_bounded(&target, &inner, max).await?;
+            return Ok(file_result(&data, &format));
         }
         let read = || public_file::read_local(&s.state, &target, &inner, limit);
         let mut bytes = read().await?;
@@ -4166,6 +4188,7 @@ impl WsCommand for FileNeed {
             result?;
             return Ok(Value::from("ok"));
         }
+        s.state.need_file_proof(&address, &inner_path).await?;
         if let Some(max) = limit {
             let (entry, _) = s.state.file_info_any(&address, &inner_path).await
                 .ok_or("File has no signed declaration")?;
@@ -4286,6 +4309,9 @@ impl WsCommand for OptionalFileInfo {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("optionalFileInfo: inner_path required")?;
         let (address, inner_path) = s.resolve_target(inner_path).await?;
+        if p["need_proof"] == true {
+            s.state.need_file_proof(&address, &inner_path).await?;
+        }
         s.state.optional_file_info(&address, &inner_path).await
     }
 }

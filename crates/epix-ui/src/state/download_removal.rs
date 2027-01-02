@@ -72,33 +72,44 @@ impl AppState {
         let Some(docs) = docs.get(address) else {
             return;
         };
+        let mut pending = removed.clone();
+        let storage = &target.storage;
+        let stats = &target.settings.cache.optional_stats;
+        let field = &mut target.hashfield;
         for (manifest, content) in docs {
-            let Some(files) = content["files_optional"].as_object() else {
-                continue;
-            };
-            let prefix = manifest.strip_suffix("content.json").unwrap_or_default();
-            for (relative, entry) in files {
-                let Some(digest) = entry["sha512"].as_str() else {
-                    continue;
-                };
-                if !removed.has_hash(digest) || target.hashfield.has_hash(digest) {
-                    continue;
-                }
-                let Some(size) = epix_content::verify::exact_nonnegative_size(&entry["size"])
-                else {
-                    continue;
-                };
-                let path = format!("{prefix}{relative}");
-                if super::optional_file_present(
-                    &target.storage,
-                    target.settings.cache.optional_stats.get(&path),
-                    &path,
-                    size,
-                    entry.get("piecemap").is_some(),
-                ) {
-                    target.hashfield.add_hash(digest);
-                }
+            if pending.is_empty() {
+                break;
             }
+            super::visit_manifest_entries(
+                storage,
+                docs.get("content.json"),
+                manifest,
+                content,
+                "files_optional",
+                |prefix, name, entry| {
+                    let Some(digest) = entry["sha512"].as_str() else {
+                        return;
+                    };
+                    if !pending.has_hash(digest) || field.has_hash(digest) {
+                        return;
+                    }
+                    let Some(size) = epix_content::verify::exact_nonnegative_size(&entry["size"])
+                    else {
+                        return;
+                    };
+                    let path = format!("{prefix}{name}");
+                    if super::optional_file_present(
+                        storage,
+                        stats.get(&path),
+                        &path,
+                        size,
+                        entry.get("piecemap").is_some(),
+                    ) {
+                        field.add_hash(digest);
+                        pending.remove_hash(digest);
+                    }
+                },
+            );
         }
     }
 

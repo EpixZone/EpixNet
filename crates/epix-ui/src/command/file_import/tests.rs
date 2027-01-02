@@ -478,3 +478,5 @@ async fn consume_rejects_links_and_marked_partial_objects() {
         assert_eq!(fs::read(&input).unwrap(), PLAIN);
     }
 }
+
+mod pagination;

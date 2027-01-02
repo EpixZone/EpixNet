@@ -12,14 +12,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     time::UNIX_EPOCH,
 };
 
 mod consume;
 mod directory;
+mod listing;
 use directory::Directory;
+pub(super) use listing::Pages;
 
 pub(super) const COMMAND: &str = "fileImport";
 pub(super) struct FileImport;
@@ -53,6 +55,8 @@ struct Request {
     inner_path: String,
     source: Source,
     action: Action,
+    page_size: Option<usize>,
+    cursor: Option<String>,
     name: Option<String>,
     revision: Option<String>,
     offset: Option<u64>,
@@ -97,6 +101,7 @@ impl Directory {
     }
 }
 
+#[derive(serde::Serialize, PartialEq, Eq)]
 struct Entry {
     size: u64,
     modified: u64,
@@ -208,66 +213,15 @@ impl Request {
 
     fn execute(self, root: &Path, directory: &str) -> Result<Value, &'static str> {
         let mut result = json!({"directory":directory});
-        let folder = match Directory::open(root, directory, self.action == Action::Prepare) {
-            Ok(folder) => folder,
-            Err(e) if self.action == Action::List && e.kind() == io::ErrorKind::NotFound => {
-                return Ok(
-                    json!({"directory":directory,"files":[],"exists":false,"manifest_modified":null}),
-                );
-            }
-            Err(_) => return Err(UNAVAILABLE),
-        };
+        let folder = Directory::open(root, directory, self.action == Action::Prepare)
+            .map_err(|_| UNAVAILABLE)?;
         if self.source == Source::Inbox {
             result["directory_id"] = json!(folder.id(directory)?);
         }
         match self.action {
             Action::Prepare => Ok(result),
-            Action::List => {
-                let mut names = folder.names(self.source == Source::Inbox).map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        "Inbox cleanup is pending. If it was interrupted, check hidden .epix-import- folders for originals."
-                    } else {
-                        UNAVAILABLE
-                    }
-                })?;
-                names.sort_unstable();
-                let mut rows = Vec::new();
-                let mut manifest = None;
-                for name in names {
-                    // Ignore precisely the same desktop metadata and scratch
-                    // files a sign leaves out, even in a new public folder.
-                    if epix_xite::xite::skip_hashing(&name) {
-                        continue;
-                    }
-                    let file = folder.child(&name)?;
-                    let entry = Entry::inspect(&file)?;
-                    if self.source == Source::Public && name == "content.json" {
-                        if entry.partial {
-                            return Err(CHANGED);
-                        }
-                        manifest = Some(entry.modified);
-                        continue;
-                    }
-                    if !valid_name(&name) {
-                        return Err(INVALID);
-                    }
-                    if rows.len() == 4096 {
-                        return Err(
-                            "The folder holds more than 4,096 files. Split it before importing.",
-                        );
-                    }
-                    rows.push(
-                        json!({"name":name,"size":entry.size,"revision":entry.revision,
-                        "modified":entry.modified,"partial":entry.partial}),
-                    );
-                }
-                result["files"] = Value::Array(rows);
-                result["manifest_modified"] = json!(manifest);
-                result["exists"] = json!(true);
-                Ok(result)
-            }
             Action::Hash | Action::Read => self.read(&folder),
-            Action::Consume => Err(INVALID), // Requires a publication guard.
+            Action::List | Action::Consume => Err(INVALID), // Handled with session state.
         }
     }
 
@@ -312,6 +266,7 @@ impl WsCommand for FileImport {
 
     async fn handle(&self, session: &WsSession, input: &Value) -> Result<Value, String> {
         let request = Request::deserialize(input).map_err(|_| INVALID)?;
+        request.validate_page()?;
         let route = &request.inner_path;
         if !input.is_object()
             || route.len() > 4096
@@ -342,9 +297,16 @@ impl WsCommand for FileImport {
                 .await;
         }
         let generation = state.xite_membership_generation(&target).await;
-        let reply = tokio::task::spawn_blocking(move || request.execute(&root, &directory))
-            .await
-            .map_err(|_| UNAVAILABLE)??;
+        let pages = session.import_pages.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            if request.action == Action::List {
+                pages.list(&request, &root, directory, caller, generation)
+            } else {
+                request.execute(&root, &directory)
+            }
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)??;
         if !state.xite_owned(&target).await
             || (inbox && state.xite_privatekey(&target).await.is_none())
             || state.xite_membership_generation(&target).await != generation

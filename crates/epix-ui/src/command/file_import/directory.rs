@@ -4,7 +4,6 @@
 const INVALID: &str = "Unsupported file name";
 use std::{fs::File, io, path::Path};
 
-const MAX_ENTRIES: usize = 8192;
 const UNSAFE: &str = "Check the folder for links, special files or unreadable entries";
 
 #[cfg(unix)]
@@ -43,10 +42,7 @@ impl Directory {
     pub(super) fn names(&self, inbox: bool) -> io::Result<Vec<String>> {
         use rustix::fs::{statat, AtFlags, Dir, FileType};
         let mut names = Vec::new();
-        for (index, entry) in Dir::read_from(&self.0)?.enumerate() {
-            if index >= MAX_ENTRIES + 2 {
-                return Err(io::Error::other("Too many directory entries"));
-            }
+        for entry in Dir::read_from(&self.0)? {
             let entry = entry?;
             let raw = entry.file_name();
             if matches!(raw.to_bytes(), b"." | b"..") {
@@ -138,10 +134,7 @@ impl Directory {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         let mut names = Vec::new();
-        for (index, entry) in std::fs::read_dir(&self.path)?.enumerate() {
-            if index >= MAX_ENTRIES {
-                return Err(io::Error::other("Too many directory entries"));
-            }
+        for entry in std::fs::read_dir(&self.path)? {
             let entry = entry?;
             let meta = entry.metadata()?;
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {

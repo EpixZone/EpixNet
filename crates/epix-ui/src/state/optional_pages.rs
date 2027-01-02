@@ -108,11 +108,13 @@ impl AppState {
         address: &str,
         directory: Option<&str>,
     ) -> usize {
-        let missing = self.missing_optional_pages(address, directory).await;
-        if missing.is_empty() || !self.optional_pass_should_continue(address, directory).await {
+        if !self.optional_pass_should_continue(address, directory).await {
             return 0;
         }
-        self.ensure_optional_peers(address, false).await;
+        let missing = self.missing_optional_pages(address, directory).await;
+        if !missing.is_empty() {
+            self.ensure_optional_peers(address, false).await;
+        }
         let Some(root) = self.content(address).await else {
             return missing.len();
         };
@@ -129,6 +131,37 @@ impl AppState {
             {
                 failed += 1;
             }
+        }
+        failed + self.sync_file_trees(address, directory, &root).await
+    }
+
+    // A restarted Sync All can already have every child signature but
+    // only a few cached leaves. Expand those trees before enumerating
+    // payloads. Opening a folder never enters this bulk path.
+    async fn sync_file_trees(
+        &self,
+        address: &str,
+        directory: Option<&str>,
+        root: &serde_json::Value,
+    ) -> usize {
+        let canonical = root["address"].as_str().unwrap_or(address);
+        let mut failed = 0;
+        for name in root["includes"]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.keys())
+        {
+            if directory.is_some_and(|prefix| !name.starts_with(prefix))
+                || !is_optional_page(&root, name)
+                || self.with_verified_manifest(canonical, name, |unit| unit["file_tree"] == 1)
+                    != Some(true)
+            {
+                continue;
+            }
+            if !self.optional_pass_should_continue(address, directory).await {
+                break;
+            }
+            failed += self.sync_file_tree(address, name, directory).await;
         }
         failed
     }
