@@ -1000,6 +1000,48 @@ fn names(folder: &std::path::Path) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_script_exports_the_signed_public_snapshot_into_a_new_directory() {
+    use epix_ui::node_client::{export_directory, Failure};
+
+    let fixture = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let token = fixture.state.nmh_token().to_string();
+    let server = tokio::spawn(UiServer::new(fixture.state.clone()).serve_on(listener));
+    let folder = tempfile::tempdir().unwrap();
+    let output = folder.path().join("public copy");
+
+    let failure = export_directory(endpoint, &"00".repeat(32), &fixture.address, &output).await;
+    assert!(matches!(failure, Err(Failure::Unauthentic(_))), "{failure:?}");
+    assert!(names(folder.path()).is_empty());
+
+    export_directory(endpoint, &token, &fixture.address, &output).await.unwrap();
+    assert_eq!(names(folder.path()), ["public copy"]);
+    assert_eq!(
+        names(&output),
+        ["assets", "child", "content.json", "docs", "index.html", "optional"]
+    );
+    assert_eq!(names(&output.join("optional")), ["present.txt"]);
+    for (path, bytes) in &fixture.expected {
+        assert_eq!(std::fs::read(output.join(path)).unwrap(), *bytes, "{path}");
+    }
+
+    // Do not merge with an earlier export or overwrite a local edit.
+    let index = output.join("index.html");
+    std::fs::write(&index, b"edited").unwrap();
+    assert!(export_directory(endpoint, &token, &fixture.address, &output).await.is_err());
+    assert_eq!(std::fs::read(index).unwrap(), b"edited");
+
+    fixture.storage.delete("index.html").unwrap();
+    let missing = folder.path().join("incomplete");
+    let error = export_directory(endpoint, &token, &fixture.address, &missing).await.unwrap_err();
+    assert!(error.to_string().starts_with("Public export unavailable:"), "{error}");
+    assert_eq!(names(folder.path()), ["public copy"]);
+    assert_eq!(fixture.fetch.0.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_script_saves_the_same_archive_through_the_served_port() {
     use epix_ui::node_client::{export, Failure};
 

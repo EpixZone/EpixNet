@@ -13,16 +13,19 @@ use std::path::{Path, PathBuf};
 
 /// The option that prints the xite address of a name.
 pub const RESOLVE_OPTION: &str = "--resolve";
-/// The option that saves a xite's signed public files as a zip.
+/// The option that saves a xite's signed public files.
 pub const EXPORT_XITE_OPTION: &str = "--export-xite";
+const DIRECTORY_OPTION: &str = "--directory";
 
 /// What a script asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     /// Print the address of this name, alias, address or link.
     Resolve(String),
-    /// Save this xite as this file.
+    /// Save this xite as a ZIP file.
     Export { xite: String, output: PathBuf },
+    /// Save this xite in a new directory.
+    ExportDirectory { xite: String, output: PathBuf },
 }
 
 /// The help rows that `epix-server` and `epix-browser` share.
@@ -39,6 +42,7 @@ pub fn help_rows() -> [HelpOption; 2] {
             &format!("{EXPORT_XITE_OPTION} <xite> <file.zip>"),
             &[
                 "Save the signed public files of a xite as a zip, then exit.",
+                "Use --directory <folder> in place of <file.zip> for a new folder.",
                 "Asks the running EpixNet. The xite is an address or a name.",
             ],
         ),
@@ -72,10 +76,15 @@ pub fn take_request(args: &[OsString]) -> Result<Option<Request>, String> {
             .ok_or_else(|| format!("{RESOLVE_OPTION} requires a name, such as talk.epix"))?;
         (Request::Resolve(name), 2)
     } else {
-        let missing = || format!("{EXPORT_XITE_OPTION} requires a xite and a file to write");
+        let missing = || format!("{EXPORT_XITE_OPTION} requires a xite and a file or --directory <folder>");
         let xite = name(index + 1).ok_or_else(missing)?;
-        let output = value(args, index + 2).ok_or_else(missing)?;
-        (Request::Export { xite, output: PathBuf::from(output) }, 3)
+        if args.get(index + 2).is_some_and(|arg| arg == DIRECTORY_OPTION) {
+            let output = value(args, index + 3).ok_or_else(missing)?;
+            (Request::ExportDirectory { xite, output: PathBuf::from(output) }, 4)
+        } else {
+            let output = value(args, index + 2).ok_or_else(missing)?;
+            (Request::Export { xite, output: PathBuf::from(output) }, 3)
+        }
     };
     let extra = args[..index].iter().chain(&args[index + used..]).next();
     match extra {
@@ -195,14 +204,19 @@ pub async fn resolve(root: &Path, input: &str) -> Result<String, String> {
     address_of(root, input).await.map(|(address, _)| address)
 }
 
-/// Save the signed public files of the xite `input` as the zip `output`.
-/// The running node builds the archive and checks every file in it.
-pub async fn export(root: &Path, input: &str, output: &Path) -> Result<(), String> {
+async fn export_target(root: &Path, input: &str) -> Result<(String, Node), String> {
     let (address, node) = address_of(root, input).await?;
     let node = match node {
         Some(node) => node,
         None => find_node(root)?,
     };
+    Ok((address, node))
+}
+
+/// Save the signed public files of the xite `input` as the zip `output`.
+/// The running node builds the archive and checks every file in it.
+pub async fn export(root: &Path, input: &str, output: &Path) -> Result<(), String> {
+    let (address, node) = export_target(root, input).await?;
     node_client::export(node.endpoint, &node.token, &address, output)
         .await
         .map(|_| ())
@@ -214,6 +228,13 @@ pub async fn answer(request: Request, root: &Path) -> Result<Option<String>, Str
     match request {
         Request::Resolve(name) => resolve(root, &name).await.map(Some),
         Request::Export { xite, output } => export(root, &xite, &output).await.map(|()| None),
+        Request::ExportDirectory { xite, output } => {
+            let (address, node) = export_target(root, &xite).await?;
+            node_client::export_directory(node.endpoint, &node.token, &address, &output)
+                .await
+                .map_err(|failure| explain(failure, root, &node))?;
+            Ok(None)
+        }
     }
 }
 

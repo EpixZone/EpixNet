@@ -16,6 +16,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod directory;
+pub use directory::export_directory;
+
 /// The route behind the sidebar's "Save as .zip".
 pub const XITE_ZIP_PATH: &str = "/EpixNet-Internal/Zip";
 
@@ -315,14 +318,11 @@ pub async fn export(
     // Open the unfinished copy before the node builds the archive. A folder
     // that is missing or read-only fails here, not after minutes of work.
     let mut part = Part::create(part).map_err(cannot_write)?;
-    let response = request_archive(endpoint, address).await?;
-    let length = response
-        .content_length()
-        .ok_or_else(|| refused("EpixNet sent an archive without a size"))?;
-    receive(response, length, &mut part).await.map_err(|failure| match failure {
-        Received::Network(failure) => failure,
-        Received::Disk(error) => cannot_write(error),
-    })?;
+    let mut archive = request_archive(endpoint, address).await?;
+    let length = archive.remaining;
+    while let Some(chunk) = archive.next_chunk().await? {
+        part.write(&chunk).map_err(cannot_write)?;
+    }
     part.publish(&file).map_err(cannot_write)?;
     Ok(length)
 }
@@ -331,7 +331,7 @@ pub async fn export(
 async fn request_archive(
     endpoint: SocketAddr,
     address: &str,
-) -> Result<reqwest::Response, Failure> {
+) -> Result<Archive, Failure> {
     // The export is the user's own request, like the sidebar link, so it is
     // sent as a navigation. The node refuses a read it cannot attribute.
     let client = client()?;
@@ -381,39 +381,35 @@ async fn request_archive(
     if kind != Some("application/zip") {
         return Err(refused("EpixNet did not answer with an archive"));
     }
-    Ok(response)
+    let remaining = response
+        .content_length()
+        .ok_or_else(|| refused("EpixNet sent an archive without a size"))?;
+    if remaining > crate::xite_zip::MAX_SPOOL_BYTES {
+        return Err(refused("The archive exceeds the export size limit"));
+    }
+    Ok(Archive { response, remaining })
 }
 
-/// Why an archive was not received.
-enum Received {
-    Network(Failure),
-    Disk(std::io::Error),
+/// Both output formats require the exact length promised by the node.
+struct Archive {
+    response: reqwest::Response,
+    remaining: u64,
 }
 
-/// Write the whole archive, `length` bytes, to the unfinished copy.
-async fn receive(
-    mut response: reqwest::Response,
-    length: u64,
-    part: &mut Part,
-) -> Result<(), Received> {
-    let network = |message: String| Received::Network(refused(message));
-    let mut received = 0u64;
-    loop {
-        let chunk = tokio::time::timeout(PART_WAIT, response.chunk())
+impl Archive {
+    async fn next_chunk(&mut self) -> Result<Option<axum::body::Bytes>, Failure> {
+        let chunk = tokio::time::timeout(PART_WAIT, self.response.chunk())
             .await
-            .map_err(|_| network("EpixNet stopped sending the archive".into()))?
-            .map_err(|error| network(format!("The archive did not arrive whole: {error}")))?;
-        let Some(chunk) = chunk else { break };
-        received += chunk.len() as u64;
-        if received > length {
-            return Err(network("The archive is larger than EpixNet said".into()));
+            .map_err(|_| refused("EpixNet stopped sending the archive"))?
+            .map_err(|error| refused(format!("The archive did not arrive whole: {error}")))?;
+        if let Some(bytes) = &chunk {
+            self.remaining = self.remaining.checked_sub(bytes.len() as u64)
+                .ok_or_else(|| refused("The archive is larger than EpixNet said"))?;
+        } else if self.remaining != 0 {
+            return Err(refused("The archive did not arrive whole"));
         }
-        part.write(&chunk).map_err(Received::Disk)?;
+        Ok(chunk)
     }
-    if received != length {
-        return Err(network("The archive did not arrive whole".into()));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

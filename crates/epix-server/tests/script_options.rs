@@ -115,6 +115,7 @@ fn a_request_that_is_not_complete_is_a_usage_error_never_a_launch() {
         &["--resolve", "talk.epix", "blog.epix"],
         &["dashboard.epix", "--resolve", "talk.epix"],
         &["--export-xite", DASH],
+        &["--export-xite", DASH, "--directory"],
         &["--export-xite", DASH, "dash.zip", "more"],
         &["--print-data-dir", "--resolve", DASH],
         &["--resolve", DASH, "--print-data-dir"],
@@ -134,6 +135,7 @@ fn help_names_both_options() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--resolve <name.epix>"), "{help}");
     assert!(help.contains("--export-xite <xite> <file.zip>"), "{help}");
+    assert!(help.contains("--export-xite <xite> --directory <folder>"), "{help}");
 }
 
 /// The whole way through the real program: it finds the node by the files in
@@ -163,6 +165,8 @@ async fn the_running_node_of_the_folder_is_asked_and_its_answer_reported() {
     let said = failure(&ask(&["--resolve", "nobody.epix"]).await.unwrap(), 1);
     assert!(said.contains("EpixNet could not resolve nobody.epix"), "{said}");
     let said = failure(&ask(&["--export-xite", DASH, "dash.zip"]).await.unwrap(), 1);
+    assert!(said.contains(&format!("EpixNet does not have {DASH}")), "{said}");
+    let said = failure(&ask(&["--export-xite", DASH, "--directory", "dash"]).await.unwrap(), 1);
     assert!(said.contains(&format!("EpixNet does not have {DASH}")), "{said}");
 
     // Another run's token in the folder: the listener is not trusted.

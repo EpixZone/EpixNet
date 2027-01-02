@@ -25,6 +25,10 @@ fn a_request_is_its_option_its_values_and_nothing_else() {
         take(&["--export-xite", DASH, "out dir/dash.zip"]),
         Ok(Some(Request::Export { xite: DASH.into(), output: "out dir/dash.zip".into() }))
     );
+    assert_eq!(
+        take(&["--export-xite", "talk.epix", "--directory", "new folder"]),
+        Ok(Some(Request::ExportDirectory { xite: "talk.epix".into(), output: "new folder".into() }))
+    );
     for missing in [
         &["--resolve"][..],
         &["--resolve", ""],
@@ -32,6 +36,8 @@ fn a_request_is_its_option_its_values_and_nothing_else() {
         &["--export-xite"],
         &["--export-xite", DASH],
         &["--export-xite", DASH, "--background"],
+        &["--export-xite", DASH, "--directory"],
+        &["--export-xite", DASH, "--directory", "--background"],
         &["--export-xite", "--background", "out.zip"],
     ] {
         let error = take(missing).unwrap_err();
@@ -47,6 +53,7 @@ fn a_request_is_its_option_its_values_and_nothing_else() {
         &["--resolve", "talk.epix", "blog.epix"][..],
         &["dashboard.epix", "--resolve", "talk.epix"],
         &["--background", "--export-xite", DASH, "out.zip"],
+        &["--export-xite", DASH, "--directory", "folder", "extra"],
         &["--resolve", "talk.epix", "--export-xite", DASH, "out.zip"],
         &["--resolve", "talk.epix", "--resolve", "blog.epix"],
     ] {
@@ -228,6 +235,8 @@ async fn an_export_of_a_xite_the_node_lacks_leaves_no_file() {
     for xite in [DASH, "talk.epix"] {
         let error = export(node.root(), xite, &output).await.unwrap_err();
         assert!(error.contains(&format!("EpixNet does not have {DASH}")), "{xite}: {error}");
+        let request = Request::ExportDirectory { xite: xite.into(), output: folder.path().join("dash") };
+        assert_eq!(answer(request, node.root()).await.unwrap_err(), error);
     }
     assert!(names(folder.path()).is_empty());
     assert_eq!(

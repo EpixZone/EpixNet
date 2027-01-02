@@ -109,6 +109,7 @@ fn print_help() {
     println!("       epix-browser [--data-dir <folder>] --print-data-dir");
     println!("       epix-browser [--data-dir <folder>] --resolve <name.epix>");
     println!("       epix-browser [--data-dir <folder>] --export-xite <xite> <file.zip>");
+    println!("       epix-browser [--data-dir <folder>] --export-xite <xite> --directory <folder>");
     println!();
     println!("Options:");
     use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
