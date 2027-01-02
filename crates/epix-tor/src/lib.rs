@@ -1170,6 +1170,33 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_dns_and_dials_require_tor_before_using_the_network() {
+        epix_tls::install_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let client = TorClient::with_runtime(TokioRustlsRuntime::current().unwrap())
+            .config(tor_config_builder(dir.path()).build().unwrap())
+            .bootstrap_behavior(arti_client::BootstrapBehavior::Manual)
+            .create_unbootstrapped_async()
+            .await
+            .unwrap();
+        let exit = Tor { client }.transport(true);
+
+        // Arti recognizes numeric answers without a circuit. Both address
+        // families still need a working exit before the transport can dial.
+        for host in ["1.1.1.1", "2606:4700:4700::1111"] {
+            let ip = host.parse::<std::net::IpAddr>().unwrap();
+            assert_eq!(exit.resolve_host(host).await.unwrap(), [ip]);
+            let peer = PeerAddr::Ip((ip, 443).into());
+            assert!(matches!(exit.dial(&peer).await, Err(Error::Protocol(_))));
+        }
+        // A DNS name requires a circuit. A lookup failure must reach the
+        // caller without a retry through the system resolver.
+        let error = exit.resolve_host("www.example.org").await.unwrap_err();
+        assert!(matches!(error, Error::Protocol(message) if message.starts_with("Tor DNS lookup failed")));
+        assert!(exit.resolve_host("127.0.0.1").await.is_err());
+    }
+
     /// The bootstrap watchdog drops a client that has no directory yet and
     /// builds a new one. The dropped client must release its directory cache
     /// lock, or the new client waits forever on "Another process is
