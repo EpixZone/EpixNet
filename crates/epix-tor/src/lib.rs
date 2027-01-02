@@ -716,12 +716,23 @@ impl Transport for TorTransport {
         "tor"
     }
 
+    async fn resolve_host(&self, host: &str) -> Result<Vec<std::net::IpAddr>> {
+        self.client
+            .resolve(host)
+            .await
+            .map_err(|e| Error::Protocol(format!("Tor DNS lookup failed: {e}")))
+    }
+
     async fn dial(&self, addr: &PeerAddr) -> Result<PeerStream> {
         self.dial_lane(addr, 0).await
     }
 
     async fn dial_lane(&self, addr: &PeerAddr, lane: u8) -> Result<PeerStream> {
-        let prefs = lane_prefs(lane);
+        let mut prefs = lane_prefs(lane);
+        // A pinned AAAA address needs an exit whose policy permits IPv6.
+        if matches!(addr, PeerAddr::Ip(sa) if sa.is_ipv6()) {
+            prefs.ipv6_only();
+        }
         let stream: DataStream = match addr {
             PeerAddr::Onion { host, port } => self
                 .client

@@ -107,18 +107,20 @@ fn print_help() {
     println!("Usage: epix-browser [options] [xite address | name.epix | epix://link]");
     println!("       epix-browser --quit");
     println!("       epix-browser [--data-dir <folder>] --print-data-dir");
+    println!("       epix-browser [--data-dir <folder>] --print-proxy-url");
     println!("       epix-browser [--data-dir <folder>] --resolve <name.epix>");
     println!("       epix-browser [--data-dir <folder>] --export-xite <xite> <file.zip>");
     println!("       epix-browser [--data-dir <folder>] --export-xite <xite> --directory <folder>");
     println!();
     println!("Options:");
     use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
-    let [resolve_help, export_help] = epix_node::script::help_rows();
+    let [proxy_help, resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys, settings and the browser profile"),
             print_data_dir_help(),
+            proxy_help,
             resolve_help,
             export_help,
             help_option(
@@ -163,7 +165,7 @@ fn main() {
         }
         return;
     }
-    // A script asks the running node for an address or an archive. This
+    // A script asks the running node for a proxy URL, address or export. This
     // starts nothing: the answer comes from the node that already owns the
     // data folder. It is read first, so that the option beside
     // --print-data-dir is an error, as it is for epix-server.

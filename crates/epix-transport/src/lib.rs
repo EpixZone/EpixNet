@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use epix_core::{Error, PeerAddr, Result};
+use std::net::IpAddr;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -26,6 +27,12 @@ pub type PeerStream = Pin<Box<dyn AsyncReadWrite>>;
 pub trait Transport: Send + Sync {
     fn scheme(&self) -> &'static str;
     async fn dial(&self, addr: &PeerAddr) -> Result<PeerStream>;
+
+    /// Look up a DNS name on this transport so callers can check the addresses
+    /// before dialing. An overlay must never fall back to the system resolver.
+    async fn resolve_host(&self, _host: &str) -> Result<Vec<IpAddr>> {
+        Err(Error::Protocol("DNS unavailable on this transport".into()))
+    }
 
     /// Dial `addr` on transfer `lane`.
     ///
@@ -115,6 +122,15 @@ pub struct TcpTransport;
 impl Transport for TcpTransport {
     fn scheme(&self) -> &'static str {
         "tcp"
+    }
+
+    async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>> {
+        // A fully qualified name avoids expanding a target with local search suffixes.
+        let name = format!("{}.", host.trim_end_matches('.'));
+        let addresses = tokio::net::lookup_host((name.as_str(), 0))
+            .await
+            .map_err(|e| Error::Protocol(format!("DNS lookup failed: {e}")))?;
+        Ok(addresses.map(|address| address.ip()).collect())
     }
 
     async fn dial(&self, addr: &PeerAddr) -> Result<PeerStream> {

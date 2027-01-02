@@ -191,6 +191,25 @@ pub async fn resolve(endpoint: SocketAddr, token: &str, name: &str) -> Result<St
 /// The node answers this request with or without a dashboard password, so
 /// anything but a signed answer comes from another program.
 pub async fn confirm(endpoint: SocketAddr, token: &str) -> Result<(), Failure> {
+    status_payload(endpoint, token).await.map(|_| ())
+}
+
+/// Read only the HTTP port from the signed payload. The status code also
+/// reflects SOCKS availability, which is independent of this listener.
+pub async fn http_proxy_port(endpoint: SocketAddr, token: &str) -> Result<u16, Failure> {
+    let payload = status_payload(endpoint, token).await?;
+    let status: Value = serde_json::from_str(&payload)
+        .map_err(|error| refused(format!("invalid node status payload: {error}")))?;
+    let port = status.get("http_proxy_port").ok_or_else(|| {
+        refused("This node does not report an HTTP proxy. Update and restart EpixNet")
+    })?;
+    port.as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|&port| port != 0)
+        .ok_or_else(|| refused("The EpixNet HTTP proxy is unavailable"))
+}
+
+async fn status_payload(endpoint: SocketAddr, token: &str) -> Result<String, Failure> {
     let unauthentic =
         || Failure::Unauthentic("node status response authentication failed".into());
     let nonce = new_nmh_nonce().map_err(refused)?;
@@ -202,13 +221,13 @@ pub async fn confirm(endpoint: SocketAddr, token: &str) -> Result<(), Failure> {
     else {
         return Err(unauthentic());
     };
-    let payload = text(&answer, "payload");
+    let payload = text(&answer, "payload").ok_or_else(unauthentic)?;
     let claimed = text(&answer, "mac").unwrap_or_default();
     // The node signs a status it cannot fully serve too, such as with Tor off.
     if text(&answer, "nonce") == Some(nonce.as_str())
-        && nmh_response_mac_valid(token, &nonce, NMH_STATUS_PATH, status, payload, None, claimed)
+        && nmh_response_mac_valid(token, &nonce, NMH_STATUS_PATH, status, Some(payload), None, claimed)
     {
-        Ok(())
+        Ok(payload.to_owned())
     } else {
         Err(unauthentic())
     }

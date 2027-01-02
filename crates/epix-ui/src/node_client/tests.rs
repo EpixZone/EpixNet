@@ -94,8 +94,11 @@ fn words() -> Vec<u8> {
 
 /// The status answer of the node that holds the token.
 fn signed_status(asked: &Asked) -> Vec<u8> {
+    signed_payload(asked, "{}")
+}
+
+fn signed_payload(asked: &Asked, payload: &str) -> Vec<u8> {
     let nonce = asked.body["nonce"].as_str().unwrap();
-    let payload = "{}";
     let mac =
         nmh_response_mac(&token(), nonce, NMH_STATUS_PATH, 200, Some(payload), None).unwrap();
     let body = json!({ "nonce": nonce, "payload": payload, "mac": mac }).to_string();
@@ -110,6 +113,26 @@ fn names(folder: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[tokio::test]
+async fn proxy_discovery_requires_a_signed_nonzero_http_port() {
+    let old = listen(signed_status).await;
+    let error = http_proxy_port(old.endpoint, &token()).await.unwrap_err();
+    assert!(matches!(error, Failure::Refused(message) if message.contains("Update and restart")));
+
+    for port in [json!(0), json!(65536), json!("42422"), Value::Null] {
+        let payload = json!({"http_proxy_port": port, "tor_socks_port": 42322}).to_string();
+        let node = listen(move |asked| signed_payload(asked, &payload)).await;
+        let result = http_proxy_port(node.endpoint, &token()).await;
+        assert!(matches!(result, Err(Failure::Refused(_))), "{result:?}");
+    }
+
+    let node = listen(|asked| signed_payload(asked, r#"{"http_proxy_port":45123}"#)).await;
+    assert_eq!(http_proxy_port(node.endpoint, &token()).await, Ok(45123));
+    let result = http_proxy_port(node.endpoint, &"ab".repeat(32)).await;
+    assert!(matches!(result, Err(Failure::Unauthentic(_))), "{result:?}");
+    assert_eq!(node.asked(), [NMH_STATUS_PATH, NMH_STATUS_PATH]);
 }
 
 #[tokio::test]

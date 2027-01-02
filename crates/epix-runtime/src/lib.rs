@@ -3583,6 +3583,7 @@ async fn run_tor_generation(
     if let Some(endpoint) = &socks {
         endpoint.disable();
     }
+    state.set_tor_exit_transport(None).await;
     let _ = generation.send(true);
     end
 }

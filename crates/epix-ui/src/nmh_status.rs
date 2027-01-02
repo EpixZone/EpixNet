@@ -33,6 +33,7 @@ pub(super) async fn serve(
     let mut payload = status_body(&ctx.state).await;
     let port = ctx.state.tor_socks_port().await;
     payload["tor_socks_port"] = json!(port);
+    payload["http_proxy_port"] = json!(ctx.state.http_proxy_port().await);
     let status = if port.is_some_and(|port| port != 0) {
         StatusCode::OK
     } else {

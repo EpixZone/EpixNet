@@ -4861,8 +4861,10 @@ pub struct AppState {
     /// read and write deadlocked every later reader, `serverInfo` included.
     tor_state: RwLock<(bool, String)>,
     tor_bootstrap_percent: std::sync::atomic::AtomicU8,
-    /// Our onion address and the local SOCKS port, once the runtime has them.
+    /// The local SOCKS port, once the runtime has it.
     tor_socks_port: RwLock<Option<u16>>,
+    /// The running node's loopback HTTP proxy for .epix domains.
+    http_proxy_port: RwLock<Option<u16>>,
     /// A Tor transport that routes clearnet peers through an exit, for the
     /// separate tracker announce of our overlay addresses. Set by the
     /// runtime once Tor is up.
@@ -6731,6 +6733,7 @@ impl AppState {
             tor_state: RwLock::new((false, "Disabled".to_string())),
             tor_bootstrap_percent: std::sync::atomic::AtomicU8::new(0),
             tor_socks_port: RwLock::new(None),
+            http_proxy_port: RwLock::new(None),
             tor_exit_transport: RwLock::new(None),
             onion_address: RwLock::new(None),
             onion_signer: RwLock::new(None),
@@ -11722,6 +11725,15 @@ impl AppState {
     /// means reserved, not bootstrapped; unavailable Tor rejects connections.
     pub async fn tor_socks_port(&self) -> Option<u16> {
         *self.tor_socks_port.read().await
+    }
+
+    /// The port reserved by this instance, if its HTTP proxy is running.
+    pub async fn http_proxy_port(&self) -> Option<u16> {
+        *self.http_proxy_port.read().await
+    }
+
+    pub async fn set_http_proxy_port(&self, port: Option<u16>) {
+        *self.http_proxy_port.write().await = port;
     }
 
     /// The Tor transport that reaches clearnet peers through an exit, once
